@@ -1,0 +1,135 @@
+"""Loading the strain and noise data for an event from the LVK catalogue dataset on Hugging Face.
+
+The dataset (``speed-limits/lvk-catalogue``) holds one folder per event, with the strain around the event for each
+detector, the PSD used in the LVK analysis, and the LVK analysis settings. This module downloads the files we need for
+a single event, cuts out the analysis segment and returns the data in the frequency domain, which is the form the
+likelihood works with.
+"""
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+from scipy.signal.windows import tukey
+
+DATASET = "speed-limits/lvk-catalogue"
+REVISION = "trial"
+
+
+@dataclass
+class Event:
+    """The data for one event, as held in the dataset.
+
+    Attributes:
+        name: the full event name, e.g. ``GW150914_095045``.
+        detectors: the detectors used in the LVK analysis.
+        strain: for each detector, the strain array, its GPS start time and its sampling rate.
+        psd: for each detector, the frequencies and the one-sided PSD used in the LVK analysis.
+        settings: the LVK analysis settings (segment, frequency band, roll-off, and so on).
+        info: the rest of ``event.json``, which records where every file came from.
+    """
+
+    name: str
+    detectors: list
+    strain: dict
+    psd: dict
+    settings: dict
+    info: dict = field(repr=False)
+
+
+@dataclass
+class FrequencyData:
+    """The data of an analysis segment in the frequency domain, restricted to the analysis band.
+
+    Attributes:
+        f: the frequencies in the band [Hz].
+        df: the frequency spacing, i.e. one over the segment duration [Hz].
+        data: for each detector, the windowed Fourier transform of the strain (in strain / Hz).
+        psd: for each detector, the PSD interpolated onto ``f`` [1 / Hz].
+        t_start: the GPS time of the first sample of the segment.
+    """
+
+    f: np.ndarray
+    df: float
+    data: dict
+    psd: dict
+    t_start: float
+
+
+def event_folder(name, revision=REVISION, repo_id=DATASET, cache_dir=None):
+    """Download the files of one event (without its plots) and return the local folder.
+
+    The name can be the short name (``GW150914``) or the full one (``GW150914_095045``). Files are cached by
+    ``huggingface_hub``, so the download only happens once per revision.
+    """
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    if "_" not in name:
+        table = hf_hub_download(repo_id, "events.csv", repo_type="dataset", revision=revision, cache_dir=cache_dir)
+        import csv
+
+        with open(table) as f:
+            names = {row["gwosc_name"]: row["event"] for row in csv.DictReader(f)}
+        if name not in names:
+            raise KeyError(f"{name} is not in {repo_id} (revision {revision})")
+        name = names[name]
+    root = snapshot_download(repo_id, repo_type="dataset", revision=revision, cache_dir=cache_dir,
+                             allow_patterns=[f"events/{name}/*.json", f"events/{name}/strain/*", f"events/{name}/psd/*"])
+    return Path(root) / "events" / name
+
+
+def load_event(name, revision=REVISION, repo_id=DATASET, cache_dir=None):
+    """Load the strain, PSDs and LVK settings of an event from the dataset."""
+    folder = event_folder(name, revision, repo_id, cache_dir)
+    info = json.loads((folder / "event.json").read_text())
+    settings = json.loads((folder / "lvk_metadata.json").read_text())["settings"]
+    strain, psd = {}, {}
+    for det in settings["detectors"]:
+        with np.load(folder / info["strain"][det]["path"]) as z:
+            strain[det] = (z["strain"], float(z["gps_start"]), float(z["sample_rate"]))
+        f, s = np.loadtxt(folder / info["psd"][det]["path"], unpack=True)
+        psd[det] = (f, s)
+    return Event(info["event"], list(settings["detectors"]), strain, psd, settings, info)
+
+
+def segment(x, t0, rate, start, duration):
+    """Cut ``duration`` seconds out of a strain array starting at GPS time ``t0``.
+
+    The segment starts at the last sample at or before ``start``, so its start can differ from ``start`` by up to one
+    sample. We return the segment and the GPS time of its first sample.
+    """
+    i0 = int(np.floor((start - t0) * rate + 1e-9))
+    n = round(duration * rate)
+    if i0 < 0 or i0 + n > len(x):
+        raise ValueError(f"the segment [{start}, {start + duration}) is not inside the strain held in the dataset")
+    return np.asarray(x[i0:i0 + n], dtype=np.float64), t0 + i0 / rate
+
+
+def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=None, roll_off=None):
+    """The windowed Fourier transform of the analysis segment and the PSD, in the analysis band.
+
+    Every argument defaults to the LVK analysis settings of the event. The segment ends ``post_trigger`` seconds after
+    the trigger time, it is multiplied by a Tukey window that rises over ``roll_off`` seconds at each end (as in
+    bilby), and the band keeps the frequencies with ``f_min <= f <= f_max``. The strain is used at the sampling rate
+    held in the dataset, without resampling, which is fine since the band sits well below the Nyquist frequency.
+    """
+    s = event.settings
+    duration = s["duration"] if duration is None else duration
+    post_trigger = s["post_trigger_duration"] if post_trigger is None else post_trigger
+    roll_off = s["tukey_roll_off"] if roll_off is None else roll_off
+    lo = {s["f_min"][det] for det in event.detectors} if f_min is None else {f_min}
+    hi = {s["f_max"][det] for det in event.detectors} if f_max is None else {f_max}
+    if len(lo) > 1 or len(hi) > 1:
+        raise NotImplementedError("the detectors have different frequency bands; pass f_min and f_max explicitly")
+    lo, hi = lo.pop(), hi.pop()
+    start = s["trigger_time"] + post_trigger - duration
+    data, psd = {}, {}
+    for det in event.detectors:
+        x, t0, rate = event.strain[det]
+        seg, t_start = segment(x, t0, rate, start, duration)
+        freqs = np.fft.rfftfreq(len(seg), 1 / rate)
+        band = (freqs >= lo) & (freqs <= hi)
+        window = tukey(len(seg), 2 * roll_off / duration)
+        data[det] = (np.fft.rfft(seg * window) / rate)[band]
+        psd[det] = np.interp(freqs[band], *event.psd[det])
+    return FrequencyData(freqs[band], 1 / duration, data, psd, t_start)
