@@ -12,6 +12,7 @@ dependencies = [
 
 [dependency-groups]
 dev = ["pytest", "ruff"]
+docs = ["mkdocs-material", "mkdocstrings[python]"]
 
 [build-system]
 requires = ["hatchling"]

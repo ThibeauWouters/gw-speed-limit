@@ -1,0 +1,29 @@
+site_name: gw-speed-limit
+repo_url: https://github.com/speed-limits/gw-speed-limit
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - content.code.copy
+markdown_extensions:
+  - admonition
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+extra_javascript:
+  - https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-mml-chtml.js
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: google
+            show_source: true
+nav:
+  - Introduction: index.md
+  - The data: data.md
+  - Reference:
+      - gwsl.data: reference/data.md
