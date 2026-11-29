@@ -25,5 +25,7 @@ plugins:
 nav:
   - Introduction: index.md
   - The data: data.md
+  - The detector response: detectors.md
   - Reference:
       - gwsl.data: reference/data.md
+      - gwsl.detectors: reference/detectors.md

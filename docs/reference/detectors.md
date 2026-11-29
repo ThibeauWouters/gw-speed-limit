@@ -1,0 +1,3 @@
+# gwsl.detectors
+
+::: gwsl.detectors
