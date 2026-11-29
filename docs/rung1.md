@@ -11,16 +11,16 @@ event in the dataset, so the same command runs on any event in the dataset that 
 line,
 
 ```bash
-gwsl run GW150914 --seeds 1 2 3 --out results
+gwsl run GW150914 --rung 1 --seeds 1 2 3 --out results
 ```
 
-runs three seeds and writes each to `results/<event>/<waveform>/<rung>/<hardware>/seed<N>/`, e.g.
+runs three seeds of the first rung and writes each to `results/<event>/<waveform>/<rung>/<hardware>/seed<N>/`, e.g.
 `results/GW150914_095045/IMRPhenomD/rung1/rtx-4500-ada/seed1/`. The same can be done from Python:
 
 ```python
 from gwsl.run import analyse, save
 
-result, info = analyse("GW150914", seed=1)
+result, info = analyse("GW150914", seed=1, rung="rung1")
 save(result, info, "results")
 ```
 
@@ -49,8 +49,8 @@ versions of JAX and of the platform (e.g. the CUDA version), and the folder is n
 same rung on different hardware then sit side by side, and the times in their `result.json` can be compared
 directly.
 
-At present there is only the first rung (`--rung 1`, the default), and the later rungs will be added to the same
-command. To analyse data that are not in the dataset, e.g. simulated data, we write them to a folder with the same
+Without `--rung`, the command runs the top of the ladder, i.e. the fastest rung, and the earlier rungs are run with
+`--rung N`. To analyse data that are not in the dataset, e.g. simulated data, we write them to a folder with the same
 layout as an event in the dataset (see [The data](data.md)) and pass the folder in place of the name,
 
 ```bash

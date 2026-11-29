@@ -9,9 +9,8 @@ import shlex
 import sys
 
 from .data import REVISION
-from .run import RUNG, analyse, save
-
-RUNGS = {"1": RUNG}
+from .run import analyse, save
+from .rungs import RUNGS, TOP
 
 
 def main(argv=None):
@@ -19,7 +18,8 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="analyse events from the dataset, or from local folders with the same layout")
     run.add_argument("events", nargs="+", help="event names (e.g. GW150914) or folders with the layout of an event in the dataset")
-    run.add_argument("--rung", choices=sorted(RUNGS), default="1", help="the rung of the ladder (default 1)")
+    run.add_argument("--rung", choices=[k.removeprefix("rung") for k in RUNGS], default=TOP.removeprefix("rung"),
+                     help=f"the rung of the ladder (default {TOP.removeprefix('rung')}, the top)")
     run.add_argument("--seeds", nargs="+", type=int, default=[1], help="random seeds, one run each (default 1)")
     run.add_argument("--out", default="results", help="folder for the results (default ./results)")
     run.add_argument("--revision", default=REVISION, help=f"revision of the dataset (default {REVISION})")
@@ -45,12 +45,12 @@ def main(argv=None):
         return
     for event in args.events:
         for seed in args.seeds:
-            result, info = analyse(event, seed, args.revision, log=lambda m: print(m, flush=True), n_live=args.n_live,
-                                   n_delete=args.n_delete, n_inner_per_dim=args.n_inner_per_dim)
+            result, info = analyse(event, seed, f"rung{args.rung}", args.revision, log=lambda m: print(m, flush=True),
+                                   n_live=args.n_live, n_delete=args.n_delete, n_inner_per_dim=args.n_inner_per_dim)
             info["command"] = shlex.join(["gwsl", *(sys.argv[1:] if argv is None else argv)])
             path = save(result, info, args.out)
             print(f"{info['event']} seed {seed}: ln Z = {result.log_evidence:.2f} +/- {result.log_evidence_error:.2f}, "
-                  f"{result.n_iterations} iterations, {result.time_sampling:.0f} s sampling -> {path}", flush=True)
+                  f"{result.n_iterations} iterations, {info['time_total']:.0f} s in total -> {path}", flush=True)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ def test_save_writes_the_summary_and_samples_in_the_folder_of_the_run(tmp_path):
     info = {"event": "GW150914_095045", "waveform": "IMRPhenomD", "rung": "rung1", "hardware": {"label": "rtx-4500-ada"}}
     path = save(result, info, tmp_path)
     expected = tmp_path / "GW150914_095045" / "IMRPhenomD" / "rung1" / "rtx-4500-ada" / "seed3"
-    assert path == folder(tmp_path, "GW150914_095045", 3, label="rtx-4500-ada") == expected
+    assert path == folder(tmp_path, "GW150914_095045", 3, rung="rung1", label="rtx-4500-ada") == expected
     summary = json.loads((path / "result.json").read_text())
     assert summary["log_evidence"] == 261.7 and summary["settings"]["seed"] == 3 and summary["ess"] == 1 / 0.625
     with np.load(path / "samples.npz") as z:

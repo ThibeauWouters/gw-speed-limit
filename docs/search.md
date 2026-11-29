@@ -4,7 +4,7 @@ From the second rung on, the likelihood is computed with relative binning, which
 already close to the signal. In a catalogue analysis nothing is known about the signal beforehand apart from its
 trigger time, so the fiducial has to be found from the data, and the cost of finding it is part of the cost of the
 analysis. We do this in two steps: a matched-filter search, described here, gives a first fiducial, and the fiducial
-is then refitted between rounds of sampling, as described with the second rung.
+is then refitted between rounds of sampling (see [Rung 2](rung2.md)).
 
 ## The matched filter
 

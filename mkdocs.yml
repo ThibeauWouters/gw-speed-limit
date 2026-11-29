@@ -33,6 +33,7 @@ nav:
   - "Rung 1: GW150914": rung1.md
   - The search: search.md
   - Relative binning: relbin.md
+  - "Rung 2: the fiducial from the data": rung2.md
   - The results: results.md
   - Reference:
       - gwsl.data: reference/data.md
@@ -43,5 +44,6 @@ nav:
       - gwsl.sampler: reference/sampler.md
       - gwsl.search: reference/search.md
       - gwsl.relbin: reference/relbin.md
+      - gwsl.rungs: reference/rungs.md
       - gwsl.run: reference/run.md
       - gwsl.cards: reference/cards.md

@@ -16,6 +16,7 @@ The fiducial only needs to be known up to a constant complex factor in each dete
 (chirp mass, mass ratio and spins) and its arrival time in each detector, which is what the search gives
 (see ``gwsl.search``).
 """
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -42,10 +43,15 @@ def bin_edges(f, epsilon=EPSILON):
     return edges if edges[-1] == len(f) - 1 else np.append(edges, len(f) - 1)
 
 
+@jax.jit
+def _face_on(f, M_c, q, chi_1, chi_2, f_ref):
+    return phenomd(f, M_c, q, chi_1, chi_2, 1.0, 0.0, f_ref)[0]
+
+
 def fiducial_waveform(f, fiducial, t_detector, f_ref):
     """The fiducial waveform in one detector, up to a constant complex factor: the (2, 2) mode of IMRPhenomD at unit
     distance, face on, arriving at ``t_detector`` after the start of the segment."""
-    h_0, _ = phenomd(jnp.asarray(f), fiducial["M_c"], fiducial["q"], fiducial["chi_1"], fiducial["chi_2"], 1.0, 0.0, f_ref)
+    h_0 = _face_on(jnp.asarray(f), fiducial["M_c"], fiducial["q"], fiducial["chi_1"], fiducial["chi_2"], f_ref)
     return np.asarray(h_0) * np.exp(-2j * np.pi * f * t_detector)
 
 

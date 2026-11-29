@@ -1,8 +1,8 @@
 """Running the analysis of an event, and saving the result.
 
 An analysis is fully set by the event, the rung and the settings of the sampler: everything else (the data, the PSDs,
-the band, the prior) comes with the event, from the LVK analysis for an event in the dataset. At present there is a
-single rung, IMRPhenomD with the uncompressed likelihood.
+the band, the prior) comes with the event, from the LVK analysis for an event in the dataset. The rungs are those of
+``gwsl.rungs``, and the default is the top of the ladder.
 """
 import hashlib
 import json
@@ -25,10 +25,9 @@ from .data import DATASET, REVISION, Event, event_folder, frequency_domain, read
 from .detectors import sidereal_time
 from .likelihood import phase_marginalised_likelihood
 from .prior import Prior, lvk_bounds
-from .sampler import nested_sampling
+from .rungs import RUNGS, TOP
 
 WAVEFORM = "IMRPhenomD"
-RUNG = "rung1"
 PACKAGES = ["numpy", "scipy", "jax", "jaxlib", "jax-cuda12-plugin", "ripplegw", "blackjax", "huggingface_hub"]
 
 
@@ -71,13 +70,14 @@ def setup(event, revision=REVISION):
     return event, log_likelihood, prior
 
 
-def analyse(event, seed=1, revision=REVISION, log=print, **settings):
+def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, **settings):
     """Analyse an event.
 
     Args:
         event: the name of an event in the dataset, short (``GW150914``) or full (``GW150914_095045``), a local folder
             with the layout of an event in the dataset, or a ``gwsl.data.Event``.
         seed: the random seed of the sampler.
+        rung: the rung of the ladder (see ``gwsl.rungs``), by default the top one.
         revision: the revision of the dataset, if the event is read from it.
         log: a function to report progress, or None.
         **settings: settings of the sampler, which override the defaults of ``gwsl.sampler.nested_sampling``.
@@ -93,14 +93,14 @@ def analyse(event, seed=1, revision=REVISION, log=print, **settings):
     event, data = get_event(event, revision)
     event, log_likelihood, prior = setup(event)
     time_setup = time.perf_counter() - t0
-    result = nested_sampling(log_likelihood, prior, seed=seed, log=log, **settings)
+    result, extra = RUNGS[rung](event, log_likelihood, prior, seed=seed, log=log, **settings)
     s = event.settings
     analysis = {"detectors": event.detectors, "trigger_time": s["trigger_time"], "duration": s["duration"],
                 "post_trigger_duration": s["post_trigger_duration"], "f_min": s["f_min"], "f_max": s["f_max"],
                 "tukey_roll_off": s["tukey_roll_off"], "f_ref": s["f_ref"], "prior": asdict(prior.bounds)}
-    info = {"event": event.name, "waveform": WAVEFORM, "rung": RUNG, "data": data, "analysis": analysis,
+    info = {"event": event.name, "waveform": WAVEFORM, "rung": rung, "data": data, "analysis": analysis,
             "code": environment(), "hardware": hardware(), "started": started, "finished": _now(),
-            "time_setup": time_setup}
+            "time_setup": time_setup, **extra}
     return result, info
 
 
@@ -142,7 +142,7 @@ def hardware():
             "driver": None if device.platform == "cpu" else _gpu_driver()}
 
 
-def folder(out, event, seed, waveform=WAVEFORM, rung=RUNG, label=None):
+def folder(out, event, seed, waveform=WAVEFORM, rung=TOP, label=None):
     """The folder of one run: ``<out>/<event>/<waveform>/<rung>/<hardware label>/seed<seed>``."""
     return Path(out) / event / waveform / rung / (label or hardware()["label"]) / f"seed{seed}"
 
