@@ -1,0 +1,80 @@
+# The prior
+
+The prior of each event is taken from the LVK analysis of that event, as it would be when we run over the whole
+catalogue. In other words, the prior is never set by hand: the ranges of the masses, the spins, the distance and the
+time are read from `lvk_metadata.json` in the dataset, and the forms of the prior are those used by the LVK. This page
+describes the prior for IMRPhenomD, and the coordinates in which we sample, both of which are implemented in
+`gwsl.prior`.
+
+## The prior of the LVK analyses
+
+For GW150914, the prior of the LVK analysis is as follows:
+
+- the component masses are uniform, which corresponds to $p(\mathcal{M}) \propto \mathcal{M}$ and
+  $p(q) \propto (1 + q)^{2/5} q^{-6/5}$, with $21.4 \leq \mathcal{M} \leq 42.0$ (in solar masses, in the detector
+  frame) and $0.05 \leq q \leq 1$;
+- the spin magnitudes are uniform up to 0.99, and the spin directions are isotropic;
+- the luminosity distance is distributed as $p(d_L) \propto d_L^2$, between 10 Mpc and 10 Gpc;
+- the sky position and the orientation of the binary are isotropic, and the polarisation angle and the phase are
+  uniform;
+- the arrival time at the centre of the Earth is uniform within 0.1 s of the trigger time.
+
+The ranges are read by `lvk_bounds`, which only accepts the forms of the prior that we have implemented and raises an
+error for anything else (e.g. a distance prior that is uniform in comoving volume), such that an event is never
+analysed with a prior that differs silently from the one the LVK used.
+
+Since IMRPhenomD only has spins along the orbital angular momentum, we use the prior that the LVK prior on the spin
+vectors implies for their components $\chi_i$ along it. With a magnitude $a$ uniform in $[0, a_\mathrm{max}]$ and
+an isotropic direction, $\chi = a \cos \theta$ has the density
+
+$$
+p(\chi) = \frac{1}{2 a_\mathrm{max}} \ln\left( \frac{a_\mathrm{max}}{|\chi|} \right), \qquad |\chi| \leq a_\mathrm{max},
+$$
+
+which is peaked at zero. The LVK analyses also require $1 \leq m_2 \leq m_1 \leq 1000$ solar masses. This cuts
+into the prior only for very light or very heavy systems, and `Prior` checks that it does not for the event being
+analysed.
+
+## The sampling coordinates
+
+We do not sample the sky position as $(\alpha, \delta)$ and the time at the centre of the Earth, since the data of a
+network of detectors constrain these in a very correlated way. For two detectors, the data mostly constrain the
+difference between the arrival times at the two sites, which fixes the angle between the source and the line joining
+them, and leaves the source anywhere on a ring around this line. Following the LVK analyses, we therefore sample the
+sky position as a zenith angle and an azimuth about the line from the second detector to the first, such that the
+ring corresponds to a fixed zenith angle, and the time as the arrival time at the first detector, which the data
+constrain directly. The ten sampled coordinates are then
+
+```python
+SAMPLED = ["M_c", "q", "chi_1", "chi_2", "d_L", "iota", "zenith", "azimuth", "psi", "t_det"]
+```
+
+and `Prior.to_physical` maps them to the parameters of the likelihood. Both changes leave the prior itself unchanged:
+an isotropic sky is isotropic in any set of polar coordinates, and at a fixed sky position, a shift from the arrival
+time at the centre of the Earth to that at a detector is a constant offset. The only subtlety is that the prior range
+of the time is defined at the centre of the Earth, so a point is only inside the prior if the time at the centre of
+the Earth is within 0.1 s of the trigger.
+
+## Using the prior
+
+```python
+from gwsl.detectors import sidereal_time
+from gwsl.prior import Prior, lvk_bounds
+
+bounds = lvk_bounds(event.priors, s["trigger_time"])
+prior = Prior(bounds, event.detectors, sidereal_time(s["trigger_time"]))
+prior.log_prior(c)                          # the log prior density in the sampled coordinates
+prior.to_physical(c)                        # the parameters of the likelihood
+prior.sample(np.random.default_rng(0), n)   # n draws from the prior
+```
+
+## Checks
+
+We compare with the same prior built in bilby, with the `AlignedSpin` prior for the spins. For 200 000 draws from
+each, the Kolmogorov-Smirnov distance between the two is below 0.004 for every parameter (the chirp mass, the mass
+ratio, the spins, the distance, the inclination, the sky position, the polarisation angle and the time), consistent with
+the number of draws. Pointwise, the log densities agree to $10^{-15}$ for the masses, and to $2 \times 10^{-3}$ overall,
+where the difference comes from the spins: bilby interpolates the aligned-spin prior on a grid, which is least accurate
+near $\chi = 0$ where the density is peaked, whilst we evaluate it exactly. The tests in `tests/test_prior.py` check
+that the ranges are read correctly from the LVK priors, that the spin prior and the full prior integrate to one, and
+that draws from the prior have isotropic sky positions and times inside the prior.

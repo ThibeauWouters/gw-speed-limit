@@ -26,6 +26,7 @@ class Event:
         strain: for each detector, the strain array, its GPS start time and its sampling rate.
         psd: for each detector, the frequencies and the one-sided PSD used in the LVK analysis.
         settings: the LVK analysis settings (segment, frequency band, roll-off, and so on).
+        priors: the priors of the LVK analysis, as written by bilby.
         info: the rest of ``event.json``, which records where every file came from.
     """
 
@@ -34,6 +35,7 @@ class Event:
     strain: dict
     psd: dict
     settings: dict
+    priors: dict = field(repr=False)
     info: dict = field(repr=False)
 
 
@@ -79,17 +81,18 @@ def event_folder(name, revision=REVISION, repo_id=DATASET, cache_dir=None):
 
 
 def load_event(name, revision=REVISION, repo_id=DATASET, cache_dir=None):
-    """Load the strain, PSDs and LVK settings of an event from the dataset."""
+    """Load the strain, PSDs, LVK settings and LVK priors of an event from the dataset."""
     folder = event_folder(name, revision, repo_id, cache_dir)
     info = json.loads((folder / "event.json").read_text())
-    settings = json.loads((folder / "lvk_metadata.json").read_text())["settings"]
+    lvk = json.loads((folder / "lvk_metadata.json").read_text())
+    settings = lvk["settings"]
     strain, psd = {}, {}
     for det in settings["detectors"]:
         with np.load(folder / info["strain"][det]["path"]) as z:
             strain[det] = (z["strain"], float(z["gps_start"]), float(z["sample_rate"]))
         f, s = np.loadtxt(folder / info["psd"][det]["path"], unpack=True)
         psd[det] = (f, s)
-    return Event(info["event"], list(settings["detectors"]), strain, psd, settings, info)
+    return Event(info["event"], list(settings["detectors"]), strain, psd, settings, lvk["priors"], info)
 
 
 def segment(x, t0, rate, start, duration):
