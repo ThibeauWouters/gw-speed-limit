@@ -53,7 +53,8 @@ The steps are as follows:
    analyses, such that the edges of the segment do not leak power across frequencies.
 3. We take the discrete Fourier transform and multiply by the sampling interval, which gives an approximation to the
    continuous Fourier transform $\tilde{d}(f)$ in units of strain per Hz.
-4. We keep the frequencies in the analysis band, and interpolate the LVK PSD onto them.
+4. We keep the frequencies in the analysis band, and interpolate the LVK PSD onto them. A few of the LVK PSDs are
+   set to infinity at frequencies outside the band, and these are left out of the interpolation.
 
 By default every setting (the segment length, the time after the trigger, the band and the roll-off of the window) is
 taken from the LVK analysis of the event, and each one can also be passed by hand, e.g. to analyse a longer segment.

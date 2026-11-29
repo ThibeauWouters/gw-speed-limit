@@ -13,7 +13,7 @@ import numpy as np
 from scipy.signal.windows import tukey
 
 DATASET = "speed-limits/lvk-catalogue"
-REVISION = "trial"
+REVISION = "v1.0"
 
 
 @dataclass
@@ -114,7 +114,8 @@ def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=
     Every argument defaults to the LVK analysis settings of the event. The segment ends ``post_trigger`` seconds after
     the trigger time, it is multiplied by a Tukey window that rises over ``roll_off`` seconds at each end (as in
     bilby), and the band keeps the frequencies with ``f_min <= f <= f_max``. The strain is used at the sampling rate
-    held in the dataset, without resampling, which is fine since the band sits well below the Nyquist frequency.
+    held in the dataset, without resampling, which is fine since the band sits well below the Nyquist frequency. Some
+    of the LVK PSDs are infinite at frequencies outside the band, which we leave out when interpolating.
     """
     s = event.settings
     duration = s["duration"] if duration is None else duration
@@ -134,5 +135,7 @@ def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=
         band = (freqs >= lo) & (freqs <= hi)
         window = tukey(len(seg), 2 * roll_off / duration)
         data[det] = (np.fft.rfft(seg * window) / rate)[band]
-        psd[det] = np.interp(freqs[band], *event.psd[det])
+        f, s_n = event.psd[det]
+        finite = np.isfinite(s_n)
+        psd[det] = np.interp(freqs[band], f[finite], s_n[finite])
     return FrequencyData(freqs[band], 1 / duration, data, psd, t_start)
