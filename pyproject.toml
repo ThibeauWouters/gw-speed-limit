@@ -9,6 +9,7 @@ dependencies = [
     "scipy==1.17.1",
     "huggingface_hub>=1.0",
     "jax==0.10.2",
+    "ripplegw==0.4.1",
 ]
 
 [project.optional-dependencies]

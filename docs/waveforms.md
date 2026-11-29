@@ -1,0 +1,45 @@
+# The waveform
+
+The first waveform model in the code is IMRPhenomD (see, e.g., Refs. [Husa et al. 2016](https://arxiv.org/abs/1508.07250)
+and [Khan et al. 2016](https://arxiv.org/abs/1508.07253)), which describes the dominant $(\ell, |m|) = (2, 2)$ mode of
+the inspiral, merger and ringdown of a binary black hole with spins aligned with the orbital angular momentum. It is a
+phenomenological model written directly in the frequency domain, which makes it cheap to evaluate, and as such it is
+the natural starting point for the ladder. We use the implementation in
+[ripple](https://github.com/tedwards2412/ripple) ([Edwards et al. 2024](https://arxiv.org/abs/2302.05329)), which is
+written in JAX, such that the waveform can be compiled together with the rest of the likelihood and evaluated on
+either a CPU or a GPU.
+
+## Calling the waveform
+
+The waveform is computed by `gwsl.waveforms.phenomd`, which returns the two polarisations at a given set of
+frequencies:
+
+```python
+from gwsl.waveforms import phenomd
+
+h_plus, h_cross = phenomd(fd.f, M_c=30.0, q=0.8, chi_1=0.3, chi_2=-0.2, d_L=400.0, iota=0.7, f_ref=20.0)
+```
+
+The parameters are the detector-frame chirp mass $\mathcal{M}$ (in solar masses), the mass ratio $q = m_2 / m_1 \leq 1$,
+the two aligned spins $\chi_1$ and $\chi_2$, the luminosity distance $d_L$ (in Mpc) and the inclination $\iota$ of the
+orbital angular momentum to the line of sight. The reference frequency $f_\mathrm{ref}$ is the frequency at which the
+phase is defined, and is taken from the LVK analysis of each event (20 Hz for GW150914).
+
+The waveform is returned for a signal with zero phase at the reference frequency and with the time of coalescence at
+$t = 0$. These two quantities are not passed to the waveform at all, since they enter the likelihood in a simple way:
+the time is applied as a phase $e^{-2 \pi i f t}$ when the signal is projected onto each detector (see
+[The detector response](detectors.md)), and the phase is marginalised analytically in the likelihood. In the same way,
+the amplitude is simply proportional to $1 / d_L$.
+
+## Checks
+
+We compare with the IMRPhenomD implementation in LALSimulation (`SimInspiralChooseFDWaveform`) for 1000 random
+parameters, with $\mathcal{M}$ between 21.4 and 42.0 solar masses, $q$ between 0.125 and 1, spins between $-0.99$ and
+$0.99$ and an isotropic inclination, on the frequencies of the GW150914 analysis (20 to 896 Hz in steps of 0.25 Hz).
+The noise-weighted relative difference, $\| h_\mathrm{ripple} - h_\mathrm{LAL} \| / \| h_\mathrm{LAL} \|$ with the
+H1 PSD as the weight, has a median of $2 \times 10^{-11}$ and a maximum of $4 \times 10^{-9}$ over both polarisations,
+without any alignment in time or phase. In other words, the two implementations agree to close to machine precision,
+including their conventions for the time and phase. The tests in `tests/test_waveforms.py` compare with LAL values at
+five frequencies for one set of parameters.
+
+A single evaluation on these 3505 frequencies takes about 0.6 ms on a CPU.

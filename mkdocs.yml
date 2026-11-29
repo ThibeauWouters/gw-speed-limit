@@ -26,6 +26,8 @@ nav:
   - Introduction: index.md
   - The data: data.md
   - The detector response: detectors.md
+  - The waveform: waveforms.md
   - Reference:
       - gwsl.data: reference/data.md
       - gwsl.detectors: reference/detectors.md
+      - gwsl.waveforms: reference/waveforms.md
