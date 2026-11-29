@@ -3,12 +3,12 @@ from pathlib import Path
 
 import numpy as np
 
-from gwsl.cards import PARAMETERS, build, jsd
+from gwsl.cards import PARAMETERS, build, find_reference, jsd
 from gwsl.run import save
 from gwsl.sampler import Result
 
 
-def write_run(root, seed, chip, label, rng):
+def write_run(root, seed, chip, label, rng, rung="rung1"):
     samples = {k: rng.normal(size=500) for k in PARAMETERS}
     samples["M_c"] += 30
     settings = {"n_live": 100, "n_delete": 10, "n_inner_per_dim": 1, "seed": seed, "stop": -3.0}
@@ -17,7 +17,7 @@ def write_run(root, seed, chip, label, rng):
                 "post_trigger_duration": 2.0, "f_min": {"H1": 20.0, "L1": 20.0}, "f_max": {"H1": 896.0, "L1": 896.0},
                 "tukey_roll_off": 0.4, "f_ref": 20.0,
                 "prior": {"M_c": [21.4, 42.0], "q_min": 0.05, "a_max": 0.99, "d_L": [10.0, 10000.0], "t_c": [-0.1, 0.1]}}
-    info = {"event": "GW150914_095045", "waveform": "IMRPhenomD", "rung": "rung1", "data": {"source": "in memory"},
+    info = {"event": "GW150914_095045", "waveform": "IMRPhenomD", "rung": rung, "data": {"source": "in memory"},
             "analysis": analysis, "code": {"commit": "0123456789abcdef"},
             "hardware": {"name": chip, "label": label}, "finished": "2026-11-29T01:45:37+00:00"}
     save(result, info, root)
@@ -85,3 +85,17 @@ def test_publishing_adds_new_runs_to_those_on_the_hub_and_remakes_their_cards(tm
     assert parent == "abc" and f"{setup}/card.pdf" in paths and n_runs == 3
     assert f"{setup}/a100-sxm4-80gb/seed1/samples.npz" in paths
     assert not any("rtx-4500-ada" in p for p in paths)
+
+
+def test_the_reference_of_a_rung_is_the_previous_rung_of_the_same_waveform_and_event(tmp_path):
+    rng = np.random.default_rng(3)
+    for seed in (1, 2):
+        write_run(tmp_path, seed, "NVIDIA RTX 4500 Ada Generation", "rtx-4500-ada", rng)
+        write_run(tmp_path, seed, "NVIDIA RTX 4500 Ada Generation", "rtx-4500-ada", rng, rung="rung2")
+    assert find_reference(tmp_path, "GW150914_095045", "IMRPhenomD", "rung1") is None
+    reference = find_reference(tmp_path, "GW150914_095045", "IMRPhenomD", "rung2")
+    assert reference["name"] == "rung 1" and len(reference["runs"]) == 2
+    build(tmp_path, log=None)
+    assert (tmp_path / "GW150914_095045" / "IMRPhenomD" / "rung2" / "card.pdf").exists()
+    with open(tmp_path / "runs.csv") as f:
+        assert [r["rung"] for r in csv.DictReader(f)] == ["rung1", "rung1", "rung2", "rung2"]

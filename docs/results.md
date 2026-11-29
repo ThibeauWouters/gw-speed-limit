@@ -32,13 +32,19 @@ the following:
 
 - what was run: the data and their revision, the segment, the band, the prior and the sampler settings, and a warning
   if the runs do not in fact share them;
-- one line per run, with its hardware, seed, evidence, number of iterations, effective sample size, sampling and
-  compilation times, and the versions of JAX and of the code;
+- one line per run, with its hardware, seed, evidence, number of iterations, effective sample size, total time (the
+  whole analysis, excluding compilation) and compilation time, and the versions of JAX and of the code;
 - the posterior of every run, with one colour per run and one line style per kind of hardware;
 - the whitened data, and the whitened signal of draws from the posterior of all the runs together;
-- the evidence and sampling time of each run, grouped by hardware;
+- the evidence and total time of each run, grouped by hardware;
 - the median and 90% interval of each parameter, and the largest Jensen-Shannon divergence between the one-dimensional
   marginals of any two runs.
+
+Each rung is only accepted if it agrees with the rung before it, so from the second rung on the card also shows that
+comparison. The reference is the previous rung of the same waveform on the same event, with all of its runs put
+together, and it is drawn in grey under the runs. The card then gives the Jensen-Shannon divergence of all the runs
+together against the reference for each parameter, the mean and scatter of the evidence of the reference as a band, and
+its median total time on each kind of hardware, together with the speed-up of the rung on that hardware.
 
 Since the likelihood is marginalised over the phase, the phase of each draw in the reconstruction is drawn from its
 conditional posterior given the other parameters, which is a von Mises distribution with a concentration of
@@ -55,7 +61,7 @@ gwsl run GW150914 --seeds 4 5 --out results
 gwsl publish results --repo-id speed-limits/gw-speed-limit-ladder
 ```
 
-`gwsl publish` downloads the runs of the same setups that are already in the dataset, remakes the cards of those
+`gwsl publish` downloads the runs of the same setups that are already in the dataset, and those of their references, remakes the cards of those
 setups from all of the runs, and commits the new runs and the cards together, so the local folder only ever needs to
 hold the new runs. The commit is made on top of the revision that was downloaded, so if someone else publishes in the
 meantime it fails rather than overwriting their card, and running it again includes their runs. The cards of a local

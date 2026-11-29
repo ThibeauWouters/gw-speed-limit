@@ -26,13 +26,12 @@ import numpy as np
 
 from . import __version__
 from .run import _commit
+from .rungs import DESCRIPTIONS
 
 PARAMETERS = ["M_c", "q", "chi_1", "chi_2", "d_L", "iota", "ra", "dec", "psi", "t_c"]
 LABELS = {"M_c": r"$\mathcal{M}$ [M$_\odot$]", "q": r"$q$", "chi_1": r"$\chi_1$", "chi_2": r"$\chi_2$",
           "d_L": r"$d_L$ [Mpc]", "iota": r"$\iota$", "ra": r"$\alpha$", "dec": r"$\delta$", "psi": r"$\psi$",
           "t_c": r"$t_c - t_{\rm trig}$ [ms]"}
-RUNGS = {"rung1": "the unoptimised analysis, i.e. the likelihood on the full frequency grid, marginalised over the "
-                  "phase, in double precision, and the nested slice sampler"}
 LINESTYLES = ["-", "--", ":", "-."]   # one per kind of hardware; each run has its own colour
 N_DRAWS = 200          # posterior draws for the waveform reconstruction
 N_JSD = 5000           # equal-weight samples per run for the Jensen-Shannon divergences
@@ -158,7 +157,7 @@ def compare(runs, samples, rng):
     """The pooled equal-weight samples of all the runs, and for each parameter the largest Jensen-Shannon divergence
     between the one-dimensional marginals of any two runs [bits], with the two runs."""
     draws = [equal_weight(x, w, N_JSD, rng) for x, w in samples]
-    pooled = {k: np.concatenate([d[k] for d in draws]) for k in draws[0]}
+    pooled = _pool(draws)
     worst = {}
     for k in PARAMETERS:
         pairs = [(jsd(draws[a][k], draws[b][k]), a, b) for a, b in combinations(range(len(runs)), 2)]
@@ -166,11 +165,40 @@ def compare(runs, samples, rng):
     return pooled, worst
 
 
-def card(runs, folder, rng=None):
-    """Make the card of a setup from its runs: ``card.pdf`` and ``card.png`` in ``folder``."""
+def find_reference(root, event, waveform, rung):
+    """The reference of a setup in a folder of results: the runs of the previous rung of the same waveform on the same
+    event, or None for the first rung or if the previous rung has no runs."""
+    n = int(rung.removeprefix("rung"))
+    if n <= 1:
+        return None
+    previous = f"rung{n - 1}"
+    runs = [{"dir": p.parent, "info": json.loads(p.read_text())}
+            for p in sorted(Path(root).glob(f"{event}/{waveform}/{previous}/*/seed*/result.json"))]
+    return {"name": _rung(previous), "runs": runs} if runs else None
+
+
+def _reference(reference, rng):
+    """The pooled equal-weight samples, evidences and total times of the runs of a reference."""
+    samples = [load_samples(r) for r in reference["runs"]]
+    pooled = _pool([equal_weight(x, w, N_JSD, rng) for x, w in samples])
+    z = np.array([r["info"]["log_evidence"] for r in reference["runs"]])
+    spread = np.std(z, ddof=1) if len(z) > 1 else reference["runs"][0]["info"]["log_evidence_error"]
+    times = {}
+    for r in reference["runs"]:
+        times.setdefault(r["info"]["hardware"]["label"], []).append(_total(r["info"]))
+    return {**reference, "pooled": pooled, "log_evidence": float(z.mean()), "log_evidence_spread": float(spread),
+            "times": {label: float(np.median(t)) for label, t in times.items()}}
+
+
+def card(runs, folder, reference=None, rng=None):
+    """Make the card of a setup from its runs: ``card.pdf`` and ``card.png`` in ``folder``.
+
+    The ``reference`` (see ``find_reference``) is drawn in grey under the runs, with the Jensen-Shannon divergence of
+    all the runs together against it, its evidence, and its total time on the same hardware.
+    """
     import corner
     from matplotlib.lines import Line2D
-    from matplotlib.ticker import FixedLocator, MaxNLocator
+    from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, MaxNLocator, NullFormatter
 
     from .plotting import C, use_style
 
@@ -181,6 +209,8 @@ def card(runs, folder, rng=None):
     K = len(keys)
     samples = [load_samples(r) for r in runs]
     pooled, worst = compare(runs, samples, rng)
+    ref = _reference(reference, rng) if reference else None
+    to_ref = {k: jsd(pooled[k], ref["pooled"][k]) for k in keys} if ref else None
     i = rng.choice(len(pooled["M_c"]), N_DRAWS, replace=False)
     rec = reconstruction(runs[0], {k: v[i] for k, v in pooled.items()}, rng)
     labels = list(dict.fromkeys(r["info"]["hardware"]["label"] for r in runs))
@@ -192,7 +222,7 @@ def card(runs, folder, rng=None):
     # the page is laid out in inches from the top left; the top holds the text and the table of runs, the bottom the
     # corner plot (left) and the reconstruction, evidences, times and agreement between the runs (right)
     W, row = 16.5, 0.24
-    settings = _settings_lines(info, differ, tex)
+    settings = _settings_lines(info, differ, tex, runs, ref)
     y_table = 1.25 + 0.24 * len(settings) + 0.15
     y_bottom = y_table + row * (len(runs) + 1) + 0.45
     n_det = len(info["analysis"]["detectors"])
@@ -214,7 +244,15 @@ def card(runs, folder, rng=None):
     ranges = []
     for k in keys:
         lo, hi = np.quantile(pooled[k], [0.001, 0.999])
+        if ref:
+            a_, b_ = np.quantile(ref["pooled"][k], [0.001, 0.999])
+            lo, hi = min(lo, a_), max(hi, b_)
         ranges.append((lo - 0.05 * (hi - lo), hi + 0.05 * (hi - lo)))
+    if ref:
+        corner.corner(np.column_stack([ref["pooled"][k] for k in keys]), fig=fig, labels=[LABELS[k] for k in keys],
+                      range=ranges, bins=30, smooth=1.0, levels=(0.68, 0.95), color=C["reference"],
+                      plot_datapoints=False, fill_contours=True, max_n_ticks=3, label_kwargs={"fontsize": 15},
+                      labelpad=0.1, hist_kwargs={"density": True, "histtype": "stepfilled", "alpha": 0.5, "lw": 0})
     for r, (x, w), c in zip(runs, samples, colours, strict=True):
         label = r["info"]["hardware"]["label"]
         corner.corner(np.column_stack([x[k] for k in keys]), weights=w, fig=fig, labels=[LABELS[k] for k in keys],
@@ -247,13 +285,13 @@ def card(runs, folder, rng=None):
 
     # the runs
     cols = [("", 0.5), ("Hardware", 0.8), ("Seed", 5.0), (r"$\ln Z$", 5.6), ("Iterations", 7.0), ("ESS", 8.0),
-            ("Sampling", 8.9), ("Compilation", 10.0), ("JAX", 11.2), ("Code", 12.0), ("Finished", 13.2)]
+            ("Total", 8.9), ("Compilation", 10.0), ("JAX", 11.2), ("Code", 12.0), ("Finished", 13.2)]
     rows = []
     for r in runs:
         i_ = r["info"]
         rows.append(["", _tex(_chip(i_["hardware"]), tex), str(i_["settings"]["seed"]),
                      rf"${i_['log_evidence']:.2f} \pm {i_['log_evidence_error']:.2f}$", str(i_["n_iterations"]),
-                     f"{i_['ess']:,.0f}", _duration(i_["time_sampling"]), _duration(i_["time_compile"]),
+                     f"{i_['ess']:,.0f}", _duration(_total(i_)), _duration(i_["time_compile"]),
                      i_["code"].get("packages", {}).get("jax", "-"), f"{(i_['code']['commit'] or 'unknown')[:7]}",
                      i_["finished"][:16].replace("T", " ")])
     _table(fig, W, H, cols, rows, y_table, row, 16.0, fontsize=10.5)
@@ -303,16 +341,31 @@ def card(runs, folder, rng=None):
                 pos += 1
         pos += 1
     ordered = [r for label in labels for r in runs if r["info"]["hardware"]["label"] == label]
-    t = np.array([r["info"]["time_sampling"] for r in ordered])
-    minutes = t.max() > 600
+    t = np.array([_total(r["info"]) for r in ordered])
     for xx, r in zip(xs, ordered, strict=True):
         c = colours[runs.index(r)]
         a.errorbar(xx, r["info"]["log_evidence"], r["info"]["log_evidence_error"], fmt="o", color=c, ms=5, lw=1.5)
-        b.plot(xx, r["info"]["time_sampling"] / (60 if minutes else 1), "o", color=c, ms=5)
+        b.plot(xx, _total(r["info"]), "o", color=c, ms=5)
+    if ref:
+        z, dz = ref["log_evidence"], ref["log_evidence_spread"]
+        a.axhspan(z - dz, z + dz, color=C["reference"], alpha=0.3, lw=0)
+        a.axhline(z, color=C["reference"], lw=1.0)
+        start = 0
+        for label in labels:
+            n = sum(r["info"]["hardware"]["label"] == label for r in runs)
+            if label in ref["times"]:
+                b.plot([start - 0.4, start + n - 0.6], [ref["times"][label]] * 2, color=C["reference"], lw=1.5, ls="--")
+                b.text(start - 0.4, ref["times"][label] * 1.15, _tex(ref["name"], tex), fontsize=9, color=C["reference"])
+            start += n + 1
     a.ticklabel_format(axis="y", useOffset=False)
     a.set_ylabel(r"$\ln Z$", fontsize=13)
-    b.set_ylabel(r"$t_{\rm sampling}$ [min]" if minutes else r"$t_{\rm sampling}$ [s]", fontsize=13)
-    b.set_ylim(0, 1.2 * t.max() / (60 if minutes else 1))
+    b.set_yscale("log")
+    b.set_ylabel(r"$t_{\rm total}$ [s]", fontsize=13)
+    top = max([t.max(), *(ref["times"].values() if ref else [])])
+    b.set_ylim(min(t.min(), top) / 3, top * 3)
+    b.yaxis.set_major_locator(LogLocator(subs=(1.0, 2.0, 5.0)))
+    b.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    b.yaxis.set_minor_formatter(NullFormatter())
     for ax in (a, b):
         ax.set_xticks(xs, ticks)
         ax.set_xlim(-0.8, pos - 1.2)
@@ -321,19 +374,21 @@ def card(runs, folder, rng=None):
         ax.minorticks_off()
     y += 1.9 + 0.75
 
-    cols = [("Parameter", xr), ("Median, 90\\%" if tex else "Median, 90%", xr + 1.9),
-            ("Largest JSD [bits]", xr + 3.9)]
+    cols = [("Parameter", xr), ("Median, 90\\%" if tex else "Median, 90%", xr + 1.45),
+            ("Largest JSD [bits]", xr + 2.75)] + ([(f"JSD to {ref['name']} [bits]", xr + 4.2)] if ref else [])
     rows = []
     for k in keys:
         v = worst[k][0] if worst[k] is not None else None
-        rows.append([LABELS[k], _interval(pooled[k]), "-" if v is None else f"{v:.4f}"])
+        rows.append([LABELS[k], _interval(pooled[k]), "-" if v is None else f"{v:.4f}"]
+                    + ([f"{to_ref[k]:.4f}"] if ref else []))
     _table(fig, W, H, cols, rows, y, row, xr + wr, fontsize=10.5)
 
     made = f"gwsl {__version__} ({(_commit() or 'unknown commit')[:7]})"
     fig.text(0.5 / W, 0.2 / H, _tex(f"Made by {made} on {datetime.now(UTC):%Y-%m-%d} from the "
                                     f"{_count(len(runs), 'run')} in {info['event']}/{info['waveform']}/{info['rung']}. "
                                     "Each colour is one run and each line style one kind of hardware, and the contours "
-                                    "hold 68 and 95 per cent of each run's posterior.\nThe signal is reconstructed from "
+                                    "hold 68 and 95 per cent of each run's posterior"
+                                    + (f", with {ref['name']} in grey" if ref else "") + ".\nThe signal is reconstructed from "
                                     f"{N_DRAWS} draws from all the runs together, with the phase drawn from its "
                                     "conditional posterior, and the largest JSD is between the one-dimensional marginals "
                                     f"of any two runs, from {N_JSD} samples of each.", tex), fontsize=9,
@@ -365,8 +420,8 @@ def _table(fig, W, H, cols, rows, y0, row, x_end, fontsize):
             fig.text(x / W, 1 - (y0 + row * (j + 1.5)) / H, v, fontsize=fontsize, va="center")
 
 
-def _settings_lines(info, differ, tex):
-    """The lines that say what was run, with a warning if the runs do not share it."""
+def _settings_lines(info, differ, tex, runs=(), ref=None):
+    """The lines that say what was run and what it is compared with, with a warning if the runs do not share it."""
     from .plotting import C
 
     a, d, s = info["analysis"], info["data"], info["settings"]
@@ -377,11 +432,31 @@ def _settings_lines(info, differ, tex):
              f"a reference frequency of {a['f_ref']:g} Hz."),
              f"Prior: {_prior(a['prior'])}.",
              "Sampler: " + ", ".join(f"{k} = {v}" for k, v in s.items() if k != "seed") + ".",
-             f"{_rung(info['rung']).capitalize()}: {RUNGS.get(info['rung'], info['rung'])}."]
+             f"{_rung(info['rung']).capitalize()}: {DESCRIPTIONS.get(info['rung'], info['rung'])}."]
+    if ref:
+        speed = []
+        for label in dict.fromkeys(r["info"]["hardware"]["label"] for r in runs):
+            if label in ref["times"]:
+                mine = np.median([_total(r["info"]) for r in runs if r["info"]["hardware"]["label"] == label])
+                name = _chip(next(r["info"]["hardware"] for r in runs if r["info"]["hardware"]["label"] == label))
+                speed.append(f"{ref['times'][label] / mine:.1f} times faster on the {name}")
+        lines.append(f"Reference: {ref['name']} ({_count(len(ref['runs']), 'run')}), with ln Z = "
+                     f"{ref['log_evidence']:.2f} +/- {ref['log_evidence_spread']:.2f}"
+                     + (f"; this rung is {', '.join(speed)} (median total time)" if speed else "") + ".")
     out = [(_tex(line, tex), "k") for line in lines]
     if differ:
         out.append((_tex(f"Warning: the runs do not all share the same {', '.join(differ)}.", tex), C["comparison"]))
     return out
+
+
+def _pool(draws):
+    """Equal-weight samples of several runs put together."""
+    return {k: np.concatenate([d[k] for d in draws]) for k in draws[0]}
+
+
+def _total(info):
+    """The total time of a run [s]: the sampling time for runs that record nothing else."""
+    return info.get("time_total", info["time_sampling"])
 
 
 def _chip(hw):
@@ -405,7 +480,7 @@ def event_card(root, event, setups):
     """Write the README of an event, with one line per setup."""
     lines = [f"# {event}", "", (f"The results for {event}, with one line per setup (a waveform and a rung of the ladder). "
              "Each setup has its own card, with every run of it."), "",
-             "| Waveform | Rung | Runs | Hardware | ln Z | Sampling (median) |", "|---|---|---|---|---|---|"]
+             "| Waveform | Rung | Runs | Hardware | ln Z | Total time (median) |", "|---|---|---|---|---|---|"]
     lines += [_setup_row(s, Path(root) / event) for s in setups]
     (Path(root) / event / "README.md").write_text("\n".join(lines) + "\n")
 
@@ -415,7 +490,7 @@ def dataset_card(root, setups, repo_id=None):
     root = Path(root)
     repo_id = repo_id or "<namespace>/<name>"
     columns = ["event", "waveform", "rung", "hardware", "seed", "log_evidence", "log_evidence_error", "n_iterations",
-               "ess", "time_sampling", "time_compile", "code_commit", "data_revision", "finished", "path"]
+               "ess", "time_total", "time_sampling", "time_compile", "code_commit", "data_revision", "finished", "path"]
     with open(root / "runs.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(columns)
@@ -424,7 +499,7 @@ def dataset_card(root, setups, repo_id=None):
                 i = r["info"]
                 w.writerow([i["event"], i["waveform"], i["rung"], i["hardware"]["label"], i["settings"]["seed"],
                             f"{i['log_evidence']:.4f}", f"{i['log_evidence_error']:.4f}", i["n_iterations"],
-                            f"{i['ess']:.1f}", f"{i['time_sampling']:.2f}", f"{i['time_compile']:.2f}",
+                            f"{i['ess']:.1f}", f"{_total(i):.2f}", f"{i['time_sampling']:.2f}", f"{i['time_compile']:.2f}",
                             i["code"]["commit"], i["data"].get("revision", i["data"]["source"]), i["finished"],
                             _rel(r["dir"], root)])
     n_runs = sum(len(s["runs"]) for s in setups)
@@ -452,7 +527,7 @@ can be compared. The data for every event come from
 revision of the dataset it used. At present there {'is' if len(setups) == 1 else 'are'} {_count(len(setups), 'setup')}
 and {_count(n_runs, 'run')}:
 
-| Event | Waveform | Rung | Runs | Hardware | ln Z | Sampling (median) |
+| Event | Waveform | Rung | Runs | Hardware | ln Z | Total time (median) |
 |---|---|---|---|---|---|---|
 """ + "\n".join(f"| [{s['event']}]({s['event']}) " + _setup_row(s, root) for s in setups) + f"""
 
@@ -493,7 +568,7 @@ def build(root, repo_id=None, only=None, log=print):
         if only is None or key in only:
             if log:
                 log(f"{'/'.join(key)}: {_count(len(mine), 'run')}")
-            card(mine, folder)
+            card(mine, folder, find_reference(root, *key))
             setup_readme(folder, mine)
         setups.append({"event": key[0], "waveform": key[1], "rung": key[2], "runs": mine, "folder": folder,
                        "hardware": _by_hardware(mine)})
@@ -526,7 +601,8 @@ def publish(root, repo_id, private=True, message=None, log=print):
     head = api.repo_info(repo_id, repo_type="dataset").sha
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
-        patterns = ["*/*/*/*/seed*/result.json", *(f"{'/'.join(k)}/*/seed*/samples.npz" for k in touched)]
+        previous = {(e, w, f"rung{int(r.removeprefix('rung')) - 1}") for e, w, r in touched}
+        patterns = ["*/*/*/*/seed*/result.json", *(f"{'/'.join(k)}/*/seed*/samples.npz" for k in touched | previous)]
         snapshot_download(repo_id, repo_type="dataset", revision=head, local_dir=stage, allow_patterns=patterns)
         files = []
         for r in local:
@@ -585,7 +661,7 @@ def _by_hardware(runs):
 def _setup_row(s, start):
     runs = s["runs"]
     z = [r["info"]["log_evidence"] for r in runs]
-    times = "; ".join(f"{name.replace('NVIDIA ', '')}: {_duration(np.median([r['info']['time_sampling'] for r in rs]))}"
+    times = "; ".join(f"{name.replace('NVIDIA ', '')}: {_duration(np.median([_total(r['info']) for r in rs]))}"
                       for name, rs in s["hardware"].items())
     lnz = f"{np.mean(z):.2f} ± {np.std(z, ddof=1):.2f}" if len(z) > 1 else f"{z[0]:.2f}"
     return (f"| {s['waveform']} | [{_rung(s['rung'])}]({_rel(s['folder'], start)}) | {len(runs)} | "
