@@ -27,7 +27,9 @@ nav:
   - The data: data.md
   - The detector response: detectors.md
   - The waveform: waveforms.md
+  - The likelihood: likelihood.md
   - Reference:
       - gwsl.data: reference/data.md
       - gwsl.detectors: reference/detectors.md
       - gwsl.waveforms: reference/waveforms.md
+      - gwsl.likelihood: reference/likelihood.md

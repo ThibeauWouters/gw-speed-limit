@@ -26,5 +26,8 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/gwsl"]
 
+[tool.pytest.ini_options]
+markers = ["network: needs to download data from Hugging Face"]
+
 [tool.ruff]
 line-length = 120
