@@ -1,0 +1,120 @@
+"""A matched-filter search, which finds a first estimate of the signal from the data alone.
+
+Relative binning needs a fiducial waveform close to the signal, and in a catalogue analysis nothing is known about
+the signal beforehand other than the trigger time. We therefore filter the data with a small bank of IMRPhenomD
+templates of the dominant mode, over arrival times within a short window around the trigger time in each detector,
+and keep the template with the largest network signal-to-noise ratio, together with its arrival time in each
+detector. The bank is coarse, since the fiducial only has to be good enough for a first round of sampling, after which
+it is refitted (see ``gwsl.relbin``).
+
+For a template h of unit distance and the data d, the signal-to-noise ratio maximised over the phase, as a function of
+the arrival time t, is
+
+    rho^2(t) = |<d | h e^{-2 pi i f t}>|^2 / <h | h>,
+
+and all arrival times are computed at once with an inverse FFT.
+"""
+from dataclasses import dataclass
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from .waveforms import phenomd
+
+BANK_STEP = 0.01                   # spacing of the bank in ln M_c
+BANK_Q = (1.0, 0.5, 0.25)          # mass ratios of the bank
+BANK_CHI = (-0.2, 0.15, 0.5)       # spins of the bank (the same for both black holes)
+WINDOW = 0.15                      # largest offset of the arrival time from the trigger time in each detector [s]
+
+
+@dataclass
+class Trigger:
+    """The loudest template of the search.
+
+    Attributes:
+        M_c, q, chi: its chirp mass [solar masses], mass ratio and (equal, aligned) spins.
+        snr: the network signal-to-noise ratio, i.e. the square root of the sum over detectors of rho^2.
+        snr_detectors: the signal-to-noise ratio in each detector.
+        t_detectors: the arrival time in each detector, relative to the start of the segment [s].
+        n_templates: the number of templates in the bank.
+    """
+
+    M_c: float
+    q: float
+    chi: float
+    snr: float
+    snr_detectors: dict
+    t_detectors: dict
+    n_templates: int
+
+
+def template_bank(M_c_range, q_min=0.0, step=BANK_STEP, q=BANK_Q, chi=BANK_CHI):
+    """A bank evenly spaced in ln M_c within ``M_c_range``, on a grid of mass ratios above ``q_min`` and equal spins.
+
+    Returns:
+        The chirp mass, mass ratio and spin of each template, as three arrays.
+    """
+    M_c = np.clip(np.exp(np.arange(np.log(M_c_range[0]), np.log(M_c_range[1]), step)), *M_c_range)
+    grid = np.meshgrid(M_c, [x for x in q if x >= q_min], chi, indexing="ij")
+    return tuple(g.ravel() for g in grid)
+
+
+def matched_filter(fd, detectors, t_trigger, f_ref, window=WINDOW):
+    """Build the matched filter of the data of an event.
+
+    Args:
+        fd: the data in the frequency domain (a ``gwsl.data.FrequencyData``).
+        detectors: the names of the detectors.
+        t_trigger: the trigger time relative to the start of the segment [s].
+        f_ref: the reference frequency of the waveform [Hz].
+        window: the largest offset of the arrival time from the trigger time [s].
+
+    Returns:
+        A function of arrays of chirp masses, mass ratios and spins (one template each), which returns for each
+        template and detector the largest rho^2 within the window and the arrival time at which it is reached, relative
+        to the start of the segment [s].
+    """
+    f = jnp.asarray(fd.f)
+    n_fft = 1 << int(np.ceil(np.log2(len(fd.f))))
+    t = np.arange(n_fft) / (n_fft * fd.df)                           # arrival times, periodic over the segment
+    offset = (t - t_trigger + 0.5 / fd.df) % (1 / fd.df) - 0.5 / fd.df
+    inside = jnp.asarray(np.abs(offset) <= window)
+    t = jnp.asarray(t)
+    weight = {det: 4 * fd.df / jnp.asarray(fd.psd[det]) for det in detectors}
+    data = {det: jnp.asarray(fd.data[det]) * weight[det] for det in detectors}
+
+    def one(M_c, q, chi):
+        h, _ = phenomd(f, M_c, q, chi, chi, 1.0, 0.0, f_ref)         # face-on: h_+ is the (2, 2) mode alone
+        rho2, arrival = [], []
+        for det in detectors:
+            norm = jnp.sum(weight[det] * jnp.abs(h) ** 2)
+            x = jnp.zeros(n_fft, complex).at[: len(f)].set(jnp.conj(h) * data[det])
+            r = jnp.where(inside, jnp.abs(n_fft * jnp.fft.ifft(x)) ** 2 / norm, -1.0)
+            rho2.append(jnp.max(r))
+            arrival.append(t[jnp.argmax(r)])
+        return jnp.stack(rho2), jnp.stack(arrival)
+
+    return jax.jit(jax.vmap(one))
+
+
+def search(fd, detectors, t_trigger, f_ref, bounds, window=WINDOW):
+    """Find the loudest template of the bank in the data of an event.
+
+    Args:
+        fd: the data in the frequency domain (a ``gwsl.data.FrequencyData``).
+        detectors: the names of the detectors.
+        t_trigger: the trigger time relative to the start of the segment [s].
+        f_ref: the reference frequency of the waveform [Hz].
+        bounds: the ranges of the prior (a ``gwsl.prior.Bounds``), which set the range of the bank.
+        window: the largest offset of the arrival time from the trigger time [s].
+
+    Returns:
+        A ``Trigger``.
+    """
+    bank = template_bank(bounds.M_c, bounds.q_min)
+    rho2, arrival = (np.asarray(x) for x in matched_filter(fd, detectors, t_trigger, f_ref, window)(*bank))
+    j = int(np.argmax(rho2.sum(axis=1)))
+    return Trigger(float(bank[0][j]), float(bank[1][j]), float(bank[2][j]), float(np.sqrt(rho2[j].sum())),
+                   {det: float(np.sqrt(rho2[j, i])) for i, det in enumerate(detectors)},
+                   {det: float(arrival[j, i]) for i, det in enumerate(detectors)}, len(bank[0]))
