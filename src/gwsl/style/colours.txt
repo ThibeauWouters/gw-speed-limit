@@ -1,0 +1,9 @@
+# One role -> one colour, used by every figure (gwsl.plotting.C): orange for our result, pink and purple for
+# comparisons, light blue for data, black (dashed) for truth or reference values, grey for published posteriors.
+main:        #ff6600   # our result (the runs a figure is about)
+comparison:  #c2187a   # a second rung, waveform or hardware
+comparison2: #6a3d9a   # a third
+reference:   #808080   # published reference posteriors (the LVK), drawn filled in grey
+data:        #6baed6   # strain
+truth:       #000000   # truth or reference values, dashed
+comparison3: #08519c   # a fourth

@@ -1,0 +1,618 @@
+"""Cards for a folder of results, so that the folder can be put on Hugging Face as it is.
+
+A folder of results holds one folder per run, ``<event>/<waveform>/<rung>/<hardware>/seed<N>``, as written by
+``gwsl.run.save``. We refer to an event, waveform and rung together as a *setup*. The card of a setup is a single page,
+``card.pdf``, which puts every run of the setup together, whatever its seed and hardware and whoever ran it: what was
+run, a table of the runs, the posterior of every run, the data with the reconstructed signal, the evidences and run
+times, and the agreement between the runs. The layout is as follows:
+
+    <root>/README.md                                  one line per setup, and the layout
+    <root>/runs.csv                                   one row per run, which the Hugging Face viewer shows as a table
+    <root>/<event>/README.md                          the setups of an event
+    <root>/<event>/<waveform>/<rung>/card.pdf         the card of a setup
+    <root>/<event>/<waveform>/<rung>/card.png         the same page as an image, which the README shows
+    <root>/<event>/<waveform>/<rung>/README.md
+
+A card depends only on the runs in the folder of its setup (and on the data of the event, from the dataset), so adding
+runs to a setup and remaking its card is all that is needed to update it, whoever made the runs and whenever.
+"""
+import csv
+import json
+from datetime import UTC, datetime
+from itertools import combinations
+from pathlib import Path
+
+import numpy as np
+
+from . import __version__
+from .run import _commit
+
+PARAMETERS = ["M_c", "q", "chi_1", "chi_2", "d_L", "iota", "ra", "dec", "psi", "t_c"]
+LABELS = {"M_c": r"$\mathcal{M}$ [M$_\odot$]", "q": r"$q$", "chi_1": r"$\chi_1$", "chi_2": r"$\chi_2$",
+          "d_L": r"$d_L$ [Mpc]", "iota": r"$\iota$", "ra": r"$\alpha$", "dec": r"$\delta$", "psi": r"$\psi$",
+          "t_c": r"$t_c - t_{\rm trig}$ [ms]"}
+RUNGS = {"rung1": "the unoptimised analysis, i.e. the likelihood on the full frequency grid, marginalised over the "
+                  "phase, in double precision, and the nested slice sampler"}
+LINESTYLES = ["-", "--", ":", "-."]   # one per kind of hardware; each run has its own colour
+N_DRAWS = 200          # posterior draws for the waveform reconstruction
+N_JSD = 5000           # equal-weight samples per run for the Jensen-Shannon divergences
+
+
+def find_runs(root):
+    """Every run under ``root``, as a list of dictionaries with the folder of the run (``dir``) and its
+    ``result.json`` (``info``), sorted by setup, hardware and seed."""
+    runs = [{"dir": p.parent, "info": json.loads(p.read_text())} for p in Path(root).glob("*/*/*/*/seed*/result.json")]
+    return sorted(runs, key=lambda r: (*setup_of(r), r["info"]["hardware"]["label"], r["info"]["settings"]["seed"]))
+
+
+def setup_of(run):
+    """The setup of a run: its event, waveform and rung."""
+    i = run["info"]
+    return i["event"], i["waveform"], i["rung"]
+
+
+def load_samples(run, keys=PARAMETERS):
+    """The samples of the physical parameters of a run (``t_c`` in ms), and their normalised weights."""
+    with np.load(run["dir"] / "samples.npz") as z:
+        x = {k: np.asarray(z[k], dtype=float) for k in keys}
+        w = np.asarray(z["weights"], dtype=float)
+    if "t_c" in x:
+        x["t_c"] = 1e3 * x["t_c"]
+    return x, w / w.sum()
+
+
+def equal_weight(x, w, n, rng):
+    """``n`` samples drawn from weighted samples, with replacement."""
+    i = rng.choice(len(w), size=n, p=w)
+    return {k: v[i] for k, v in x.items()}
+
+
+def jsd(a, b, n_grid=300):
+    """The Jensen-Shannon divergence between the distributions of two sets of samples [bits], from Gaussian kernel
+    density estimates."""
+    from scipy.stats import gaussian_kde
+
+    lo, hi = min(a.min(), b.min()), max(a.max(), b.max())
+    if hi <= lo:
+        return 0.0
+    grid = np.linspace(lo, hi, n_grid)
+    p, q = gaussian_kde(a)(grid), gaussian_kde(b)(grid)
+    p, q = p / p.sum(), q / q.sum()
+    m = (p + q) / 2
+
+    def kl(u, v):
+        keep = u > 0
+        return np.sum(u[keep] * np.log2(u[keep] / v[keep]))
+
+    return 0.5 * kl(p, m) + 0.5 * kl(q, m)
+
+
+
+def reconstruction(run, draws, rng):
+    """The whitened data of each detector, and the whitened signal of each posterior draw.
+
+    The phase is not sampled, since the likelihood is marginalised over it, so for each draw we draw the phase from its
+    conditional posterior given the other parameters, which is a von Mises distribution. Returns, for each detector,
+    the times relative to the trigger [s], the whitened data and the whitened signals (one row per draw), in units of
+    the standard deviation of the noise.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    from .data import frequency_domain
+    from .detectors import OMEGA_EARTH, detector, project, response, sidereal_time
+    from .run import get_event
+    from .waveforms import phenomd
+
+    data = run["info"]["data"]
+    if "revision" in data:
+        event, _ = get_event(run["info"]["event"], data["commit"])
+    elif Path(data["source"]).is_dir():
+        event, _ = get_event(data["source"])
+    else:
+        return None
+    s = event.settings
+    fd = frequency_domain(event)
+    f = jnp.asarray(fd.f)
+    gmst = sidereal_time(s["trigger_time"])
+    t_trigger = s["trigger_time"] - fd.t_start
+    dets = [detector(name) for name in event.detectors]
+
+    def signal(p):
+        h_plus, h_cross = phenomd(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"], p["d_L"], p["iota"], s["f_ref"])
+        out = []
+        for det in dets:
+            f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])
+            out.append(project(f, h_plus, h_cross, f_plus, f_cross, t_trigger + p["t_c"] + delay))
+        return jnp.stack(out)
+
+    p = {k: jnp.asarray(v) for k, v in draws.items()}
+    p["t_c"] = p["t_c"] / 1e3
+    h = np.asarray(jax.jit(jax.vmap(signal))(p))
+    weight = np.stack([4 * fd.df / fd.psd[det] for det in event.detectors])
+    d = np.stack([fd.data[det] for det in event.detectors])
+    d_h = np.sum(np.conj(d) * weight * h, axis=(1, 2))
+    phase = rng.vonmises(-np.angle(d_h), np.abs(d_h))
+    h = h * np.exp(1j * phase)[:, None, None]
+    out = {}
+    duration = s["duration"]
+    for j, det in enumerate(event.detectors):
+        rate = event.strain[det][2]
+        n = round(duration * rate)
+        args = (round(fd.f[0] / fd.df), np.sqrt(fd.psd[det] * duration / 2), n)
+        out[det] = {"t": fd.t_start + np.arange(n) / rate - s["trigger_time"], "data": _whiten(d[j], *args),
+                    "model": _whiten(h[:, j], *args)}
+    return out
+
+
+def _whiten(x, i0, norm, n):
+    """The whitened time series of a Fourier transform held from frequency bin i0 on, for a segment of n samples, in
+    units of the standard deviation of the noise (norm is the square root of S_n T / 2)."""
+    full = np.zeros(x.shape[:-1] + (n // 2 + 1,), complex)
+    full[..., i0:i0 + x.shape[-1]] = x / norm
+    return np.fft.irfft(full, n) * np.sqrt(n)
+
+
+
+def compare(runs, samples, rng):
+    """The pooled equal-weight samples of all the runs, and for each parameter the largest Jensen-Shannon divergence
+    between the one-dimensional marginals of any two runs [bits], with the two runs."""
+    draws = [equal_weight(x, w, N_JSD, rng) for x, w in samples]
+    pooled = {k: np.concatenate([d[k] for d in draws]) for k in draws[0]}
+    worst = {}
+    for k in PARAMETERS:
+        pairs = [(jsd(draws[a][k], draws[b][k]), a, b) for a, b in combinations(range(len(runs)), 2)]
+        worst[k] = max(pairs) if pairs else None
+    return pooled, worst
+
+
+def card(runs, folder, rng=None):
+    """Make the card of a setup from its runs: ``card.pdf`` and ``card.png`` in ``folder``."""
+    import corner
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import FixedLocator, MaxNLocator
+
+    from .plotting import C, use_style
+
+    rng = np.random.default_rng(0) if rng is None else rng
+    plt = use_style()
+    tex = plt.rcParams["text.usetex"]
+    keys = PARAMETERS
+    K = len(keys)
+    samples = [load_samples(r) for r in runs]
+    pooled, worst = compare(runs, samples, rng)
+    i = rng.choice(len(pooled["M_c"]), N_DRAWS, replace=False)
+    rec = reconstruction(runs[0], {k: v[i] for k, v in pooled.items()}, rng)
+    labels = list(dict.fromkeys(r["info"]["hardware"]["label"] for r in runs))
+    colours = run_colours(len(runs))
+    style = {label: LINESTYLES[j % len(LINESTYLES)] for j, label in enumerate(labels)}
+    info = runs[0]["info"]
+    differ = _differences(runs)
+
+    # the page is laid out in inches from the top left; the top holds the text and the table of runs, the bottom the
+    # corner plot (left) and the reconstruction, evidences, times and agreement between the runs (right)
+    W, row = 16.5, 0.24
+    settings = _settings_lines(info, differ, tex)
+    y_table = 1.25 + 0.24 * len(settings) + 0.15
+    y_bottom = y_table + row * (len(runs) + 1) + 0.45
+    n_det = len(info["analysis"]["detectors"])
+    right = [("rec", 1.25 * n_det + 0.15), ("runs", 1.9), ("table", row * (K + 1) + 0.1)]
+    side = sum(h for _, h in right) + 0.75 * len(right)
+    H = y_bottom + max(9.2, side + 0.25) + 0.3
+    fig = plt.figure(figsize=(W, H))
+
+    def box(x0, y0, w, h):
+        return [x0 / W, 1 - (y0 + h) / H, w / W, h / H]
+
+    # corner plot of every run, one colour per hardware, made first since corner needs the figure's only axes
+    x0, y0, size = 0.95, y_bottom + 0.05, 8.3
+    gs = fig.add_gridspec(K, K, left=x0 / W, right=(x0 + size) / W, top=1 - y0 / H, bottom=1 - (y0 + size) / H,
+                          wspace=0.06, hspace=0.06)
+    for a in range(K):
+        for b in range(K):
+            fig.add_subplot(gs[a, b])
+    ranges = []
+    for k in keys:
+        lo, hi = np.quantile(pooled[k], [0.001, 0.999])
+        ranges.append((lo - 0.05 * (hi - lo), hi + 0.05 * (hi - lo)))
+    for r, (x, w), c in zip(runs, samples, colours, strict=True):
+        label = r["info"]["hardware"]["label"]
+        corner.corner(np.column_stack([x[k] for k in keys]), weights=w, fig=fig, labels=[LABELS[k] for k in keys],
+                      range=ranges, bins=30, smooth=1.0, levels=(0.68, 0.95), color=c,
+                      plot_datapoints=False, plot_density=False, fill_contours=False, no_fill_contours=True,
+                      max_n_ticks=3, label_kwargs={"fontsize": 15}, labelpad=0.1,
+                      contour_kwargs={"linewidths": 1.0, "linestyles": style[label]},
+                      hist_kwargs={"density": True, "histtype": "step", "lw": 1.0, "ls": style[label]})
+    # ticks away from the edges of each panel, so that the labels of neighbouring panels never touch
+    ticks = []
+    for lo, hi in ranges:
+        inner = (lo + 0.15 * (hi - lo), hi - 0.15 * (hi - lo))
+        ticks.append([t for t in MaxNLocator(3).tick_values(*inner) if inner[0] <= t <= inner[1]])
+    grid = np.array(fig.axes).reshape(K, K)
+    for a in range(K):
+        for b in range(a + 1):
+            ax = grid[a, b]
+            ax.tick_params(labelsize=9)
+            ax.minorticks_off()
+            ax.xaxis.set_major_locator(FixedLocator(ticks[b]))
+            if b < a:
+                ax.yaxis.set_major_locator(FixedLocator(ticks[a]))
+
+    # title and what was run
+    fig.text(0.5 / W, 1 - 0.35 / H, _tex(info["event"], tex), fontsize=26, va="top")
+    fig.text(0.5 / W, 1 - 0.85 / H, _tex(f"{info['waveform']}, {_rung(info['rung'])}; {_count(len(runs), 'run')} on "
+                                         f"{_count(len(labels), 'kind')} of hardware", tex), fontsize=15, va="top")
+    for j, (text, c) in enumerate(settings):
+        fig.text(0.5 / W, 1 - (1.3 + 0.24 * j) / H, text, fontsize=10.5, va="top", color=c)
+
+    # the runs
+    cols = [("", 0.5), ("Hardware", 0.8), ("Seed", 5.0), (r"$\ln Z$", 5.6), ("Iterations", 7.0), ("ESS", 8.0),
+            ("Sampling", 8.9), ("Compilation", 10.0), ("JAX", 11.2), ("Code", 12.0), ("Finished", 13.2)]
+    rows = []
+    for r in runs:
+        i_ = r["info"]
+        rows.append(["", _tex(_chip(i_["hardware"]), tex), str(i_["settings"]["seed"]),
+                     rf"${i_['log_evidence']:.2f} \pm {i_['log_evidence_error']:.2f}$", str(i_["n_iterations"]),
+                     f"{i_['ess']:,.0f}", _duration(i_["time_sampling"]), _duration(i_["time_compile"]),
+                     i_["code"].get("packages", {}).get("jax", "-"), f"{(i_['code']['commit'] or 'unknown')[:7]}",
+                     i_["finished"][:16].replace("T", " ")])
+    _table(fig, W, H, cols, rows, y_table, row, 16.0, fontsize=10.5)
+    for j, r in enumerate(runs):
+        y = 1 - (y_table + row * (j + 1.5)) / H
+        label = r["info"]["hardware"]["label"]
+        fig.add_artist(Line2D([0.5 / W, 0.72 / W], [y, y], transform=fig.transFigure, color=colours[j], lw=2.5,
+                              ls=style[label]))
+
+    # right column
+    xr, wr = 10.4, 5.6
+    y = y_bottom + 0.3
+    t_lo = -float(np.clip(2.18 * (1.21 / np.median(pooled["M_c"])) ** (5 / 3) * (100 / 40.0) ** (8 / 3), 0.15, 0.4))
+    tm = np.median(pooled["t_c"]) / 1e3
+    axs = []
+    for j, det in enumerate(info["analysis"]["detectors"]):
+        ax = fig.add_axes(box(xr, y + 1.25 * j, wr, 1.15), sharex=axs[0] if axs else None)
+        if rec is not None:
+            d = rec[det]
+            m = (d["t"] > tm + t_lo - 0.05) & (d["t"] < tm + 0.1)
+            ax.plot(d["t"][m], d["data"][m], color=C["data"], lw=0.8, label="whitened data")
+            lo, med, hi = np.percentile(d["model"][:, m], [5, 50, 95], axis=0)
+            ax.fill_between(d["t"][m], lo, hi, color=C["reference"], alpha=0.6, lw=0,
+                            label=r"signal, 90\% of the posterior" if tex else "signal, 90% of the posterior")
+            ax.plot(d["t"][m], med, color=C["truth"], lw=0.8)
+        ax.set_xlim(tm + t_lo, tm + 0.05)
+        ax.text(0.985, 0.92, det, transform=ax.transAxes, fontsize=13, va="top", ha="right")
+        ax.set_ylabel(r"$\sigma$", fontsize=13)
+        ax.tick_params(labelsize=9)
+        if j < n_det - 1:
+            plt.setp(ax.get_xticklabels(), visible=False)
+        axs.append(ax)
+    axs[-1].set_xlabel(r"$t - t_{\rm trig}$ [s]", fontsize=13)
+    if rec is not None:
+        axs[0].legend(loc="lower left", bbox_to_anchor=(0, 1.0), fontsize=10, ncol=2, frameon=False,
+                      borderaxespad=0.1)
+    y += 1.25 * n_det + 0.15 + 0.75
+
+    a = fig.add_axes(box(xr, y, 2.5, 1.9))
+    b = fig.add_axes(box(xr + 3.1, y, 2.5, 1.9))
+    pos, xs, ticks = 0, [], []
+    for label in labels:
+        for r in runs:
+            if r["info"]["hardware"]["label"] == label:
+                xs.append(pos)
+                ticks.append(str(r["info"]["settings"]["seed"]))
+                pos += 1
+        pos += 1
+    ordered = [r for label in labels for r in runs if r["info"]["hardware"]["label"] == label]
+    t = np.array([r["info"]["time_sampling"] for r in ordered])
+    minutes = t.max() > 600
+    for xx, r in zip(xs, ordered, strict=True):
+        c = colours[runs.index(r)]
+        a.errorbar(xx, r["info"]["log_evidence"], r["info"]["log_evidence_error"], fmt="o", color=c, ms=5, lw=1.5)
+        b.plot(xx, r["info"]["time_sampling"] / (60 if minutes else 1), "o", color=c, ms=5)
+    a.ticklabel_format(axis="y", useOffset=False)
+    a.set_ylabel(r"$\ln Z$", fontsize=13)
+    b.set_ylabel(r"$t_{\rm sampling}$ [min]" if minutes else r"$t_{\rm sampling}$ [s]", fontsize=13)
+    b.set_ylim(0, 1.2 * t.max() / (60 if minutes else 1))
+    for ax in (a, b):
+        ax.set_xticks(xs, ticks)
+        ax.set_xlim(-0.8, pos - 1.2)
+        ax.set_xlabel("seed", fontsize=13)
+        ax.tick_params(labelsize=9)
+        ax.minorticks_off()
+    y += 1.9 + 0.75
+
+    cols = [("Parameter", xr), ("Median, 90\\%" if tex else "Median, 90%", xr + 1.9),
+            ("Largest JSD [bits]", xr + 3.9)]
+    rows = []
+    for k in keys:
+        v = worst[k][0] if worst[k] is not None else None
+        rows.append([LABELS[k], _interval(pooled[k]), "-" if v is None else f"{v:.4f}"])
+    _table(fig, W, H, cols, rows, y, row, xr + wr, fontsize=10.5)
+
+    made = f"gwsl {__version__} ({(_commit() or 'unknown commit')[:7]})"
+    fig.text(0.5 / W, 0.2 / H, _tex(f"Made by {made} on {datetime.now(UTC):%Y-%m-%d} from the "
+                                    f"{_count(len(runs), 'run')} in {info['event']}/{info['waveform']}/{info['rung']}. "
+                                    "Each colour is one run and each line style one kind of hardware, and the contours "
+                                    "hold 68 and 95 per cent of each run's posterior.\nThe signal is reconstructed from "
+                                    f"{N_DRAWS} draws from all the runs together, with the phase drawn from its "
+                                    "conditional posterior, and the largest JSD is between the one-dimensional marginals "
+                                    f"of any two runs, from {N_JSD} samples of each.", tex), fontsize=9,
+             color=C["reference"], va="bottom", linespacing=1.5)
+    folder.mkdir(parents=True, exist_ok=True)
+    fig.savefig(folder / "card.pdf", bbox_inches=None)
+    fig.savefig(folder / "card.png", dpi=110, bbox_inches=None)
+    plt.close(fig)
+
+
+def run_colours(n):
+    """One colour per run, evenly spaced along the plasma colour map (without its palest end)."""
+    from matplotlib import colormaps
+
+    return [colormaps["plasma"](x) for x in (np.linspace(0.0, 0.85, n) if n > 1 else [0.55])]
+
+
+def _table(fig, W, H, cols, rows, y0, row, x_end, fontsize):
+    """A table with rules above and below the header and at the bottom, from y0 inches below the top of the page."""
+    from matplotlib.lines import Line2D
+
+    x0 = cols[0][1]
+    for y in (y0, y0 + row, y0 + row * (len(rows) + 1) + 0.04):
+        fig.add_artist(Line2D([x0 / W, x_end / W], [1 - y / H] * 2, transform=fig.transFigure, color="k", lw=0.8))
+    for name, x in cols:
+        fig.text(x / W, 1 - (y0 + row / 2) / H, name, fontsize=fontsize, va="center")
+    for j, values in enumerate(rows):
+        for (_, x), v in zip(cols, values, strict=True):
+            fig.text(x / W, 1 - (y0 + row * (j + 1.5)) / H, v, fontsize=fontsize, va="center")
+
+
+def _settings_lines(info, differ, tex):
+    """The lines that say what was run, with a warning if the runs do not share it."""
+    from .plotting import C
+
+    a, d, s = info["analysis"], info["data"], info["settings"]
+    data = (f"{d['source']} at {d['revision']} (commit {d['commit'][:12]})" if "revision" in d else
+            f"read from {d['source']}")
+    lines = [(f"Data: {data}; {'+'.join(a['detectors'])}; a {a['duration']:g} s segment ending "
+             f"{a['post_trigger_duration']:g} s after the trigger time, GPS {a['trigger_time']}; the band {_band(a)}; "
+             f"a reference frequency of {a['f_ref']:g} Hz."),
+             f"Prior: {_prior(a['prior'])}.",
+             "Sampler: " + ", ".join(f"{k} = {v}" for k, v in s.items() if k != "seed") + ".",
+             f"{_rung(info['rung']).capitalize()}: {RUNGS.get(info['rung'], info['rung'])}."]
+    out = [(_tex(line, tex), "k") for line in lines]
+    if differ:
+        out.append((_tex(f"Warning: the runs do not all share the same {', '.join(differ)}.", tex), C["comparison"]))
+    return out
+
+
+def _chip(hw):
+    name = hw["name"].replace("NVIDIA ", "")
+    if hw.get("platform") == "cpu":
+        name = f"{name[:40]}, {hw.get('threads')} threads"
+    return name
+
+
+def setup_readme(folder, runs):
+    """The README of a setup, which shows the card."""
+    event, waveform, rung = setup_of(runs[0])
+    text = (f"# {event}: {waveform}, {_rung(rung)}\n\n"
+            f"Every run of {waveform} at {_rung(rung)} on {event}: {_count(len(runs), 'run')} on "
+            f"{_count(len({r['info']['hardware']['label'] for r in runs}), 'kind')} of hardware. The card is "
+            "[card.pdf](card.pdf), and each run is in `<hardware>/seed<N>/`.\n\n![The card](card.png)\n")
+    (folder / "README.md").write_text(text)
+
+
+def event_card(root, event, setups):
+    """Write the README of an event, with one line per setup."""
+    lines = [f"# {event}", "", (f"The results for {event}, with one line per setup (a waveform and a rung of the ladder). "
+             "Each setup has its own card, with every run of it."), "",
+             "| Waveform | Rung | Runs | Hardware | ln Z | Sampling (median) |", "|---|---|---|---|---|---|"]
+    lines += [_setup_row(s, Path(root) / event) for s in setups]
+    (Path(root) / event / "README.md").write_text("\n".join(lines) + "\n")
+
+
+def dataset_card(root, setups, repo_id=None):
+    """Write the README of the whole folder, and ``runs.csv``."""
+    root = Path(root)
+    repo_id = repo_id or "<namespace>/<name>"
+    columns = ["event", "waveform", "rung", "hardware", "seed", "log_evidence", "log_evidence_error", "n_iterations",
+               "ess", "time_sampling", "time_compile", "code_commit", "data_revision", "finished", "path"]
+    with open(root / "runs.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(columns)
+        for s in setups:
+            for r in s["runs"]:
+                i = r["info"]
+                w.writerow([i["event"], i["waveform"], i["rung"], i["hardware"]["label"], i["settings"]["seed"],
+                            f"{i['log_evidence']:.4f}", f"{i['log_evidence_error']:.4f}", i["n_iterations"],
+                            f"{i['ess']:.1f}", f"{i['time_sampling']:.2f}", f"{i['time_compile']:.2f}",
+                            i["code"]["commit"], i["data"].get("revision", i["data"]["source"]), i["finished"],
+                            _rel(r["dir"], root)])
+    n_runs = sum(len(s["runs"]) for s in setups)
+    example = (f"root = snapshot_download(\"{repo_id}\", repo_type=\"dataset\", allow_patterns=\"{setups[0]['event']}/"
+               f"{setups[0]['waveform']}/{setups[0]['rung']}/*\")") if setups else ""
+    text = f"""---
+license: cc-by-4.0
+pretty_name: gw-speed-limit, the ladder
+tags:
+- gravitational-waves
+- parameter-estimation
+configs:
+- config_name: default
+  data_files:
+  - split: train
+    path: runs.csv
+---
+
+# gw-speed-limit: the ladder
+
+The runs of the ladder of [gw-speed-limit](https://github.com/speed-limits/gw-speed-limit), i.e. every rung of every
+ladder, each run with several seeds and on several kinds of hardware, so that both the posteriors and the run times
+can be compared. The data for every event come from
+[speed-limits/lvk-catalogue](https://huggingface.co/datasets/speed-limits/lvk-catalogue), and every run records the
+revision of the dataset it used. At present there {'is' if len(setups) == 1 else 'are'} {_count(len(setups), 'setup')}
+and {_count(n_runs, 'run')}:
+
+| Event | Waveform | Rung | Runs | Hardware | ln Z | Sampling (median) |
+|---|---|---|---|---|---|---|
+""" + "\n".join(f"| [{s['event']}]({s['event']}) " + _setup_row(s, root) for s in setups) + f"""
+
+## Layout
+
+```
+README.md                                  this card
+runs.csv                                   one row per run
+<event>/README.md                          the setups of an event
+<event>/<waveform>/<rung>/card.pdf         every run of a setup on one page (card.png is the same page)
+<event>/<waveform>/<rung>/<hardware>/seed<N>/
+  result.json                              what was run and on what, the evidence and the run times
+  samples.npz                              samples, posterior weights, log likelihoods and log priors
+```
+
+The hardware folders are named by a short label of the chip, e.g. `rtx-4500-ada` or `a100-sxm4-80gb` for a GPU, and
+`intel-core-i9-14900k-16t` for a CPU with 16 threads. The runs of a setup can be downloaded as follows:
+
+```python
+from huggingface_hub import snapshot_download
+
+{example}
+```
+
+The cards are made from the runs alone by `gwsl cards`.
+"""
+    (root / "README.md").write_text(text)
+
+
+def build(root, repo_id=None, only=None, log=print):
+    """Make the card of every setup under ``root`` (or only of the setups in ``only``, a set of (event, waveform,
+    rung)), and the READMEs of the events and of the folder."""
+    runs = find_runs(root)
+    setups = []
+    for key in sorted({setup_of(r) for r in runs}):
+        mine = [r for r in runs if setup_of(r) == key]
+        folder = Path(root).joinpath(*key)
+        if only is None or key in only:
+            if log:
+                log(f"{'/'.join(key)}: {_count(len(mine), 'run')}")
+            card(mine, folder)
+            setup_readme(folder, mine)
+        setups.append({"event": key[0], "waveform": key[1], "rung": key[2], "runs": mine, "folder": folder,
+                       "hardware": _by_hardware(mine)})
+    for event in sorted({s["event"] for s in setups}):
+        event_card(root, event, [s for s in setups if s["event"] == event])
+    dataset_card(root, setups, repo_id)
+    return setups
+
+
+def publish(root, repo_id, private=True, message=None, log=print):
+    """Add the runs in a local folder to a dataset on Hugging Face, and remake the cards of their setups.
+
+    The local folder only needs to hold the new runs. The other runs of the same setups are downloaded from the
+    dataset, the cards of those setups are remade from all of them, and the new runs and the cards are committed
+    together. The commit is made on top of the revision that was downloaded, so if someone else publishes to the
+    dataset in the meantime it fails, and running it again remakes the cards with their runs included. A run that is
+    already in the dataset at the same path is replaced. The dataset is created (private) if it does not exist.
+    """
+    import shutil
+    import tempfile
+
+    from huggingface_hub import CommitOperationAdd, HfApi, snapshot_download
+
+    local = find_runs(root)
+    if not local:
+        raise FileNotFoundError(f"there are no runs in {root}")
+    touched = {setup_of(r) for r in local}
+    api = HfApi()
+    api.create_repo(repo_id, repo_type="dataset", private=private, exist_ok=True)
+    head = api.repo_info(repo_id, repo_type="dataset").sha
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp)
+        patterns = ["*/*/*/*/seed*/result.json", *(f"{'/'.join(k)}/*/seed*/samples.npz" for k in touched)]
+        snapshot_download(repo_id, repo_type="dataset", revision=head, local_dir=stage, allow_patterns=patterns)
+        files = []
+        for r in local:
+            path = r["dir"].relative_to(root)
+            (stage / path).mkdir(parents=True, exist_ok=True)
+            for name in ("result.json", "samples.npz"):
+                shutil.copyfile(r["dir"] / name, stage / path / name)
+                files.append(path / name)
+        build(stage, repo_id, only=touched, log=log)
+        files += [Path(*k) / name for k in sorted(touched) for name in ("card.pdf", "card.png", "README.md")]
+        files += [Path(e) / "README.md" for e in sorted({k[0] for k in touched})] + [Path("README.md"), Path("runs.csv")]
+        operations = [CommitOperationAdd(f.as_posix(), str(stage / f)) for f in files]
+        default = f"Add {_count(len(local), 'run')} to " + ", ".join("/".join(k) for k in sorted(touched))
+        return api.create_commit(repo_id, operations, commit_message=message or default, repo_type="dataset",
+                                 parent_commit=head)
+
+
+def _rung(rung):
+    return rung.replace("rung", "rung ")
+
+
+def _tex(text, tex):
+    return text.replace("_", r"\_").replace("%", r"\%") if tex else text
+
+
+def _rel(path, start):
+    return Path(path).relative_to(start).as_posix()
+
+
+def _count(n, word):
+    return f"{n} {word}{'s' if n != 1 else ''}"
+
+
+def _duration(t):
+    if t < 120:
+        return f"{t:.1f} s"
+    if t < 7200:
+        return f"{t / 60:.1f} min"
+    return f"{t / 3600:.1f} h"
+
+
+def _interval(x):
+    lo, med, hi = np.quantile(x, [0.05, 0.5, 0.95])
+    width = min(med - lo, hi - med)
+    digits = max(0, 1 - int(np.floor(np.log10(width)))) if width > 0 else 2
+    return f"${med:.{digits}f}^{{+{hi - med:.{digits}f}}}_{{-{med - lo:.{digits}f}}}$"
+
+
+def _by_hardware(runs):
+    out = {}
+    for r in runs:
+        out.setdefault(r["info"]["hardware"]["name"], []).append(r)
+    return out
+
+
+def _setup_row(s, start):
+    runs = s["runs"]
+    z = [r["info"]["log_evidence"] for r in runs]
+    times = "; ".join(f"{name.replace('NVIDIA ', '')}: {_duration(np.median([r['info']['time_sampling'] for r in rs]))}"
+                      for name, rs in s["hardware"].items())
+    lnz = f"{np.mean(z):.2f} ± {np.std(z, ddof=1):.2f}" if len(z) > 1 else f"{z[0]:.2f}"
+    return (f"| {s['waveform']} | [{_rung(s['rung'])}]({_rel(s['folder'], start)}) | {len(runs)} | "
+            f"{', '.join(n.replace('NVIDIA ', '') for n in s['hardware'])} | {lnz} | {times} |")
+
+
+def _band(a):
+    lo, hi = set(a["f_min"].values()), set(a["f_max"].values())
+    if len(lo) == 1 and len(hi) == 1:
+        return f"{lo.pop():g} to {hi.pop():g} Hz"
+    return ", ".join(f"{det} {a['f_min'][det]:g} to {a['f_max'][det]:g} Hz" for det in a["detectors"])
+
+
+def _prior(p):
+    return (f"a detector-frame chirp mass from {p['M_c'][0]:.2f} to {p['M_c'][1]:.2f} solar masses, a mass ratio above "
+            f"{p['q_min']:g}, spin magnitudes below {p['a_max']:g}, a luminosity distance from {p['d_L'][0]:g} to "
+            f"{p['d_L'][1]:g} Mpc and an arrival time within {p['t_c'][0]:+.3g} to {p['t_c'][1]:+.3g} s of the trigger")
+
+
+def _differences(runs):
+    """The parts of the record that should be shared by every run of a setup, but are not."""
+    out = []
+    first = runs[0]["info"]
+    checks = {"data": lambda i: {k: v for k, v in i["data"].items() if k != "source"},
+              "analysis settings": lambda i: i["analysis"],
+              "sampler settings": lambda i: {k: v for k, v in i["settings"].items() if k != "seed"}}
+    for name, get in checks.items():
+        if any(get(r["info"]) != get(first) for r in runs[1:]):
+            out.append(name)
+    return out

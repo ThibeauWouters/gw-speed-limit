@@ -18,9 +18,10 @@ gwsl = "gwsl.__main__:main"
 
 [project.optional-dependencies]
 cuda = ["jax[cuda12]==0.10.2"]
+cards = ["matplotlib>=3.9", "corner>=2.2", "pyarrow>=17"]
 
 [dependency-groups]
-dev = ["pytest", "ruff"]
+dev = ["pytest", "ruff", "matplotlib>=3.9", "corner>=2.2", "pyarrow>=17"]
 docs = ["mkdocs-material", "mkdocstrings[python]"]
 
 [build-system]
