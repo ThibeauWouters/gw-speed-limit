@@ -1,0 +1,44 @@
+import jax.numpy as jnp
+import numpy as np
+
+from gwsl.data import FrequencyData
+from gwsl.detectors import detector, response, sidereal_time
+from gwsl.likelihood import phase_marginalised_likelihood
+from gwsl.relbin import bin_edges, binned_likelihood
+
+TRIGGER = 1126259462.391
+
+
+def synthetic_data():
+    rng = np.random.default_rng(0)
+    df, f = 0.25, np.arange(80, 3585) * 0.25
+    psd = 1e-46 * (1 + (50 / f) ** 4 + (f / 300) ** 2)
+    noise = {det: np.sqrt(psd / (4 * df)) * (rng.normal(size=len(f)) + 1j * rng.normal(size=len(f))) for det in ("H1", "L1")}
+    return FrequencyData(f, df, noise, {"H1": psd, "L1": psd}, TRIGGER - 2.0)
+
+
+def arrival_times(p, fd):
+    gmst = sidereal_time(TRIGGER)
+    return {d: TRIGGER - fd.t_start + p["t_c"] + float(response(detector(d), p["ra"], p["dec"], p["psi"], gmst)[2])
+            for d in ("H1", "L1")}
+
+
+P = {"M_c": 30.0, "q": 0.8, "chi_1": 0.1, "chi_2": -0.2, "d_L": 400.0, "iota": 2.5, "ra": 1.9, "dec": -1.2, "psi": 1.0,
+     "t_c": 0.02}
+
+
+def test_the_bins_cover_the_band_and_get_wider_with_frequency():
+    f = np.arange(80, 3585) * 0.25
+    edges = bin_edges(f)
+    assert edges[0] == 0 and edges[-1] == len(f) - 1 and np.all(np.diff(edges) > 0)
+    assert np.diff(f[edges])[-1] > np.diff(f[edges])[0]
+
+
+def test_the_binned_likelihood_is_exact_at_the_fiducial_and_close_to_it_nearby():
+    fd = synthetic_data()
+    exact = phase_marginalised_likelihood(fd, ["H1", "L1"], TRIGGER, 20.0)
+    binned = binned_likelihood(fd, ["H1", "L1"], TRIGGER, 20.0, P, arrival_times(P, fd))
+    p = {k: jnp.asarray(v) for k, v in P.items()}
+    assert abs(float(binned(p)) - float(exact(p))) < 1e-4
+    near = {**p, "M_c": p["M_c"] + 0.1, "chi_1": p["chi_1"] + 0.05, "t_c": p["t_c"] + 5e-4, "d_L": p["d_L"] * 0.8}
+    assert abs(float(binned(near)) - float(exact(near))) < 0.05
