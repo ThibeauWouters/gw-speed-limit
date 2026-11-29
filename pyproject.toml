@@ -13,6 +13,9 @@ dependencies = [
     "blackjax @ git+https://github.com/handley-lab/blackjax@7950586711bc3befef271050857d8bddb4571807",
 ]
 
+[project.scripts]
+gwsl = "gwsl.__main__:main"
+
 [project.optional-dependencies]
 cuda = ["jax[cuda12]==0.10.2"]
 

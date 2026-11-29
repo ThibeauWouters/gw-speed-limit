@@ -31,6 +31,10 @@ locally by `huggingface_hub`, such that a second call does not download anything
 a Hugging Face token with read access to it is needed (`hf auth login`). The revision of the dataset is fixed by
 `gwsl.data.REVISION`, which means that a given version of this code always reads the same data.
 
+Data that are not in the dataset can be read with `read_event`, from a local folder with the same layout as an event
+in the dataset: `event.json` with the paths of the strain and PSD files, `lvk_metadata.json` with the analysis settings
+and priors, and the strain and PSD files themselves.
+
 ## The analysis segment in the frequency domain
 
 The likelihood works with the Fourier transform of a short segment of data around the event, together with the PSD at

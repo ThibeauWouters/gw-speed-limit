@@ -30,6 +30,7 @@ nav:
   - The likelihood: likelihood.md
   - The prior: prior.md
   - The sampler: sampler.md
+  - "Rung 1: GW150914": rung1.md
   - Reference:
       - gwsl.data: reference/data.md
       - gwsl.detectors: reference/detectors.md
@@ -37,3 +38,4 @@ nav:
       - gwsl.likelihood: reference/likelihood.md
       - gwsl.prior: reference/prior.md
       - gwsl.sampler: reference/sampler.md
+      - gwsl.run: reference/run.md

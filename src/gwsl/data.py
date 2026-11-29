@@ -2,8 +2,8 @@
 
 The dataset (``speed-limits/lvk-catalogue``) holds one folder per event, with the strain around the event for each
 detector, the PSD used in the LVK analysis, and the LVK analysis settings. This module downloads the files we need for
-a single event, cuts out the analysis segment and returns the data in the frequency domain, which is the form the
-likelihood works with.
+a single event (or reads them from a local folder with the same layout), cuts out the analysis segment and returns the
+data in the frequency domain, which is the form the likelihood works with.
 """
 import json
 from dataclasses import dataclass, field
@@ -82,7 +82,17 @@ def event_folder(name, revision=REVISION, repo_id=DATASET, cache_dir=None):
 
 def load_event(name, revision=REVISION, repo_id=DATASET, cache_dir=None):
     """Load the strain, PSDs, LVK settings and LVK priors of an event from the dataset."""
-    folder = event_folder(name, revision, repo_id, cache_dir)
+    return read_event(event_folder(name, revision, repo_id, cache_dir))
+
+
+def read_event(folder):
+    """Read an event from a local folder with the layout of an event in the dataset.
+
+    The folder holds ``event.json`` (the paths of the strain and PSD files), ``lvk_metadata.json`` (the analysis
+    settings and priors), and the strain and PSD files. This is how data that are not in the dataset, e.g. simulated
+    data, are analysed.
+    """
+    folder = Path(folder)
     info = json.loads((folder / "event.json").read_text())
     lvk = json.loads((folder / "lvk_metadata.json").read_text())
     settings = lvk["settings"]

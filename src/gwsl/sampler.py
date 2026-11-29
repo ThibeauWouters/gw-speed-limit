@@ -31,6 +31,8 @@ class Result:
         time_sampling: the time spent sampling [s], excluding compilation.
         time_compile: the time spent compiling the sampler [s].
         settings: the sampler settings.
+        log_likelihood: the log likelihood of each dead point.
+        log_prior: the log prior density of each dead point, in the sampled coordinates.
     """
 
     samples: dict
@@ -41,6 +43,8 @@ class Result:
     time_sampling: float
     time_compile: float
     settings: dict = field(default_factory=dict)
+    log_likelihood: np.ndarray = None
+    log_prior: np.ndarray = None
 
     @property
     def ess(self):
@@ -104,5 +108,6 @@ def nested_sampling(log_likelihood, prior, n_live=2000, n_delete=200, n_inner_pe
     physical = jax.jit(jax.vmap(prior.to_physical))(final.particles.position)
     samples.update({k: np.asarray(v) for k, v in physical.items() if k not in samples})
     settings = {"n_live": n_live, "n_delete": n_delete, "n_inner_per_dim": n_inner_per_dim, "seed": seed, "stop": stop}
+    particles = final.particles
     return Result(samples, np.asarray(weights), float(log_z.mean()), float(log_z.std()), n_iterations, time_sampling,
-                  time_compile, settings)
+                  time_compile, settings, np.asarray(particles.loglikelihood), np.asarray(particles.logdensity))
