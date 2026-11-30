@@ -24,7 +24,7 @@ from . import __version__
 from .data import DATASET, REVISION, Event, event_folder, frequency_domain, read_event
 from .detectors import sidereal_time
 from .likelihood import phase_marginalised_likelihood
-from .prior import PUBLISHED, Prior, TidalPrior, lvk_bounds
+from .prior import PUBLISHED, PrecessingPrior, Prior, TidalPrior, component_masses, lvk_bounds
 from .rungs import RUNGS, TOP
 
 WAVEFORM = "IMRPhenomD"
@@ -58,7 +58,7 @@ def waveform_of(event):
     return WAVEFORMS[event.info.get("class", "BBH")]
 
 
-def setup(event, revision=REVISION):
+def setup(event, revision=REVISION, waveform=None):
     """Get an event and build its likelihood and prior.
 
     The prior is that of the LVK analysis of the event, or the published one (``gwsl.prior.PUBLISHED``) where the
@@ -68,13 +68,16 @@ def setup(event, revision=REVISION):
         event: the name of an event in the dataset, a local folder with the layout of an event in the dataset, or a
             ``gwsl.data.Event``.
         revision: the revision of the dataset, if the event is read from it.
+        waveform: the waveform model, by default that of the class of the event (see ``waveform_of``).
 
     Returns:
         The event (a ``gwsl.data.Event``), the name of its waveform model, the log likelihood and the prior.
     """
     event, _ = get_event(event, revision)
     s = event.settings
-    waveform = waveform_of(event)
+    waveform = waveform or waveform_of(event)
+    if waveform == "IMRPhenomXPHM-SpinTaylor":
+        return (event, waveform, *_precessing(event))
     log_likelihood = phase_marginalised_likelihood(frequency_domain(event), event.detectors, s["trigger_time"], s["f_ref"],
                                                    waveform)
     if waveform == "IMRPhenomD":
@@ -86,7 +89,23 @@ def setup(event, revision=REVISION):
     return event, waveform, log_likelihood, prior
 
 
-def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, **settings):
+def _precessing(event):
+    """The likelihood and prior of IMRPhenomXPHM-SpinTaylor, with the static settings of the waveform sized for the
+    prior of the event."""
+    from .likelihood import precessing_likelihood
+    from .xphm_st import settings
+
+    s = event.settings
+    bounds = lvk_bounds(event.priors, s["trigger_time"])
+    fd = frequency_domain(event)
+    total_mass = sum(component_masses(bounds.M_c[0], 1.0))                  # the smallest total mass of the prior
+    eta = bounds.q_min / (1 + bounds.q_min) ** 2
+    static = settings(float(fd.f[0]), s["f_ref"], fd.df, float(fd.f[-1]), 0.99 * total_mass, 0.99 * eta)
+    log_likelihood = precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], static)
+    return log_likelihood, PrecessingPrior(bounds, event.detectors, sidereal_time(s["trigger_time"]))
+
+
+def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None, **settings):
     """Analyse an event.
 
     Args:
@@ -94,6 +113,7 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, **settings):
             with the layout of an event in the dataset, or a ``gwsl.data.Event``.
         seed: the random seed of the sampler.
         rung: the rung of the ladder (see ``gwsl.rungs``), by default the top one.
+        waveform: the waveform model, by default that of the class of the event.
         revision: the revision of the dataset, if the event is read from it.
         log: a function to report progress, or None.
         **settings: settings of the sampler, which override the defaults of ``gwsl.sampler.nested_sampling``.
@@ -107,7 +127,7 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, **settings):
     started = _now()
     t0 = time.perf_counter()
     event, data = get_event(event, revision)
-    event, waveform, log_likelihood, prior = setup(event)
+    event, waveform, log_likelihood, prior = setup(event, waveform=waveform)
     time_setup = time.perf_counter() - t0
     result, extra = RUNGS[rung](event, log_likelihood, prior, waveform=waveform, seed=seed, log=log, **settings)
     s = event.settings

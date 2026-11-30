@@ -25,6 +25,8 @@ def main(argv=None):
     run.add_argument("--seeds", nargs="+", type=int, default=[1], help="random seeds, one run each (default 1)")
     run.add_argument("--out", default="results", help="folder for the results (default ./results)")
     run.add_argument("--revision", default=REVISION, help=f"revision of the dataset (default {REVISION})")
+    run.add_argument("--waveform", choices=["IMRPhenomD", "IMRPhenomD_NRTidalv2", "IMRPhenomXPHM-SpinTaylor"],
+                     help="the waveform model (default: that of the class of the event)")
     run.add_argument("--n-live", type=int, help="live points (default: that of the rung and waveform)")
     run.add_argument("--n-delete", type=int, help="points replaced per iteration (default: that of the rung and waveform)")
     run.add_argument("--n-inner-per-dim", type=int, help="slice steps per new point and dimension (default 10)")
@@ -59,7 +61,7 @@ def main(argv=None):
         for seed in args.seeds:
             sampler = {k: getattr(args, k) for k in ("n_live", "n_delete", "n_inner_per_dim") if getattr(args, k)}
             result, info = analyse(event, seed, f"rung{args.rung}", args.revision, log=lambda m: print(m, flush=True),
-                                   **sampler)
+                                   waveform=args.waveform, **sampler)
             info["command"] = shlex.join(["gwsl", *(sys.argv[1:] if argv is None else argv)])
             path = save(result, info, args.out)
             print(f"{info['event']} seed {seed}: ln Z = {result.log_evidence:.2f} +/- {result.log_evidence_error:.2f}, "
