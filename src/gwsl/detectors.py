@@ -86,15 +86,19 @@ def response(det, ra, dec, psi, gmst):
     Returns:
         F_+, F_x and the arrival time at the detector minus the arrival time at the centre of the Earth [s].
     """
+    # the geometry takes the precision of the source, such that a source in single precision gives a response in
+    # single precision
+    dtype = jnp.result_type(ra, dec, psi)
+    tensor, vertex = jnp.asarray(det.tensor, dtype), jnp.asarray(det.vertex, dtype)
     phi, theta = ra - gmst, jnp.pi / 2 - dec
     u = jnp.array([jnp.cos(phi) * jnp.cos(theta), jnp.cos(theta) * jnp.sin(phi), -jnp.sin(theta)])
     v = jnp.array([-jnp.sin(phi), jnp.cos(phi), 0.0 * phi])
     m = -u * jnp.sin(psi) - v * jnp.cos(psi)
     n = -u * jnp.cos(psi) + v * jnp.sin(psi)
-    f_plus = jnp.sum(det.tensor * (jnp.outer(m, m) - jnp.outer(n, n)))
-    f_cross = jnp.sum(det.tensor * (jnp.outer(m, n) + jnp.outer(n, m)))
+    f_plus = jnp.sum(tensor * (jnp.outer(m, m) - jnp.outer(n, n)))
+    f_cross = jnp.sum(tensor * (jnp.outer(m, n) + jnp.outer(n, m)))
     direction = jnp.array([jnp.sin(theta) * jnp.cos(phi), jnp.sin(theta) * jnp.sin(phi), jnp.cos(theta)])
-    return f_plus, f_cross, -jnp.dot(direction, det.vertex) / C
+    return f_plus, f_cross, -jnp.dot(direction, vertex) / C
 
 
 def project(f, h_plus, h_cross, f_plus, f_cross, t):

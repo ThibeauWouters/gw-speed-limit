@@ -14,6 +14,7 @@ that algorithm according to the device.
     rung4   the third rung, sampled in coordinates in which the posterior is close to uncorrelated (ln q, the effective
             spin, the distance scaled by the response, and the linear-free time)
     rung5   the fourth rung with the nested sampler of ``gwsl.de``: differential-evolution moves, compiled as one loop
+    rung6   the fifth rung with the loop of the sampler in single precision
 
 The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
 a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
@@ -77,6 +78,7 @@ DESCRIPTIONS = {
     "rung4": "the third rung, sampled in coordinates in which the posterior is close to uncorrelated, with the "
              "linear-free arrival time",
     "rung5": "the fourth rung with a nested sampler with differential-evolution moves, compiled as a single loop",
+    "rung6": "the fifth rung with the loop of the sampler in single precision",
 }
 
 
@@ -105,12 +107,13 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
 
 
 def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings, refit_last=False,
-             relbin=binned_likelihood, coordinates=False, de=False):
+             relbin=binned_likelihood, coordinates=False, de=False, single_loop=False):
     """The second rung of an aligned-spin waveform; with ``refit_last``, the fiducial is also refitted after the last
     stage, and the best point of that refit (all of its physical parameters) is returned too. ``relbin`` builds the
     binned likelihood (``gwsl.relbin.binned_likelihood`` or its single-precision form). With ``coordinates``, each stage
     samples in the coordinates of ``gwsl.coordinates``, with the linear-free time of its fiducial, and with ``de``,
-    with the sampler of ``gwsl.de`` and the settings of ``DE``."""
+    with the sampler of ``gwsl.de`` and the settings of ``DE``, whose loop is in single precision with
+    ``single_loop``."""
     w = SETTINGS[waveform]
     n_stages, settings = w["n_stages"], {**(DE[waveform] if de else w["sampler"]), **settings}
     s = event.settings
@@ -160,7 +163,7 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
             shift = linear_free_shift(**likelihood.linear_free, waveform=waveform, f_ref=s["f_ref"])
             stage_prior = SamplingCoordinates(prior, weights, gmst, shift)
         times_fiducial.append(time.perf_counter() - t0)
-        result = _sample(likelihood, stage_prior, seed + 1000 * stage, log, settings, de)
+        result = _sample(likelihood, stage_prior, seed + 1000 * stage, log, settings, de, single_loop)
         time_compile += result.time_compile
         record = {"n_iterations": result.n_iterations, "log_evidence": result.log_evidence,
                   "time_sampling": result.time_sampling, "fiducial": dict(fiducial),
@@ -191,14 +194,17 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     return result, extra, (p if refit_last else None)
 
 
-def _sample(likelihood, prior, seed, log, settings, de):
+def _sample(likelihood, prior, seed, log, settings, de, single_loop=False, double_density=False):
     """One stage of sampling: the nested slice sampler, or the differential-evolution sampler on the box of the
-    sampling coordinates."""
+    sampling coordinates, with its loop in double or single precision (``single_loop``); ``double_density`` keeps the
+    density in double precision within a single-precision loop."""
     if not de:
         return nested_sampling(likelihood, prior, seed=seed, log=log, **settings)
     settings = dict(settings)
     box = prior.box(settings.pop("d_hat_max"))
-    return de_nested_sampling(likelihood, prior, box, seed=seed, log=None, **settings)
+    return de_nested_sampling(likelihood, prior, box, seed=seed, log=None,
+                              dtype=jnp.float32 if single_loop else jnp.float64, double_density=double_density,
+                              **settings)
 
 
 def from_aligned(p):
@@ -214,7 +220,7 @@ def from_aligned(p):
 
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
-                     single=False, coordinates=False, de=False, **settings):
+                     single=False, coordinates=False, de=False, single_loop=False, **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
     along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
@@ -226,7 +232,9 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     and their sum is the total time of the analysis. The stages of each waveform use the seeds
     ``seed + 1000 * stage``. With ``single``, both binned likelihoods are computed in single precision, as in the
     third rung, with ``coordinates``, both waveforms are sampled in the coordinates of ``gwsl.coordinates``, as in
-    the fourth rung, and with ``de``, both use the sampler of ``gwsl.de``, as in the fifth rung.
+    the fourth rung, with ``de``, both use the sampler of ``gwsl.de``, as in the fifth rung, and with ``single_loop``,
+    its loop is in single precision, as in the sixth rung, with the waveform of IMRPhenomXPHM still in double
+    precision.
     """
     from .relbin import precessing_binned_likelihood
     from .run import setup
@@ -237,7 +245,7 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log, n_refit,
                                                    w["aligned"]["sampler"], refit_last=True,
                                                    relbin=float32_binned_likelihood if single else binned_likelihood,
-                                                   coordinates=coordinates, de=de)
+                                                   coordinates=coordinates, de=de, single_loop=single_loop)
     time_compile = aligned_result.time_compile
     fd = frequency_domain(event)
     exact = jax.jit(jax.vmap(log_likelihood))
@@ -266,7 +274,8 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
             shift = linear_free_shift(**likelihood.linear_free, waveform="IMRPhenomD", f_ref=s["f_ref"])
             stage_prior = SamplingCoordinates(prior, weights, gmst, shift)
         times_fiducial.append(time.perf_counter() - t0)
-        result = _sample(likelihood, stage_prior, seed + 1000 * stage, log, settings, de)
+        result = _sample(likelihood, stage_prior, seed + 1000 * stage, log, settings, de, single_loop,
+                         double_density=True)
         time_compile += result.time_compile
         record = {"n_iterations": result.n_iterations, "log_evidence": result.log_evidence,
                   "time_sampling": result.time_sampling, "fiducial": dict(fiducial)}
@@ -341,5 +350,19 @@ def rung5(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     return result, extra
 
 
-RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4, "rung5": rung5}
-TOP = "rung5"
+def rung6(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT, **settings):
+    """The sixth rung: the fifth rung with the loop of the sampler in single precision (the live points, the moves,
+    the sorting and the bookkeeping of nested sampling). For IMRPhenomXPHM, whose waveform needs double precision, the
+    density is still computed as in the fifth rung."""
+    if waveform in PRECESSING:
+        return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, single=True,
+                                coordinates=True, de=True, single_loop=True, **settings)
+    if waveform not in SETTINGS:
+        raise NotImplementedError(f"the sixth rung is not built for {waveform}")
+    result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
+                                relbin=float32_binned_likelihood, coordinates=True, de=True, single_loop=True)
+    return result, extra
+
+
+RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4, "rung5": rung5, "rung6": rung6}
+TOP = "rung6"
