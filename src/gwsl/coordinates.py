@@ -24,7 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .detectors import detector, response
-from .prior import Prior, PrecessingPrior, TidalPrior
+from .prior import PrecessingPrior, Prior, TidalPrior
 from .waveforms import AMPLITUDE_PHASE
 
 SHIFT_MAX = 0.05       # the largest linear-free time shift [s]

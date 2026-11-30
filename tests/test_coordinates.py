@@ -1,12 +1,12 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+from test_prior import TRIGGER, prior
 
 from gwsl.coordinates import SamplingCoordinates, linear_free_shift, network_response
 from gwsl.detectors import sidereal_time
 from gwsl.prior import PUBLISHED, TidalPrior
 from gwsl.waveforms import AMPLITUDE_PHASE
-from test_prior import TRIGGER, prior
 
 WEIGHTS = {"H1": 0.6, "L1": 0.4}
 GMST = sidereal_time(TRIGGER)
@@ -33,7 +33,7 @@ def test_the_sampling_coordinates_map_back_to_those_of_the_prior():
     for coords in cases():
         b = coords.prior.sample(np.random.default_rng(0), 200)
         c = jax.vmap(coords.from_prior)({k: jnp.asarray(v) for k, v in b.items()})
-        back = jax.vmap(lambda x: coords.to_prior(x)[0])(c)
+        back = jax.vmap(lambda x, coords=coords: coords.to_prior(x)[0])(c)
         for k in b:
             assert np.allclose(back[k], b[k], rtol=1e-9, atol=1e-9), k
 
@@ -45,12 +45,12 @@ def test_the_jacobian_is_that_of_the_map():
         for i in range(20):
             x = jnp.array([c[k][i] for k in keys])
 
-            def to_prior(x):
-                b = coords.to_prior(dict(zip(keys, x)))[0]
+            def to_prior(x, coords=coords, keys=keys):
+                b = coords.to_prior(dict(zip(keys, x, strict=True)))[0]
                 return jnp.array([b[k] for k in coords.prior.sampled])
 
             exact = np.linalg.slogdet(np.asarray(jax.jacfwd(to_prior)(x)))[1]
-            assert abs(float(coords.to_prior(dict(zip(keys, x)))[1]) - exact) < 1e-6
+            assert abs(float(coords.to_prior(dict(zip(keys, x, strict=True)))[1]) - exact) < 1e-6
 
 
 def test_points_drawn_from_the_prior_have_a_finite_density():
