@@ -44,3 +44,35 @@ gwsl run GW150914 --rung 1 --waveform IMRPhenomXPHM --seeds 1 2 3
 The likelihood is computed on every frequency, with the twist evaluated at each of them, and the sampler has 1000 live
 points, of which 100 are replaced at every iteration, and 10 slice steps per sampled parameter. On the RTX 4500 Ada a
 likelihood call takes 28 ms for a batch of 100 points, and 0.23 s for 1024 (0.23 ms per point).
+
+## The second rung
+
+The second rung of IMRPhenomXPHM finds its fiducial from the data, as for the aligned-spin waveforms, but through the
+second rung of IMRPhenomD rather than a search of its own (`gwsl.rungs.precessing_rung2`):
+
+1. The second rung of IMRPhenomD runs in full (the search and three stages, with 1000 live points and 100 deleted per
+   iteration), with the fiducial refitted after its last stage too.
+2. The best point of that refit, with the spins along the orbital angular momentum and $\theta_{JN}$ equal to the
+   inclination (`gwsl.rungs.from_aligned`), is the first fiducial of IMRPhenomXPHM. The two models do not put the
+   merger at the same $t_c$ (for GW150914, IMRPhenomXPHM's is 4.5 ms earlier), so this fiducial is only a rough one.
+3. The sampler runs with relative binning around it, the exact likelihood (that of the first rung) is computed at the 64
+   points with the largest binned likelihood, and the best becomes the fiducial of a second and last stage, which gives
+   the posterior and the evidence.
+
+Relative binning with precession and higher modes follows Narola et al. (2023), `gwsl.relbin.precessing_binned_likelihood`.
+The ratio of a waveform to the fiducial is not smooth as a whole, since the twist of each mode passes through zeros at
+different frequencies for different parameters, so for each mode and detector the co-precessing mode and its twist as
+the detector sees it, $C_k = F_+ T_{+k} + F_\times T_{\times k}$, are each divided by the fiducial's, and the ratio
+
+$$
+u_k(f) = \frac{h_k}{h'_k} \, \frac{C_k}{C'_k} \, \frac{e^{-2\pi i f (T - T')}}{d_L}
+$$
+
+is linear in each bin, with the summary data of $H'_k = h'_k C'_k e^{-2\pi i f T'}$. The zeros of the fiducial's twist
+are kept away by a floor, $|C'_k| \to |C'_k| + 0.02 \max |C'_k|$. The bins are those of `gwsl.relbin.bin_edges` with a
+phase tolerance of 0.1 rad, i.e. 0.2 rad scaled by 2 for the higher modes: 300 bins for GW150914 instead of 3505
+frequencies.
+
+```bash
+gwsl run GW150914 --rung 2 --waveform IMRPhenomXPHM --seeds 1 2 3
+```

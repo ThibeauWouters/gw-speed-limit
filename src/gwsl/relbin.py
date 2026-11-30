@@ -132,3 +132,116 @@ def binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_detectors,
 
     log_likelihood.n_bins = len(edges) - 1
     return log_likelihood
+
+
+C_FLOOR = 0.02         # the floor of the fiducial's twist in a detector, as a fraction of its largest value
+
+
+def _pieces(p, f, f_ref):
+    """The modes of IMRPhenomXPHM at unit distance and zero phase, and their twist, for the physical parameters p."""
+    from . import xphm
+    from .prior import component_masses, lal_frame_spins
+
+    iota, chi_1, chi_2 = lal_frame_spins(p, f_ref)
+    m_1, m_2 = component_masses(p["M_c"], p["q"])
+    return xphm.mode_pieces(m_1, m_2, chi_1, chi_2, 1.0, iota, 0.0, f, f_ref)[:3]
+
+
+_precessing_pieces = jax.jit(_pieces, static_argnames="f_ref")
+
+
+def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, epsilon=EPSILON, c_floor=C_FLOOR,
+                                 n_phase=None):
+    """Build the log likelihood of IMRPhenomXPHM, marginalised over the reference phase, with relative binning around
+    a fiducial, following Narola et al. (2023).
+
+    With precession, the ratio of the waveform to the fiducial is not smooth as a whole, since the twist of each mode
+    passes through zeros at different frequencies for different parameters. Instead, for each mode k and detector, the
+    co-precessing mode h_k and its twist as the detector sees it, C_k = F_+ T_+k + F_x T_xk (see ``gwsl.xphm``), are
+    each divided by the fiducial's. The ratio
+
+        u_k(f) = (h_k / h'_k) (C_k / C'_k) exp(-2 pi i f (T - T')) / d_L,
+
+    with T and T' the arrival times in the detector, is close to linear in each bin, and the inner products of the
+    likelihood, <d | h_k> and <h_k | h_l>, are sums over the bins of u_k and of the summary data of the fiducial,
+    H'_k = h'_k C'_k exp(-2 pi i f T'), as in ``binned_likelihood``. The twist of the fiducial is kept away from zero:
+    |C'_k| is replaced by |C'_k| + ``c_floor`` max |C'_k|, which changes the summary data and the ratio alike, so that
+    the likelihood is unchanged where u_k is linear. The likelihood is then marginalised over the phase from the four
+    groups of modes with the same m', as in ``gwsl.likelihood.precessing_likelihood``.
+
+    Args:
+        fd, detectors, trigger_time, f_ref: as for ``gwsl.likelihood.phase_marginalised_likelihood``.
+        fiducial: the physical parameters of the fiducial, intrinsic and extrinsic (those of
+            ``gwsl.likelihood.precessing_likelihood``).
+        epsilon: the phase tolerance of the bins (see ``bin_edges``).
+        c_floor: the floor of the twist of the fiducial.
+        n_phase: the number of phases of the marginalisation (by default that of ``precessing_likelihood``).
+    """
+    from jax.scipy.special import logsumexp
+
+    from . import xphm
+    from .likelihood import N_PHASE
+
+    n_phase = n_phase or N_PHASE
+    f = fd.f
+    edges = bin_edges(f, epsilon)
+    n_bins = len(edges) - 1
+    f_e = jnp.asarray(f[edges])
+    f_lo, f_hi = f_e[:-1], f_e[1:]
+    which = np.clip(np.searchsorted(f[edges], f, side="right") - 1, 0, n_bins - 1)
+    f_rel = f - 0.5 * (f[edges[:-1]] + f[edges[1:]])[which]
+    dets = [detector(name) for name in detectors]
+    gmst = sidereal_time(trigger_time)
+    t_trigger = trigger_time - fd.t_start
+    group = jnp.asarray([[float(m == g) for m in xphm.M_PRIME] for g in (1, 2, 3, 4)])        # (4 groups, 5 modes)
+    e = jnp.exp(1j * jnp.arange(1, 5)[:, None] * (2 * jnp.pi * jnp.arange(n_phase) / n_phase)[None, :])
+
+    def binsum(x):
+        flat = x.reshape(-1, x.shape[-1])
+        out = [np.bincount(which, r.real, n_bins) + 1j * np.bincount(which, r.imag, n_bins) for r in flat]
+        return np.stack(out).reshape(x.shape[:-1] + (n_bins,))
+
+    def floor(c):
+        a = np.abs(c)
+        return c / np.where(a > 0, a, 1.0) * (a + c_floor * a.max(axis=1, keepdims=True))
+
+    fid = {k: jnp.asarray(float(v)) for k, v in fiducial.items()}
+    h_f, tp_f, tc_f = (np.asarray(x) for x in _precessing_pieces(fid, jnp.asarray(f), f_ref))
+    h_fe, tp_fe, tc_fe = (np.asarray(x) for x in _precessing_pieces(fid, f_e, f_ref))
+    s = {}
+    for det in dets:
+        f_plus, f_cross, delay = (float(x) for x in response(det, fid["ra"], fid["dec"], fid["psi"],
+                                                               gmst + OMEGA_EARTH * fid["t_c"]))
+        t_fid = t_trigger + float(fid["t_c"]) + delay
+        H = h_f * floor(f_plus * tp_f + f_cross * tc_f) * np.exp(-2j * np.pi * f * t_fid)                 # (5, n_freq)
+        w = 4 * fd.df / fd.psd[det.name]
+        a = np.conj(fd.data[det.name]) * w * H
+        b = np.conj(H)[:, None, :] * H[None, :, :] * w
+        s[det.name] = {k: jnp.asarray(v) for k, v in {
+            "t": t_fid, "c": floor(f_plus * tp_fe + f_cross * tc_fe), "A0": binsum(a), "A1": binsum(a * f_rel),
+            "B0": binsum(b), "B1": binsum(b * f_rel), "B2": binsum(b * f_rel ** 2)}.items()}
+    h_0 = jnp.asarray(h_fe)
+    nonzero = jnp.abs(h_0) > 0
+
+    def log_likelihood(p):
+        h, t_plus, t_cross = _pieces(p, f_e, f_ref)
+        r = jnp.where(nonzero, h / jnp.where(nonzero, h_0, 1.0), 0.0)
+        log_l = 0.0
+        for det in dets:
+            x = s[det.name]
+            f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])
+            u = (r * (f_plus * t_plus + f_cross * t_cross) / x["c"]
+                 * jnp.exp(-2j * jnp.pi * f_e * (t_trigger + p["t_c"] + delay - x["t"])) / p["d_L"])
+            u_0, u_1 = 0.5 * (u[:, 1:] + u[:, :-1]), (u[:, 1:] - u[:, :-1]) / (f_hi - f_lo)
+            z = jnp.sum(u_0 * x["A0"] + u_1 * x["A1"], axis=-1)                                     # <d | h_k>
+            g = (jnp.einsum("kb,lb,klb->kl", jnp.conj(u_0), u_0, x["B0"])
+                 + jnp.einsum("kb,lb,klb->kl", jnp.conj(u_0), u_1, x["B1"])
+                 + jnp.einsum("kb,lb,klb->kl", jnp.conj(u_1), u_0, x["B1"])
+                 + jnp.einsum("kb,lb,klb->kl", jnp.conj(u_1), u_1, x["B2"]))                       # <h_k | h_l>
+            z, g = group @ z, group @ g @ group.T
+            log_l = log_l + jnp.real(z @ e) - 0.5 * jnp.real(jnp.einsum("an,ab,bn->n", jnp.conj(e), g, e))
+        out = logsumexp(log_l) - jnp.log(n_phase)
+        return jnp.where(jnp.isfinite(out), out, -jnp.inf)
+
+    log_likelihood.n_bins = n_bins
+    return log_likelihood

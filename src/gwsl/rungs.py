@@ -7,7 +7,8 @@ that algorithm according to the device.
 
     rung1   the likelihood on every frequency, and the nested slice sampler
     rung2   the fiducial found from the data, and relative binning around it: a search gives the first fiducial, and
-            the fiducial is refitted between stages of sampling
+            the fiducial is refitted between stages of sampling; for IMRPhenomXPHM, the first fiducial is the best
+            point of the second rung of IMRPhenomD
 
 The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
 a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
@@ -45,7 +46,15 @@ SETTINGS = {
                              "fiducial": {"lambda_1": 300.0, "lambda_2": 300.0}, "relbin": {"epsilon": 0.3, "df_max": 4.0},
                              "refit": 8},
 }
+# The second rung of IMRPhenomXPHM: the fiducial of the first stage comes from the second rung of IMRPhenomD, with the
+# fiducial refitted after its last stage too (its sampler pinned at 1000 live points and 100 deleted per iteration),
+# and the bins are those of a phase tolerance of 0.2 rad scaled by 2 for the higher modes.
+PRECESSING = {"IMRPhenomXPHM": {"n_stages": 2, "sampler": {"n_live": 1000, "n_delete": 100},
+                                "aligned": {"waveform": "IMRPhenomD", "sampler": {"n_live": 1000, "n_delete": 100}},
+                                "relbin": {"epsilon": 0.1, "c_floor": 0.02}}}
 EXTRINSIC = ["d_L", "iota", "ra", "dec", "psi", "t_c"]
+PRECESSING_PARAMETERS = ["M_c", "q", "a_1", "a_2", "tilt_1", "tilt_2", "phi_12", "phi_jl", "theta_jn", "d_L", "ra", "dec",
+                         "psi", "t_c"]
 DESCRIPTIONS = {
     "rung1": "the likelihood on every frequency, marginalised over the phase, in double precision, and the nested "
              "slice sampler",
@@ -68,7 +77,19 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     The search, the fiducial of each stage (building its summary data, and refitting the fiducial for the next stage)
     and the stages are timed separately, excluding compilation, and their sum is the total time of the analysis. Each
     stage uses the seed ``seed + 1000 * stage``.
+
+    For IMRPhenomXPHM, the fiducial comes from the second rung of IMRPhenomD instead of a search (see
+    ``precessing_rung2``).
     """
+    if waveform == "IMRPhenomXPHM":
+        return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, **settings)
+    result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings)
+    return result, extra
+
+
+def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings, refit_last=False):
+    """The second rung of an aligned-spin waveform; with ``refit_last``, the fiducial is also refitted after the last
+    stage, and the best point of that refit (all of its physical parameters) is returned too."""
     w = SETTINGS[waveform]
     n_stages, settings = w["n_stages"], {**w["sampler"], **settings}
     s = event.settings
@@ -118,7 +139,7 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
         record = {"n_iterations": result.n_iterations, "log_evidence": result.log_evidence,
                   "time_sampling": result.time_sampling, "fiducial": dict(fiducial),
                   "t_detectors": {det: t - t_trigger for det, t in t_detectors.items()}}
-        if stage < n_stages - 1:
+        if stage < n_stages - 1 or refit_last:
             t0 = time.perf_counter()
             top = np.argsort(result.log_likelihood)[-n_refit:]
             candidates = {k: jnp.asarray(result.samples[k][top]) for k in keys}
@@ -141,6 +162,93 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     result.time_sampling = time_stages
     extra = {"time_total": time_search + sum(times_fiducial) + time_stages, "time_search": time_search,
              "time_fiducial": times_fiducial, "trigger": trigger, "stages": stages, "n_bins": likelihood.n_bins}
+    return result, extra, (p if refit_last else None)
+
+
+def from_aligned(p):
+    """A point of an aligned-spin waveform as the parameters of a precessing one: the spins along the orbital angular
+    momentum (tilts of 0 or pi, kept 1e-3 away from the poles, and magnitudes of at least 1e-3), and theta_jn equal to
+    the inclination."""
+    out = {k: p[k] for k in ("M_c", "q", "d_L", "ra", "dec", "psi", "t_c")}
+    for i in (1, 2):
+        chi = p[f"chi_{i}"]
+        out[f"a_{i}"] = max(abs(chi), 1e-3)
+        out[f"tilt_{i}"] = 1e-3 if chi >= 0 else np.pi - 1e-3
+    return {**out, "phi_12": 0.0, "phi_jl": 0.0, "theta_jn": p["iota"]}
+
+
+def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
+                     **settings):
+    """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
+    ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
+    along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
+    with relative binning (``gwsl.relbin.precessing_binned_likelihood``), with the fiducial refitted after each stage
+    but the last: the exact likelihood is computed at the ``n_refit`` points of largest binned likelihood, and the best
+    becomes the next fiducial. The posterior and evidence are those of the last stage.
+
+    The aligned-spin analysis, the fiducial of each stage and the stages are timed separately, excluding compilation,
+    and their sum is the total time of the analysis. The stages of each waveform use the seeds
+    ``seed + 1000 * stage``.
+    """
+    from .relbin import precessing_binned_likelihood
+    from .run import setup
+
+    w = PRECESSING[waveform]
+    s = event.settings
+    _, aligned, aligned_likelihood, aligned_prior = setup(event, waveform=w["aligned"]["waveform"])
+    aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log, n_refit,
+                                                   w["aligned"]["sampler"], refit_last=True)
+    time_compile = aligned_result.time_compile
+    fd = frequency_domain(event)
+    exact = jax.jit(jax.vmap(log_likelihood))
+    binned = lambda fiducial: precessing_binned_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], fiducial,
+                                                           **w["relbin"])
+    fiducial = from_aligned(best)
+
+    t0 = time.perf_counter()
+    binned(fiducial)                                                          # compile
+    points = {k: jnp.asarray(v) for k, v in prior.sample(np.random.default_rng(0), n_refit).items()}
+    jax.block_until_ready(exact({k: v for k, v in jax.vmap(prior.to_physical)(points).items()
+                                 if k in PRECESSING_PARAMETERS}))
+    time_compile += time.perf_counter() - t0
+    if log is not None:
+        log(f"first fiducial from {aligned}: M_c {fiducial['M_c']:.4f}, q {fiducial['q']:.3f}, a_1 {fiducial['a_1']:.3f}, "
+            f"a_2 {fiducial['a_2']:.3f}; {aligned_extra['time_total']:.1f} s")
+
+    settings = {**w["sampler"], **settings}
+    stages, times_fiducial = [], []
+    for stage in range(w["n_stages"]):
+        t0 = time.perf_counter()
+        likelihood = binned(fiducial)
+        times_fiducial.append(time.perf_counter() - t0)
+        result = nested_sampling(likelihood, prior, seed=seed + 1000 * stage, log=log, **settings)
+        time_compile += result.time_compile
+        record = {"n_iterations": result.n_iterations, "log_evidence": result.log_evidence,
+                  "time_sampling": result.time_sampling, "fiducial": dict(fiducial)}
+        if stage < w["n_stages"] - 1:
+            t0 = time.perf_counter()
+            top = np.argsort(result.log_likelihood)[-n_refit:]
+            candidates = {k: jnp.asarray(result.samples[k][top]) for k in PRECESSING_PARAMETERS}
+            values = np.asarray(exact(candidates))
+            j = int(np.argmax(values))
+            fiducial = {k: float(v[j]) for k, v in candidates.items()}
+            times_fiducial[-1] += time.perf_counter() - t0
+            record["refit_log_likelihood"] = float(values[j])
+        stages.append(record)
+        if log is not None:
+            log(f"stage {stage}: {result.n_iterations} iterations in {result.time_sampling:.1f} s, "
+                f"ln Z {result.log_evidence:.2f}")
+
+    result.settings = {**result.settings, "seed": seed, "n_stages": w["n_stages"], "n_refit": n_refit}
+    result.time_compile = time_compile
+    time_stages = sum(st["time_sampling"] for st in stages)
+    result.time_sampling = time_stages
+    aligned_extra = {**aligned_extra, "log_evidence": aligned_result.log_evidence, "best": best,
+                     "settings": aligned_result.settings}
+    extra = {"time_total": aligned_extra["time_total"] + sum(times_fiducial) + time_stages,
+             "time_aligned": aligned_extra["time_total"], "time_fiducial": times_fiducial,
+             "trigger": aligned_extra["trigger"], "aligned": aligned_extra, "stages": stages,
+             "n_bins": likelihood.n_bins}
     return result, extra
 
 
