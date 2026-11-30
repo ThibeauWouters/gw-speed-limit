@@ -565,7 +565,7 @@ _DBL_MIN = 2.2250738585072014e-308
 
 
 def _rkf45_apply(y, h, k1, c):
-    """gsl rkf45 step on 14-tuples of scalars: (y_new, yerr, dydt_out, k6)."""
+    """gsl rkf45 step on 14-tuples of scalars: (y_new, yerr, dydt_out, k6, dfail). [gwsl] + dfail"""
 
     def combo(*terms):
         out = []
@@ -577,18 +577,29 @@ def _rkf45_apply(y, h, k1, c):
         return tuple(out)
 
     f = lambda yy: _rhs_components(yy, c)
-    k2 = f(tuple(yi + _AH[0] * h * ki for yi, ki in zip(y, k1)))
-    k3 = f(combo((_B3[0], k1), (_B3[1], k2)))
-    k4 = f(combo((_B4[0], k1), (_B4[1], k2), (_B4[2], k3)))
-    k5 = f(combo((_B5[0], k1), (_B5[1], k2), (_B5[2], k3), (_B5[3], k4)))
-    k6 = f(combo((_B6[0], k1), (_B6[1], k2), (_B6[2], k3), (_B6[3], k4), (_B6[4], k5)))
+    y2 = tuple(yi + _AH[0] * h * ki for yi, ki in zip(y, k1))
+    k2 = f(y2)
+    y3 = combo((_B3[0], k1), (_B3[1], k2))
+    k3 = f(y3)
+    y4 = combo((_B4[0], k1), (_B4[1], k2), (_B4[2], k3))
+    k4 = f(y4)
+    y5 = combo((_B5[0], k1), (_B5[1], k2), (_B5[2], k3), (_B5[3], k4))
+    k5 = f(y5)
+    y6 = combo((_B6[0], k1), (_B6[1], k2), (_B6[2], k3), (_B6[3], k4), (_B6[4], k5))
+    k6 = f(y6)
     y_new = combo((_C1, k1), (_C3, k3), (_C4, k4), (_C5, k5), (_C6, k6))
     dydt_out = f(y_new)
+    # [gwsl] LAL's derivative function (XLALSimInspiralSpinTaylorT4DerivativesAvg) returns an error
+    # (LALSIMINSPIRAL_ST_DERIVATIVE_OMEGANONPOS) when a stage's omega <= 0; gsl's rkf45 then fails the step (y restored) and
+    # LAL's integrator (XLALAdaptiveRungeKutta4Hermite) retries it with h / 10, up to integrator->retries = 6 times in a row
+    # (_rkf45_attempt). ripple-phenom evaluated those stages (NaN from log(v)) and ended the integration after one step.
+    dfail = (y2[1] <= 0.0) | (y3[1] <= 0.0) | (y4[1] <= 0.0) | (y5[1] <= 0.0) | (y6[1] <= 0.0) | (y_new[1] <= 0.0)
+
     yerr = tuple(
         h * (_EC1 * a1 + _EC3 * a3 + _EC4 * a4 + _EC5 * a5 + _EC6 * a6)
         for a1, a3, a4, a5, a6 in zip(k1, k3, k4, k5, k6)
     )
-    return y_new, yerr, dydt_out, k6
+    return y_new, yerr, dydt_out, k6, dfail
 
 
 def _std_control_hadjust(y, yerr, h_old, tol=ST4_TOL):
@@ -631,13 +642,19 @@ def _rkf45_attempt(forward, c: SpinTaylorT4Coeffs, omega_end, lean: bool = False
     """
 
     def attempt(carry, _):
-        t, h, y, alive, prev_domega = carry
+        t, h, y, alive, prev_domega, retries = carry                       # [gwsl] + retries (LAL's)
         k1 = _rhs_components(y, c)
-        y_new, yerr, dydt_out, k6 = _rkf45_apply(y, h, k1, c)
+        y_new, yerr, dydt_out, k6, dfail = _rkf45_apply(y, h, k1, c)     # [gwsl] dfail: a stage with omega <= 0
         t_new = t + h
         h_new, status = _std_control_hadjust(y_new, yerr, h, tol)
         reject = (status == -1) & (jnp.abs(h_new) < jnp.abs(h)) & (t_new + h_new != t_new)
         h_next = jnp.where((status == -1) & ~reject, h, h_new)
+        # [gwsl] a failed step is retried from the same state with h / 10 (LAL), at most 6 times in a row; then the
+        # integration ends (LAL: integrator->returncode = status, break)
+        h_next = jnp.where(dfail, h / 10.0, h_next)
+        reject = reject | dfail
+        retries_next = jnp.where(dfail, retries - 1, 6)
+        give_up = alive & dfail & (retries <= 0)
         accepted = alive & ~reject
 
         # stopping test on accepted step (values = y_new, dvalues = dydt_out)
@@ -653,7 +670,7 @@ def _rkf45_attempt(forward, c: SpinTaylorT4Coeffs, omega_end, lean: bool = False
             | (jnp.cbrt(omega) >= 1.0)
             | (ddomega <= 0.0)
         )
-        alive_next = alive & ~(accepted & fail)
+        alive_next = alive & ~(accepted & fail) & ~give_up                 # [gwsl] give_up
         t_c = jnp.where(accepted, t_new, t)
         y_c = tuple(jnp.where(accepted, a, b) for a, b in zip(y_new, y))
         pd_c = jnp.where(accepted, dydt_out[1], prev_domega)
@@ -662,14 +679,14 @@ def _rkf45_attempt(forward, c: SpinTaylorT4Coeffs, omega_end, lean: bool = False
             out = (t, jnp.stack(y[1:]), jnp.stack(k6[1:]))
         else:
             out = (t, t_new, jnp.stack(y), jnp.stack(y_new), jnp.stack(k1), jnp.stack(k6), accepted)
-        return (t_c, h_c, y_c, alive_next, pd_c), out
+        return (t_c, h_c, y_c, alive_next, pd_c, jnp.where(alive, retries_next, retries)), out   # [gwsl] retries
 
     return attempt
 
 
 def _rkf45_scan(y0, h0, omega_start, omega_end, c: SpinTaylorT4Coeffs, n_attempts: int) -> RKF45Steps:
     attempt = _rkf45_attempt(jnp.asarray(omega_end > omega_start), c, omega_end)
-    carry0 = (jnp.array(0.0), h0, tuple(y0[i] for i in range(14)), jnp.array(True), jnp.array(0.0))
+    carry0 = (jnp.array(0.0), h0, tuple(y0[i] for i in range(14)), jnp.array(True), jnp.array(0.0), jnp.array(6))   # [gwsl] retries
     carry, (t_old, t_new, y_old, y_new, k1, k6, accepted) = jax.lax.scan(
         attempt, carry0, None, length=n_attempts
     )
@@ -693,7 +710,7 @@ def _rkf45_while_batched(y0, h0, omega_start, omega_end, c: SpinTaylorT4Coeffs, 
 
     vstep = jax.vmap(step)
     zero = jnp.zeros(B)
-    carry0 = (zero, h0, y, jnp.ones(B, dtype=bool), zero)
+    carry0 = (zero, h0, y, jnp.ones(B, dtype=bool), zero, jnp.full(B, 6))   # [gwsl] retries
     state = (jnp.zeros((B, n_attempts, 14)),) * 4
     buffers0 = (jnp.zeros((B, n_attempts)), jnp.ones((B, n_attempts)), *state, jnp.zeros((B, n_attempts), dtype=bool))
 
@@ -983,7 +1000,7 @@ class LeanSteps(NamedTuple):
 
 def _rkf45_lean_scan(y0, h0, omega_start, omega_end, c: SpinTaylorT4Coeffs, n_attempts: int, tol=ST4_TOL) -> LeanSteps:
     attempt = _rkf45_attempt(jnp.asarray(omega_end > omega_start), c, omega_end, lean=True, tol=tol)
-    carry0 = (jnp.array(0.0), h0, tuple(y0[i] for i in range(14)), jnp.array(True), jnp.array(0.0))
+    carry0 = (jnp.array(0.0), h0, tuple(y0[i] for i in range(14)), jnp.array(True), jnp.array(0.0), jnp.array(6))   # [gwsl] retries
     carry, (t, ys, k6) = jax.lax.scan(attempt, carry0, None, length=n_attempts)
     return LeanSteps(
         jnp.concatenate([t, carry[0][None]]), jnp.concatenate([ys, jnp.stack(carry[2][1:])[None]]), k6, ~carry[3]
@@ -1001,7 +1018,7 @@ def _rkf45_lean_while(y0, h0, omega_start, omega_end, c: SpinTaylorT4Coeffs, n_a
 
     vstep = jax.vmap(step)
     zero = jnp.zeros(B)
-    carry0 = (zero, h0, y, jnp.ones(B, dtype=bool), zero)
+    carry0 = (zero, h0, y, jnp.ones(B, dtype=bool), zero, jnp.full(B, 6))   # [gwsl] retries
     buffers0 = (jnp.zeros((B, n_attempts + 1)), jnp.zeros((B, n_attempts + 1, 13)), jnp.zeros((B, n_attempts, 13)))
 
     def cond(loop):

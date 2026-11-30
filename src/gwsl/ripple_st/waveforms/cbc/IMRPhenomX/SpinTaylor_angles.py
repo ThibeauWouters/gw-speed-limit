@@ -648,19 +648,23 @@ def spintaylor_pn_nodes_sparse(
     n_b = jnp.sum(okb)
     n_f = jnp.sum(okf)
     N = 1 + tb.shape[0] + tf.shape[0] + buffers.n_fine
-    pos_b = jnp.where(okb, 1 + jnp.cumsum(okb) - 1, N)
-    pos_f = jnp.where(okf, 1 + n_b + jnp.cumsum(okf) - 1, N)
-    pos_n = jnp.where(mn, 1 + n_b + n_f + jnp.arange(buffers.n_fine), N)
+    # [gwsl] with copy_len = 0 (forward integration of one coarse sample: f_ref near merger) LAL's stitching copies no
+    # coarse sample and the nodes are the fine integration alone, which starts at the backward end: the explicit first node
+    # would repeat its first sample (a zero-width spline interval: NaN). Kept only for copy_len > 0 (as spintaylor_pn_nodes).
+    has_first = (copy_len > 0).astype(jnp.int32)
+    pos_b = jnp.where(okb, has_first + jnp.cumsum(okb) - 1, N)                    # [gwsl] has_first (was 1)
+    pos_f = jnp.where(okf, has_first + n_b + jnp.cumsum(okf) - 1, N)
+    pos_n = jnp.where(mn, has_first + n_b + n_f + jnp.arange(buffers.n_fine), N)
 
     def assemble(first, ab, af, an):
-        out = jnp.zeros((N,) + ab.shape[1:], dtype=ab.dtype).at[0].set(first)
+        out = jnp.zeros((N,) + ab.shape[1:], dtype=ab.dtype).at[jnp.where(has_first > 0, 0, N)].set(first, mode="drop")   # [gwsl]
         out = out.at[pos_b].set(ab, mode="drop")
         out = out.at[pos_f].set(af, mode="drop")
         return out.at[pos_n].set(an, mode="drop")
 
     V = assemble(V0, jnp.cbrt(yb[:, 0]), jnp.cbrt(yf[:, 0]), Vn)
     LN = assemble(L0, yb[:, 1:4], yf[:, 1:4], Ln)
-    n = 1 + n_b + n_f + nn
+    n = has_first + n_b + n_f + nn                                                 # [gwsl] has_first (was 1)
     i_last = jnp.clip(nn - 1, 0, buffers.n_fine - 1)
     ok = (
         sb.stopped & sf.stopped & stn.stopped
@@ -759,19 +763,23 @@ def spintaylor_pn_nodes_lean(
     n_b = jnp.sum(okb)
     n_f = jnp.sum(okf)
     N = buffers.n_nodes if buffers.n_nodes > 0 else 1 + tb.shape[0] + tf.shape[0] + n_fine
-    pos_b = jnp.where(okb, 1 + jnp.cumsum(okb) - 1, N)
-    pos_f = jnp.where(okf, 1 + n_b + jnp.cumsum(okf) - 1, N)
-    pos_n = jnp.where(mn, 1 + n_b + n_f + k_fine, N)
+    # [gwsl] with copy_len = 0 (forward integration of one coarse sample: f_ref near merger) LAL's stitching copies no
+    # coarse sample and the nodes are the fine integration alone, which starts at the backward end: the explicit first node
+    # would repeat its first sample (a zero-width spline interval: NaN). Kept only for copy_len > 0 (as spintaylor_pn_nodes).
+    has_first = (copy_len > 0).astype(jnp.int32)
+    pos_b = jnp.where(okb, has_first + jnp.cumsum(okb) - 1, N)                    # [gwsl] has_first (was 1)
+    pos_f = jnp.where(okf, has_first + n_b + jnp.cumsum(okf) - 1, N)
+    pos_n = jnp.where(mn, has_first + n_b + n_f + k_fine, N)
 
     def assemble(first, ab, af, an):
-        out = jnp.zeros((N,) + ab.shape[1:], dtype=ab.dtype).at[0].set(first)
+        out = jnp.zeros((N,) + ab.shape[1:], dtype=ab.dtype).at[jnp.where(has_first > 0, 0, N)].set(first, mode="drop")   # [gwsl]
         out = out.at[pos_b].set(ab, mode="drop")
         out = out.at[pos_f].set(af, mode="drop")
         return out.at[pos_n].set(an, mode="drop")
 
     V = assemble(jnp.cbrt(y0[0]), jnp.cbrt(yb[:, 0]), jnp.cbrt(yf[:, 0]), jnp.cbrt(y_fine[:, 0]))
     LN = assemble(y0[1:4], yb[:, 1:4], yf[:, 1:4], y_fine[:, 1:4])
-    n = 1 + n_b + n_f + nn
+    n = has_first + n_b + n_f + nn                                                 # [gwsl] has_first (was 1)
     ok = sb.stopped & sf.stopped & fine.stopped & (nn < n_fine) & (n >= 4) & (n <= N)
     return PNNodes(V, LN, y_last[4:7] / fine.norm1, y_last[7:10] / fine.norm2, n, ok)
 
@@ -883,6 +891,9 @@ class SpinTaylorAngles(NamedTuple):
     # None -> the exact integral is used (differs from LAL where alpha varies on scales below the grid step,
     # and near the grid ends).
     gamma_grid: CubicSpline | None = None
+    # [gwsl] LAL's own failure of the SpinTaylor angles (fewer than 4 PN nodes or gamma-grid nodes: LAL errors and
+    # IMRPhenomXGetAndSetPrecessionVariables falls back to PrecVersion 223), as opposed to a static buffer of ours being too small
+    lal_fail: Array | bool = False
 
 
 _GL_X, _GL_W = np.polynomial.legendre.leggauss(32)
@@ -1115,15 +1126,18 @@ def spintaylor_angles_setup(
         alpha_ref=jnp.array(0.0),
         gamma_ref=jnp.array(0.0),
         ok=nodes.ok & (fgw[0] * 0 == 0),
+        lal_fail=nodes.n < 4,                                                # [gwsl] (LAL: too few points for the splines)
     )
     alpha_ref = jnp.where(
         MfRef <= ftrans, spline_eval(s_alpha, jnp.minimum(MfRef, ftrans)), alpha_mrd(MfRef, mrd)
     )
     if gamma_table is not None and gamma_xmax is not None:
         s_gamma, n_gamma = lal_gamma_grid_graded(st, gamma_xmin, gamma_xmax, gamma_table)
-        st = st._replace(gamma_grid=s_gamma, ok=st.ok & (n_gamma <= gamma_table.shape[0]) & (n_gamma >= 4))
+        st = st._replace(gamma_grid=s_gamma, ok=st.ok & (n_gamma <= gamma_table.shape[0]) & (n_gamma >= 4),
+                         lal_fail=st.lal_fail | (n_gamma < 4))                # [gwsl]
     elif gamma_grid_n is not None and gamma_xmax is not None:
         s_gamma, n_gamma = lal_gamma_grid(st, gamma_xmin, gamma_xmax, gamma_grid_n)
-        st = st._replace(gamma_grid=s_gamma, ok=st.ok & (n_gamma <= gamma_grid_n) & (n_gamma >= 4))
+        st = st._replace(gamma_grid=s_gamma, ok=st.ok & (n_gamma <= gamma_grid_n) & (n_gamma >= 4),
+                         lal_fail=st.lal_fail | (n_gamma < 4))                # [gwsl]
     gamma_ref = gamma_spline_value(st, MfRef)
     return st._replace(alpha_ref=alpha_ref, gamma_ref=gamma_ref)
