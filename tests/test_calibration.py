@@ -1,0 +1,61 @@
+import jax
+import jax.numpy as jnp
+import numpy as np
+from scipy.special import i0e, logsumexp
+
+from gwsl.calibration import calibration_prior, factor, marginal, spline_basis
+
+NODES = np.geomspace(20.0, 512.0, 10)
+
+
+def priors(det, sigma_a=0.05, sigma_phi=0.05):
+    out = {}
+    for k, f in enumerate(NODES):
+        out[f"recalib_{det}_frequency_{k}"] = f"DeltaFunction(peak={float(f)!r}, name='recalib_{det}_frequency_{k}')"
+        out[f"recalib_{det}_amplitude_{k}"] = f"Gaussian(mu=0.01, sigma={sigma_a}, name='recalib_{det}_amplitude_{k}')"
+        out[f"recalib_{det}_phase_{k}"] = f"Gaussian(mu=-0.02, sigma={sigma_phi}, name='recalib_{det}_phase_{k}')"
+    return out
+
+
+def test_the_prior_is_read_from_the_lvk_priors():
+    p = calibration_prior({**priors("H1"), **priors("L1"), "chirp_mass": "Uniform(minimum=1, maximum=2)"}, ["H1", "L1"])
+    assert set(p) == {"H1", "L1"}
+    assert np.allclose(p["H1"]["f"], NODES) and np.allclose(p["L1"]["mu_A"], 0.01)
+    assert np.allclose(p["H1"]["sigma_phi"], 0.05)
+
+
+def test_the_spline_passes_through_the_nodes():
+    assert np.allclose(spline_basis(NODES, NODES), np.eye(len(NODES)), atol=1e-12)
+
+
+def test_the_marginal_agrees_with_monte_carlo_over_the_prior():
+    rng = np.random.default_rng(0)
+    f = np.geomspace(20.0, 500.0, 300)
+    s = spline_basis(f, NODES)
+    sigma = 0.05
+    h = {det: 0.6 * f ** (-7 / 6) * np.exp(1j * (f / 13.0 + k)) for k, det in enumerate(("H1", "L1"))}
+    w = 4.0 * np.ones_like(f) / np.sum(np.abs(h["H1"]) ** 2) * 100            # an SNR of about 20 per detector
+    k_true = {det: factor(s, rng.normal(0, sigma, 10), rng.normal(0, sigma, 10)) for det in h}
+    d = {det: h[det] * k_true[det] + (rng.normal(size=f.size) + 1j * rng.normal(size=f.size)) / np.sqrt(2 * w)
+         for det in h}
+    z_parts = [jnp.asarray(np.conj(d[det]) * h[det] * w) for det in h]
+    hh_parts = [jnp.asarray(np.abs(h[det]) ** 2 * w) for det in h]
+    analytic = float(marginal(z_parts, hh_parts, [jnp.asarray(s)] * 2, jnp.full(40, sigma ** 2)))
+
+    def log_l(eps):
+        z, hh = 0.0, 0.0
+        for j, det in enumerate(h):
+            k = factor(s, eps[:, 20 * j:20 * j + 10].T, eps[:, 20 * j + 10:20 * j + 20].T).T
+            z = z + np.sum(np.conj(d[det]) * h[det] * k * w, axis=1)
+            hh = hh + np.sum(np.abs(h[det] * k) ** 2 * w, axis=1)
+        return np.log(i0e(np.abs(z))) + np.abs(z) - 0.5 * hh
+
+    draws = np.concatenate([log_l(rng.normal(0, sigma, (20000, 40))) for _ in range(10)])
+    monte_carlo = logsumexp(draws) - np.log(draws.size)
+    at_mean = float(log_l(np.zeros((1, 40)))[0])
+    assert abs(monte_carlo - at_mean) > 0.05                                    # the marginal matters here
+    assert abs(analytic - monte_carlo) < 0.02
+    single = marginal([z.astype(jnp.complex64) for z in z_parts], [x.astype(jnp.float32) for x in hh_parts],
+                      [jnp.asarray(s, jnp.float32)] * 2, jnp.full(40, sigma ** 2, jnp.float32))
+    assert single.dtype == jnp.float32 and abs(float(single) - analytic) < 1e-2
+    assert np.isfinite(float(jax.jit(marginal)(z_parts, hh_parts, [jnp.asarray(s)] * 2, jnp.full(40, sigma ** 2))))
