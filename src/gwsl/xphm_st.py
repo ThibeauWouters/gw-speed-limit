@@ -24,11 +24,10 @@ The PN integration uses static buffers, which ``settings`` sizes for a range of 
 on a grid that is LAL's below ``GAMMA_F_UNIFORM`` and coarser above it (the setting for sampling, ``fast=True``).
 Where a buffer is too small for a point, the waveform is flagged as not ``ok``.
 """
-import jax
 import jax.numpy as jnp
 
+from . import xphm
 from .ripple_st.constants import MPC, MRSUN, MTSUN, PI
-from .ripple_st.waveforms.cbc.IMRPhenomX import LALSimIMRPhenomX_precession as msa
 from .ripple_st.waveforms.cbc.IMRPhenomX import SpinTaylor_angles as sta
 from .ripple_st.waveforms.cbc.IMRPhenomX.IMRPhenomXHM import XLALSimIMRPhenomXHMGethlmModes, build_pWF22
 from .ripple_st.waveforms.cbc.IMRPhenomX.IMRPhenomXPHM import (
@@ -183,45 +182,9 @@ def _spintaylor(mass_1, mass_2, chi_1, chi_2, distance, inclination, phi_ref, f,
 
 def _msa(mass_1, mass_2, chi_1, chi_2, distance, inclination, phi_ref, f, f_ref):
     """IMRPhenomXPHM with the MSA angles (PrecVersion 223) and PhenomXPFinalSpinMod 2, mode by mode: what LAL's call
-    with PrecVersion 320 gives where the SpinTaylor angles cannot be found.
-
-    It is ripple-phenom's IMRPhenomXPHM (``generate_xphm`` and its twist), with the final spin of PhenomXPFinalSpinMod 2
-    (from the in-plane spin ``chiTot_perp``, as LAL keeps the caller's option) rather than the MSA-averaged one of
-    LAL's default for PrecVersion 223.
+    with PrecVersion 320 gives where the SpinTaylor angles cannot be found (LAL keeps the caller's final-spin option).
     """
-    chi1x, chi1y, chi1z = chi_1[0], chi_1[1], chi_1[2]
-    chi2x, chi2y, chi2z = chi_2[0], chi_2[1], chi_2[2]
-    M_sec = lal_M_sec(mass_1, mass_2)
-    Mf = f * M_sec
-    Mtot = mass_1 + mass_2
-    eta = mass_1 * mass_2 / Mtot ** 2
-    amp0 = Mtot * MRSUN * Mtot * MTSUN / (distance * MPC)
-    chiTot_perp = compute_chiTot_perp(mass_1, mass_2, chi1x, chi1y, chi2x, chi2y)
-    pWF22 = build_pWF22(mass_1, mass_2, chi1z, chi2z, f_ref, chip=chiTot_perp)
-    hlm = XLALSimIMRPhenomXHMGethlmModes(Mf, pWF22, phi0=0.0, ell_mm_pairs=MODES)
-    h = jnp.stack([(-1 if ell % 2 else 1) * hlm[(ell, mm)] for ell, mm in MODES]) * amp0
-    m1f, m2f = mass_1 / Mtot, mass_2 / Mtot
-    oam = msa.flag_222_223_twoPN_non_spinning_orbitan_angular_momentum(eta, eta ** 2, chi1z, chi2z, m1f - m2f, PI ** 2)
-    v_ref = jnp.cbrt(PI * Mtot * MTSUN * f_ref)
-    L_ref = msa.XLALSimIMRPhenomXLPNAnsatz(v_ref, eta / v_ref, *oam[:10])
-    theta_jn, _, _, phi_j_sf, kappa, zeta = msa.compute_thetaJN_kappa_and_zeta(
-        m1f, m2f, chi1x, chi1y, chi1z, chi2x, chi2y, chi2z, L_ref, phi_ref, inclination)
-    setup = msa.compute_msa_precession_setup(mass_1, mass_2, chi1x, chi1y, chi1z, chi2x, chi2y, chi2z, f_ref, kappa,
-                                             phi_j_sf)
-    alpha, eps, cosb = jax.vmap(msa.compute_evolved_spin_given_setup, in_axes=(None, 0, None))(
-        Mf, jnp.array([1, 2, 3, 4]), setup)
-    cBh, sBh = IMRPhenomXWignerdCoefficients_cosbeta(cosb)
-    bp = [BetaPowers.from_half_angle_trig(cBh[i], sBh[i]) for i in range(4)]
-    e2 = jnp.exp(1j * alpha[1])
-    twists = [twist_21(jnp.exp(1j * alpha[0]), theta_jn, bp[0]), twist_22(e2, theta_jn, bp[1]),
-              twist_32(e2, theta_jn, bp[1]), twist_33(jnp.exp(1j * alpha[2]), theta_jn, bp[2]),
-              twist_44(jnp.exp(1j * alpha[3]), theta_jn, bp[3])]
-    hp_t = jnp.stack([t[0] for t in twists])
-    hc_t = jnp.stack([t[1] for t in twists])
-    e = jnp.exp(-1j * jnp.stack([eps[0], 2 * eps[1], 2 * eps[1], 3 * eps[2], 4 * eps[3]]))
-    c2z, s2z = jnp.cos(2.0 * zeta), jnp.sin(2.0 * zeta)
-    h = jnp.where((Mf <= mf_twist_cutoff(eta, chi1z, chi2z, M_sec))[None, :], h / 2.0, 0.0)
-    return h, (c2z * hp_t + s2z * hc_t) * e, (c2z * hc_t - s2z * hp_t) * e
+    return xphm.mode_pieces(mass_1, mass_2, chi_1, chi_2, distance, inclination, phi_ref, f, f_ref, final_spin_mod=2)[:3]
 
 
 def polarisations(*args, **kwargs):

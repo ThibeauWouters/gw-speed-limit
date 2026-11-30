@@ -25,7 +25,8 @@ def main(argv=None):
     run.add_argument("--seeds", nargs="+", type=int, default=[1], help="random seeds, one run each (default 1)")
     run.add_argument("--out", default="results", help="folder for the results (default ./results)")
     run.add_argument("--revision", default=REVISION, help=f"revision of the dataset (default {REVISION})")
-    run.add_argument("--waveform", choices=["IMRPhenomD", "IMRPhenomD_NRTidalv2", "IMRPhenomXPHM-SpinTaylor"],
+    run.add_argument("--waveform", choices=["IMRPhenomD", "IMRPhenomD_NRTidalv2", "IMRPhenomXPHM",
+                                                 "IMRPhenomXPHM-SpinTaylor"],
                      help="the waveform model (default: that of the class of the event)")
     run.add_argument("--n-live", type=int, help="live points (default: that of the rung and waveform)")
     run.add_argument("--n-delete", type=int, help="points replaced per iteration (default: that of the rung and waveform)")
