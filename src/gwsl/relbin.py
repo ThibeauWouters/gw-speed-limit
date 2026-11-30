@@ -222,7 +222,7 @@ _precessing_pieces = jax.jit(_pieces, static_argnames="f_ref")
 
 
 def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, epsilon=EPSILON, c_floor=C_FLOOR,
-                                 n_phase=None):
+                                 n_phase=None, single=False):
     """Build the log likelihood of IMRPhenomXPHM, marginalised over the reference phase, with relative binning around
     a fiducial, following Narola et al. (2023).
 
@@ -247,6 +247,13 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, e
         epsilon: the phase tolerance of the bins (see ``bin_edges``).
         c_floor: the floor of the twist of the fiducial.
         n_phase: the number of phases of the marginalisation (by default that of ``precessing_likelihood``).
+        single: if True, everything after the waveform (the ratios u_k, the time shifts, the sums over the bins, the
+            inner products of the modes and the marginalisation over the phase) is computed in single precision, and
+            the waveform itself in double precision, as the set-up of the angles of the multiple-scale analysis fails
+            in single precision. The time shift enters as the difference of the arrival times, and u_k and the summary
+            data of each detector are scaled by kappa = sqrt(max |B0|) such that the inner products are of order
+            one. The matrix products use the full single precision, rather than the reduced precision (TF32) that
+            JAX uses for them by default on recent NVIDIA GPUs.
     """
     from jax.scipy.special import logsumexp
 
@@ -293,6 +300,8 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, e
             "B0": binsum(b), "B1": binsum(b * f_rel), "B2": binsum(b * f_rel ** 2)}.items()}
     h_0 = jnp.asarray(h_fe)
     nonzero = jnp.abs(h_0) > 0
+    if single:
+        return _single_precision(s, h_0, nonzero, dets, gmst, t_trigger, f_e, group, e, f_ref, n_bins)
 
     def log_likelihood(p):
         h, t_plus, t_cross = _pieces(p, f_e, f_ref)
@@ -313,6 +322,50 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, e
             log_l = log_l + jnp.real(z @ e) - 0.5 * jnp.real(jnp.einsum("an,ab,bn->n", jnp.conj(e), g, e))
         out = logsumexp(log_l) - jnp.log(n_phase)
         return jnp.where(jnp.isfinite(out), out, -jnp.inf)
+
+    log_likelihood.n_bins = n_bins
+    return log_likelihood
+
+
+def _single_precision(s, h_0, nonzero, dets, gmst, t_trigger, f_e, group, e, f_ref, n_bins):
+    """The log likelihood of ``precessing_binned_likelihood`` with ``single=True``."""
+    from jax.scipy.special import logsumexp
+
+    highest = jax.lax.Precision.HIGHEST
+    f_32 = np.asarray(f_e, np.float32)
+    width = np.diff(np.asarray(f_e)).astype(np.float32)
+    group, e = np.asarray(group, np.float32), np.asarray(e, np.complex64)
+    x32 = {}
+    for name, x in s.items():
+        kappa = float(np.sqrt(np.max(np.abs(np.asarray(x["B0"])))))
+        x32[name] = {"t": float(x["t"]) - t_trigger, "c": np.asarray(x["c"]),
+                     **{k: (np.asarray(x[k]) / kappa).astype(np.complex64) for k in ("A0", "A1")},
+                     **{k: (np.asarray(x[k]) / kappa ** 2).astype(np.complex64) for k in ("B0", "B1", "B2")},
+                     "kappa": kappa}
+
+    def log_likelihood(p):
+        dtype = jnp.result_type(*p.values())
+        h, t_plus, t_cross = _pieces(p, f_e, f_ref)
+        r = jnp.where(nonzero, h / jnp.where(nonzero, h_0, 1.0), 0.0)
+        log_l = jnp.zeros(e.shape[1], jnp.float32)
+        for det in dets:
+            x = x32[det.name]
+            f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])
+            v = (r * (f_plus * t_plus + f_cross * t_cross) / x["c"] * (x["kappa"] / p["d_L"])).astype(jnp.complex64)
+            angle = (-2 * np.pi) * f_32 * (p["t_c"] + delay - x["t"]).astype(jnp.float32)
+            u = v * jax.lax.complex(jnp.cos(angle), jnp.sin(angle))
+            u_0, u_1 = 0.5 * (u[:, 1:] + u[:, :-1]), (u[:, 1:] - u[:, :-1]) / width
+            z = jnp.sum(u_0 * x["A0"] + u_1 * x["A1"], axis=-1)
+            g = (jnp.einsum("kb,lb,klb->kl", jnp.conj(u_0), u_0, x["B0"], precision=highest)
+                 + jnp.einsum("kb,lb,klb->kl", jnp.conj(u_0), u_1, x["B1"], precision=highest)
+                 + jnp.einsum("kb,lb,klb->kl", jnp.conj(u_1), u_0, x["B1"], precision=highest)
+                 + jnp.einsum("kb,lb,klb->kl", jnp.conj(u_1), u_1, x["B2"], precision=highest))
+            z = jnp.matmul(group, z, precision=highest)
+            g = jnp.matmul(jnp.matmul(group, g, precision=highest), group.T, precision=highest)
+            log_l = log_l + (jnp.real(jnp.matmul(z, e, precision=highest))
+                             - 0.5 * jnp.real(jnp.einsum("an,ab,bn->n", jnp.conj(e), g, e, precision=highest)))
+        out = logsumexp(log_l) - np.float32(np.log(e.shape[1]))
+        return jnp.where(jnp.isfinite(out), out, -jnp.inf).astype(dtype)
 
     log_likelihood.n_bins = n_bins
     return log_likelihood
