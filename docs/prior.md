@@ -68,6 +68,21 @@ prior.to_physical(c)                        # the parameters of the likelihood
 prior.sample(np.random.default_rng(0), n)   # n draws from the prior
 ```
 
+## Binary neutron stars at a known position
+
+For a binary neutron star whose host galaxy is known, as for GW170817 in NGC 4993, the sky position is fixed, and the
+sampled coordinates are the physical parameters themselves (`gwsl.prior.TidalPrior`): the chirp mass, mass ratio and
+spins as above, the two tidal deformabilities, uniform between 0 and $\Lambda_\mathrm{max}$, the distance, the
+inclination, the polarisation angle and the arrival time at the centre of the Earth. With the sky fixed, the arrival
+time at one detector is no better a coordinate than the arrival time at the centre of the Earth.
+
+The dataset does not hold the configuration of the GWTC-1 analysis of GW170817, so its prior is not read from the
+dataset but written in `gwsl.prior.PUBLISHED`, as published with that analysis
+([GWTC-1](https://arxiv.org/abs/1811.12907)): masses uniform in the components, with $\mathcal{M}$ between 1.18 and
+1.22 solar masses and $q \geq 0.125$; spin magnitudes up to 0.05 with isotropic directions (the low-spin prior), of
+which only the components along the orbital angular momentum enter; deformabilities up to 5000; a distance
+proportional to $d_L^2$ between 1 and 75 Mpc; and the sky at NGC 4993.
+
 ## Checks
 
 We compare with the same prior built in bilby, with the `AlignedSpin` prior for the spins. For 200 000 draws from
@@ -77,4 +92,5 @@ the number of draws. Pointwise, the log densities agree to $10^{-15}$ for the ma
 where the difference comes from the spins: bilby interpolates the aligned-spin prior on a grid, which is least accurate
 near $\chi = 0$ where the density is peaked, whilst we evaluate it exactly. The tests in `tests/test_prior.py` check
 that the ranges are read correctly from the LVK priors, that the spin prior and the full prior integrate to one, and
-that draws from the prior have isotropic sky positions and times inside the prior.
+that draws from the prior have isotropic sky positions and times inside the prior, and that the prior of a binary
+neutron star integrates to one and keeps the sky fixed.

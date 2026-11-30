@@ -8,6 +8,10 @@ their components along the orbital angular momentum.
 The sky position is sampled in coordinates attached to the line between the first two detectors, and the time as the
 arrival time at the first detector, which removes the strongest correlations between the sky position and the time.
 The LVK analyses sample the sky in the same way.
+
+For a binary neutron star with a known host galaxy the sky position is fixed (``TidalPrior``), and the tidal
+deformabilities of the two stars are sampled in addition. Where the dataset does not hold the LVK prior of an event,
+the prior is the one published with the LVK analysis (``PUBLISHED``).
 """
 import re
 from dataclasses import dataclass
@@ -120,6 +124,7 @@ class Prior:
         if m_2 < 1 or m_1 > 1000:
             raise NotImplementedError("the constraint 1 <= m_2 <= m_1 <= 1000 cuts into the prior of this event")
         self._log_prior_many = jax.jit(jax.vmap(self.log_prior))
+        self.sampled, self.periodic = SAMPLED, PERIODIC
 
     def to_physical(self, c):
         """Map the sampled coordinates to the physical parameters used by the likelihood."""
@@ -171,3 +176,69 @@ class Prior:
             for k in SAMPLED:
                 out[k].extend(c[k][ok])
         return {k: np.array(v[:n]) for k, v in out.items()}
+
+
+# The GWTC-1 low-spin prior of GW170817 (GWTC-1, Abbott et al. 2019, Phys. Rev. X 9, 031040), whose LVK configuration
+# is not in the dataset: masses uniform in the components, spin magnitudes up to 0.05 with isotropic directions, tidal
+# deformabilities uniform up to 5000, the distance proportional to d_L^2, and the sky fixed at NGC 4993.
+PUBLISHED = {
+    "GW170817": {"bounds": Bounds(M_c=(1.18, 1.22), q_min=0.125, a_max=0.05, d_L=(1.0, 75.0), t_c=(-0.1, 0.1)),
+                 "lambda_max": 5000.0, "ra": 3.44616, "dec": -0.408084},
+}
+
+
+class TidalPrior:
+    """The prior of a binary neutron star at a known sky position, sampled in the physical parameters.
+
+    With the sky fixed, the arrival time at the centre of the Earth is as good a time coordinate as any, so the
+    sampled coordinates are the physical parameters themselves, apart from the sky position, which ``to_physical``
+    adds.
+
+    Args:
+        bounds: the ranges of the prior (a ``Bounds``).
+        lambda_max: the largest tidal deformability.
+        ra, dec: the sky position [rad].
+    """
+
+    def __init__(self, bounds, lambda_max, ra, dec):
+        self.sampled = ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "psi", "t_c"]
+        self.periodic = {"psi": np.pi}
+        self.bounds, self.lambda_max, self.ra, self.dec = bounds, lambda_max, ra, dec
+        a = bounds.a_max
+        self.box = {"M_c": bounds.M_c, "q": (bounds.q_min, 1.0), "chi_1": (-a, a), "chi_2": (-a, a),
+                    "lambda_1": (0.0, lambda_max), "lambda_2": (0.0, lambda_max), "d_L": bounds.d_L,
+                    "iota": (0.0, np.pi), "psi": (0.0, np.pi), "t_c": bounds.t_c}
+        lo, hi = bounds.M_c
+        self.log_norm = (np.log((hi ** 2 - lo ** 2) / 2) + np.log(quad(lambda q: (1 + q) ** 0.4 * q ** -1.2,
+                                                                       bounds.q_min, 1.0)[0])
+                         + 2 * np.log(lambda_max) + np.log((bounds.d_L[1] ** 3 - bounds.d_L[0] ** 3) / 3)
+                         + np.log(2.0) + np.log(np.pi) + np.log(bounds.t_c[1] - bounds.t_c[0]))
+
+    def to_physical(self, c):
+        """The physical parameters: the sampled ones and the sky position."""
+        return {**c, "ra": jnp.asarray(self.ra), "dec": jnp.asarray(self.dec)}
+
+    def log_prior(self, c):
+        """The log prior density (minus infinity outside the prior)."""
+        inside = jnp.all(jnp.array([(c[k] > lo) & (c[k] < hi) for k, (lo, hi) in self.box.items()]))
+        a = self.bounds.a_max
+        spin = lambda x: jnp.log(-jnp.log(jnp.maximum(jnp.abs(x), 1e-300) / a) / (2 * a))
+        log_p = (jnp.log(c["M_c"]) + 0.4 * jnp.log1p(c["q"]) - 1.2 * jnp.log(c["q"]) + spin(c["chi_1"])
+                 + spin(c["chi_2"]) + 2 * jnp.log(c["d_L"]) + jnp.log(jnp.sin(c["iota"])) - self.log_norm)
+        return jnp.where(inside, log_p, -jnp.inf)
+
+    def sample(self, rng, n):
+        """Draw n points from the prior, in the sampled coordinates."""
+        lo, hi = self.bounds.M_c
+        c = {"M_c": np.sqrt(lo ** 2 + rng.random(n) * (hi ** 2 - lo ** 2))}
+        q = np.linspace(self.bounds.q_min, 1.0, 100001)
+        cdf = np.cumsum((1 + q) ** 0.4 * q ** -1.2)
+        c["q"] = np.interp(rng.random(n), (cdf - cdf[0]) / (cdf[-1] - cdf[0]), q)
+        for k in ("chi_1", "chi_2"):
+            c[k] = self.bounds.a_max * rng.random(n) * rng.uniform(-1, 1, n)
+        for k in ("lambda_1", "lambda_2", "psi", "t_c"):
+            c[k] = rng.uniform(*self.box[k], n)
+        lo, hi = self.bounds.d_L
+        c["d_L"] = (lo ** 3 + rng.random(n) * (hi ** 3 - lo ** 3)) ** (1 / 3)
+        c["iota"] = np.arccos(rng.uniform(-1, 1, n))
+        return c

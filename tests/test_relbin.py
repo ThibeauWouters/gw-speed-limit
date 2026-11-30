@@ -42,3 +42,10 @@ def test_the_binned_likelihood_is_exact_at_the_fiducial_and_close_to_it_nearby()
     assert abs(float(binned(p)) - float(exact(p))) < 1e-4
     near = {**p, "M_c": p["M_c"] + 0.1, "chi_1": p["chi_1"] + 0.05, "t_c": p["t_c"] + 5e-4, "d_L": p["d_L"] * 0.8}
     assert abs(float(binned(near)) - float(exact(near))) < 0.05
+
+
+def test_bins_are_split_to_at_most_df_max():
+    f = np.arange(23 * 128, 2048 * 128 + 1) / 128
+    edges = bin_edges(f, 0.3, 4.0)
+    assert edges[0] == 0 and edges[-1] == len(f) - 1
+    assert np.max(np.diff(f[edges])) <= 4.0 + 1e-9 and len(edges) - 1 == 564

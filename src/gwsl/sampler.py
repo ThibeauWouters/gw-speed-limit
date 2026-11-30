@@ -7,6 +7,7 @@ points, weighted by the prior volume they represent, give both the posterior and
 """
 import time
 from dataclasses import dataclass, field
+from functools import partial
 
 import blackjax
 import jax
@@ -14,8 +15,6 @@ import jax.numpy as jnp
 import numpy as np
 from blackjax.ns.utils import finalise, log_weights
 from jax.scipy.special import logsumexp
-
-from .prior import PERIODIC, SAMPLED
 
 
 @dataclass
@@ -52,10 +51,10 @@ class Result:
         return 1 / np.sum(self.weights ** 2)
 
 
-def _wrap(x, direction, t):
-    """One step along a slice direction, wrapping the periodic coordinates (the azimuth and polarisation angle)."""
+def _wrap(x, direction, t, periodic):
+    """One step along a slice direction, wrapping the periodic coordinates (e.g. the polarisation angle)."""
     y = {k: x[k] + t * direction[k] for k in x}
-    for k, period in PERIODIC.items():
+    for k, period in periodic.items():
         y[k] = jnp.mod(y[k], period)
     return y, True
 
@@ -65,7 +64,7 @@ def nested_sampling(log_likelihood, prior, n_live=2000, n_delete=200, n_inner_pe
 
     Args:
         log_likelihood: the log likelihood as a function of the physical parameters (see ``gwsl.likelihood``).
-        prior: the prior and sampling coordinates (a ``gwsl.prior.Prior``).
+        prior: the prior and sampling coordinates (a ``gwsl.prior.Prior`` or ``gwsl.prior.TidalPrior``).
         n_live: the number of live points.
         n_delete: the number of live points deleted and replaced at every iteration.
         n_inner_per_dim: the number of slice steps per new point, per sampled dimension.
@@ -78,7 +77,8 @@ def nested_sampling(log_likelihood, prior, n_live=2000, n_delete=200, n_inner_pe
         A ``Result``.
     """
     algorithm = blackjax.nss(logprior_fn=prior.log_prior, loglikelihood_fn=lambda c: log_likelihood(prior.to_physical(c)),
-                             stepper_fn=_wrap, num_delete=n_delete, num_inner_steps=n_inner_per_dim * len(SAMPLED))
+                             stepper_fn=partial(_wrap, periodic=prior.periodic), num_delete=n_delete,
+                             num_inner_steps=n_inner_per_dim * len(prior.sampled))
     live = prior.sample(np.random.default_rng(seed), n_live)
     state = algorithm.init({k: jnp.asarray(v) for k, v in live.items()})
     step = jax.jit(algorithm.step)

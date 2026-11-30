@@ -1,7 +1,7 @@
 import jax.numpy as jnp
 import numpy as np
 
-from gwsl.prior import SAMPLED
+from gwsl.prior import PERIODIC, SAMPLED
 from gwsl.sampler import nested_sampling
 
 BOX = {k: (0.0, 1.0) for k in SAMPLED} | {"azimuth": (0.0, 2 * np.pi), "psi": (0.0, np.pi)}
@@ -9,6 +9,8 @@ BOX = {k: (0.0, 1.0) for k in SAMPLED} | {"azimuth": (0.0, 2 * np.pi), "psi": (0
 
 class UniformPrior:
     """A uniform prior on a box, with the sampled coordinates equal to the physical parameters."""
+
+    sampled, periodic = SAMPLED, PERIODIC
 
     def log_prior(self, c):
         inside = jnp.all(jnp.array([(c[k] > lo) & (c[k] < hi) for k, (lo, hi) in BOX.items()]))

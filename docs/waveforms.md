@@ -31,6 +31,25 @@ the time is applied as a phase $e^{-2 \pi i f t}$ when the signal is projected o
 [The detector response](detectors.md)), and the phase is marginalised analytically in the likelihood. In the same way,
 the amplitude is simply proportional to $1 / d_L$.
 
+## Binary neutron stars
+
+For binary neutron stars we use IMRPhenomD_NRTidalv2 ([Dietrich et al. 2019](https://arxiv.org/abs/1905.06011)), which
+adds to IMRPhenomD the phase and amplitude corrections of the tidal deformation of the two stars, parametrised by their
+dimensionless tidal deformabilities $\Lambda_1$ and $\Lambda_2$, and tapers the amplitude above the merger frequency.
+It is also taken from ripple, and is called in the same way, with the two deformabilities added:
+
+```python
+from gwsl.waveforms import phenomd_nrtidalv2
+
+h_plus, h_cross = phenomd_nrtidalv2(fd.f, M_c=1.1975, q=0.8, chi_1=0.02, chi_2=-0.01, lambda_1=400.0, lambda_2=700.0,
+                                    d_L=40.0, iota=0.7, f_ref=23.0)
+```
+
+The likelihood and relative binning take the model by name, through `gwsl.waveforms.WAVEFORMS`, which holds each model
+as a function of the frequencies, a dictionary of parameters and the reference frequency, and
+`gwsl.waveforms.INTRINSIC`, which lists the parameters that set the shape of its waveform. The model of an event is
+chosen by its class in the dataset: IMRPhenomD_NRTidalv2 for a binary neutron star, and IMRPhenomD otherwise.
+
 ## Checks
 
 We compare with the IMRPhenomD implementation in LALSimulation (`SimInspiralChooseFDWaveform`) for 1000 random
@@ -43,3 +62,7 @@ including their conventions for the time and phase. The tests in `tests/test_wav
 five frequencies for one set of parameters.
 
 A single evaluation on these 3505 frequencies takes about 0.6 ms on a CPU.
+
+For IMRPhenomD_NRTidalv2, the tests compare with LALSimulation at five frequencies between 23 and 1500 Hz for one set of
+parameters, where the two agree to $10^{-5}$ in both polarisations; the difference is a constant phase of
+$10^{-5}$ rad, which has no effect on the likelihood, since the phase is marginalised.

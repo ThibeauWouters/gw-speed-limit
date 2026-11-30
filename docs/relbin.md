@@ -49,6 +49,11 @@ log_likelihood = binned_likelihood(fd, event.detectors, s["trigger_time"], s["f_
 where `fiducial` holds the chirp mass, mass ratio and spins of the fiducial, and `t_detectors` its arrival time in each
 detector relative to the start of the segment.
 
+For a binary neutron star the tidal phase grows quickly at high frequencies, faster than the power laws allow for, so
+the bins are made narrower ($\epsilon = 0.3$ rad) and no bin is allowed to be wider than 4 Hz. For GW170817 (23 to
+2048 Hz over 128 s) this gives 564 bins instead of 259 201 frequencies. The fiducial then also holds the two tidal
+deformabilities, and the model is passed by name (`waveform="IMRPhenomD_NRTidalv2"`).
+
 ## Checks
 
 At the fiducial itself the ratio is constant, and the binned likelihood equals the exact one to rounding, and close to

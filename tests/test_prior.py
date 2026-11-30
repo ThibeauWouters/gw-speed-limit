@@ -4,7 +4,7 @@ import numpy as np
 from scipy.integrate import quad
 
 from gwsl.detectors import sidereal_time
-from gwsl.prior import SAMPLED, Prior, lvk_bounds
+from gwsl.prior import PUBLISHED, SAMPLED, Prior, TidalPrior, lvk_bounds
 
 TRIGGER = 1126259462.391
 # the LVK priors of GW150914 (lvk_metadata.json), as written by bilby
@@ -57,3 +57,18 @@ def test_prior_draws_are_inside_the_prior_and_isotropic():
     t_c, dec = np.asarray(physical["t_c"]), np.asarray(physical["dec"])
     assert np.all((t_c > -0.1) & (t_c < 0.1))
     assert abs(np.mean(np.sin(dec))) < 0.02 and abs(np.mean(np.sin(dec) ** 2) - 1 / 3) < 0.01
+
+
+def test_the_tidal_prior_is_normalised_and_its_draws_are_inside_it():
+    p = TidalPrior(**PUBLISHED["GW170817"])
+    rng = np.random.default_rng(2)
+    n = 400_000
+    u = {k: rng.uniform(*p.box[k], n) for k in p.sampled}
+    log_p = np.asarray(jax.jit(jax.vmap(p.log_prior))({k: jnp.asarray(v) for k, v in u.items()}))
+    volume = np.prod([p.box[k][1] - p.box[k][0] for k in p.sampled])
+    w = np.where(np.isfinite(log_p), np.exp(log_p), 0.0) * volume
+    assert abs(w.mean() - 1) < 5 * w.std() / np.sqrt(n)
+    draws = p.sample(np.random.default_rng(0), 10_000)
+    assert np.all(np.isfinite(np.asarray(jax.jit(jax.vmap(p.log_prior))({k: jnp.asarray(v) for k, v in draws.items()}))))
+    physical = p.to_physical({k: jnp.asarray(v[0]) for k, v in draws.items()})
+    assert (float(physical["ra"]), float(physical["dec"])) == (3.44616, -0.408084)

@@ -1,11 +1,16 @@
 """Waveform models in the frequency domain.
 
-For now this contains IMRPhenomD, the aligned-spin model of the dominant (2, 2) mode of a binary black hole, as
-implemented in ripple. The waveform is returned as the two polarisations at a given set of frequencies, for a signal
-that arrives at t = 0 with zero phase at the reference frequency, such that the time and phase are set later by the
-detector response and by the likelihood.
+The models are those of ripple: IMRPhenomD, the aligned-spin model of the dominant (2, 2) mode of a binary black
+hole, and IMRPhenomD_NRTidalv2, which adds the tidal effects of neutron stars to it. A waveform is returned as the two
+polarisations at a given set of frequencies, for a signal that arrives at t = 0 with zero phase at the reference
+frequency, such that the time and phase are set later by the detector response and by the likelihood.
+
+Every model is also available in ``WAVEFORMS`` as a function of the frequencies, a dictionary of parameters and the
+reference frequency, together with ``INTRINSIC``, the parameters that set the shape of its waveform (as opposed to
+the distance, orientation, sky position and time, which only scale, rotate and shift it).
 """
 import jax.numpy as jnp
+from ripplegw.waveforms.cbc.IMRPhenom_NRTidal.IMRPhenomD_NRTidalv2 import gen_IMRPhenomD_NRTidalv2_hphc
 from ripplegw.waveforms.cbc.IMRPhenomD.IMRPhenomD import gen_IMRPhenomD_hphc
 
 
@@ -31,3 +36,23 @@ def phenomd(f, M_c, q, chi_1, chi_2, d_L, iota, f_ref):
     """
     theta = jnp.array([M_c, symmetric_mass_ratio(q), chi_1, chi_2, d_L, 0.0, 0.0, iota])
     return gen_IMRPhenomD_hphc(f, theta, f_ref)
+
+
+def phenomd_nrtidalv2(f, M_c, q, chi_1, chi_2, lambda_1, lambda_2, d_L, iota, f_ref):
+    """The polarisations of IMRPhenomD_NRTidalv2 at the frequencies f.
+
+    The arguments are those of ``phenomd``, together with the dimensionless tidal deformabilities ``lambda_1`` and
+    ``lambda_2`` of the heavier and the lighter star. The amplitude is tapered above the merger frequency, as in LAL.
+    """
+    theta = jnp.array([M_c, symmetric_mass_ratio(q), chi_1, chi_2, lambda_1, lambda_2, d_L, 0.0, 0.0, iota])
+    return gen_IMRPhenomD_NRTidalv2_hphc(f, theta, f_ref, use_lambda_tildes=False)
+
+
+WAVEFORMS = {
+    "IMRPhenomD": lambda f, p, f_ref: phenomd(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"], p["d_L"], p["iota"], f_ref),
+    "IMRPhenomD_NRTidalv2": lambda f, p, f_ref: phenomd_nrtidalv2(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"],
+                                                                  p["lambda_1"], p["lambda_2"], p["d_L"], p["iota"],
+                                                                  f_ref),
+}
+INTRINSIC = {"IMRPhenomD": ["M_c", "q", "chi_1", "chi_2"],
+             "IMRPhenomD_NRTidalv2": ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2"]}
