@@ -305,8 +305,20 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, e
             "B0": binsum(b), "B1": binsum(b * f_rel), "B2": binsum(b * f_rel ** 2)}.items()}
     h_0 = jnp.asarray(h_fe)
     nonzero = jnp.abs(h_0) > 0
+    # what the linear-free time of the fourth rung needs (see ``gwsl.coordinates.linear_free_shift``): the (2, 2) mode
+    # of IMRPhenomD at the components of the fiducial's spins along the orbital angular momentum, its phase at the
+    # edges of the bins and its signal-to-noise ratio squared in each bin
+    aligned = {"M_c": fid["M_c"], "q": fid["q"], "chi_1": fid["a_1"] * jnp.cos(fid["tilt_1"]),
+               "chi_2": fid["a_2"] * jnp.cos(fid["tilt_2"])}
+    h_aligned = np.asarray(_face_on(jnp.asarray(f), {k: float(v) for k, v in aligned.items()}, f_ref, "IMRPhenomD"))
+    weights = sum(np.bincount(which, 4 * fd.df * np.abs(h_aligned) ** 2 / fd.psd[det.name], n_bins) for det in dets)
+    phase = np.asarray(_amplitude_phase(f_e, aligned, f_ref, "IMRPhenomD")[1])
+    linear_free = {"f_centres": np.asarray(0.5 * (f_lo + f_hi)), "f_edges": np.asarray(f_e), "weights": weights,
+                   "phase": phase}
     if single:
-        return _single_precision(s, h_0, nonzero, dets, gmst, t_trigger, f_e, group, e, f_ref, n_bins)
+        out = _single_precision(s, h_0, nonzero, dets, gmst, t_trigger, f_e, group, e, f_ref, n_bins)
+        out.linear_free = linear_free
+        return out
 
     def log_likelihood(p):
         h, t_plus, t_cross = _pieces(p, f_e, f_ref)
@@ -329,6 +341,7 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, e
         return jnp.where(jnp.isfinite(out), out, -jnp.inf)
 
     log_likelihood.n_bins = n_bins
+    log_likelihood.linear_free = linear_free
     return log_likelihood
 
 

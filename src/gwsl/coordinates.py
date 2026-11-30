@@ -96,8 +96,14 @@ def linear_free_shift(f_centres, weights, f_edges, phase, waveform, f_ref):
 class SamplingCoordinates:
     """The prior of an event in the sampling coordinates of this module.
 
+    For a precessing waveform (``gwsl.prior.PrecessingPrior``), the spins keep their magnitudes and azimuths, the
+    tilts and theta_JN are sampled as their cosines (their isotropic priors are uniform in the cosine), theta_JN takes
+    the place of the inclination in the response of the network, and the linear-free time is that of the (2, 2) mode
+    of IMRPhenomD at the components of the spins along the orbital angular momentum, which carries the part of the
+    phase that is linear in frequency at a fraction of the cost of the precessing waveform.
+
     Args:
-        prior: the prior (a ``gwsl.prior.Prior`` or ``gwsl.prior.TidalPrior``).
+        prior: the prior (a ``gwsl.prior.Prior``, ``gwsl.prior.TidalPrior`` or ``gwsl.prior.PrecessingPrior``).
         weights: the share of each detector in the network (see ``network_weights``).
         gmst: the Greenwich mean sidereal time at the trigger [rad].
         shift: the linear-free time shift, a function of the intrinsic parameters (see ``linear_free_shift``), or None
@@ -105,14 +111,19 @@ class SamplingCoordinates:
     """
 
     def __init__(self, prior, weights, gmst, shift=None):
-        if isinstance(prior, PrecessingPrior) or not isinstance(prior, (Prior, TidalPrior)):
+        if not isinstance(prior, (Prior, TidalPrior)):
             raise NotImplementedError(f"no sampling coordinates for {type(prior).__name__}")
-        self.prior, self.weights, self.shift = prior, weights, shift
+        self.prior, self.weights, self.gmst, self.shift = prior, weights, gmst, shift
         self.tidal = isinstance(prior, TidalPrior)
+        self.precessing = isinstance(prior, PrecessingPrior)
         self.time = "t_c" if self.tidal else "t_det"
-        self.gmst = gmst
         self.a_max = prior.bounds.a_max
-        new = {"q": "lnq", "chi_1": "chi_eff", "chi_2": "cumchidiff", "d_L": "d_hat", self.time: "tau"}
+        if self.precessing:
+            new = {"q": "lnq", "tilt_1": "cos_tilt_1", "tilt_2": "cos_tilt_2", "theta_jn": "cos_theta_jn",
+                   "d_L": "d_hat", self.time: "tau"}
+        else:
+            new = {"q": "lnq", "chi_1": "chi_eff", "chi_2": "cumchidiff", "d_L": "d_hat", self.time: "tau"}
+        self.new = new
         self.sampled = [new.get(k, k) for k in prior.sampled]
         self.periodic = prior.periodic
         self.intrinsic = [k for k in ("M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2") if k in prior.sampled]
@@ -127,33 +138,54 @@ class SamplingCoordinates:
         a = self.a_max
         return jnp.maximum(-a, ((1 + q) * chi_eff - a) / q), jnp.minimum(a, ((1 + q) * chi_eff + a) / q)
 
+    def _shift(self, b):
+        if self.shift is None:
+            return 0.0
+        if self.precessing:
+            return self.shift({"M_c": b["M_c"], "q": b["q"], "chi_1": b["a_1"] * jnp.cos(b["tilt_1"]),
+                               "chi_2": b["a_2"] * jnp.cos(b["tilt_2"])})
+        return self.shift({k: b[k] for k in self.intrinsic})
+
+    def _scale(self, b):
+        """M_c^(5/6) R, which maps d_hat to d_L."""
+        ra, dec = self._sky(b)
+        iota = b["theta_jn"] if self.precessing else b["iota"]
+        return b["M_c"] ** (5 / 6) * network_response(self.weights, self.gmst, ra, dec, b["psi"], iota)
+
     def to_prior(self, c):
         """Map the sampling coordinates to those of the prior; also returns the log of the Jacobian of the map."""
-        b = {k: v for k, v in c.items() if k not in ("lnq", "chi_eff", "cumchidiff", "d_hat", "tau")}
+        b = {k: v for k, v in c.items() if k not in self.new.values()}
         q = jnp.exp(c["lnq"])
-        lo, hi = self._spin_line(c["chi_eff"], q)
         b["q"] = q
-        b["chi_2"] = lo + c["cumchidiff"] * (hi - lo)
-        b["chi_1"] = (1 + q) * c["chi_eff"] - q * b["chi_2"]
-        ra, dec = self._sky(c)
-        scale = c["M_c"] ** (5 / 6) * network_response(self.weights, self.gmst, ra, dec, c["psi"], c["iota"])
+        log_jacobian = c["lnq"]
+        if self.precessing:
+            for k in ("tilt_1", "tilt_2", "theta_jn"):
+                b[k] = jnp.arccos(c[f"cos_{k}"])
+                log_jacobian = log_jacobian - 0.5 * jnp.log1p(-c[f"cos_{k}"] ** 2)
+        else:
+            lo, hi = self._spin_line(c["chi_eff"], q)
+            b["chi_2"] = lo + c["cumchidiff"] * (hi - lo)
+            b["chi_1"] = (1 + q) * c["chi_eff"] - q * b["chi_2"]
+            log_jacobian = log_jacobian + jnp.log((1 + q) * (hi - lo))
+        scale = self._scale(b)
         b["d_L"] = c["d_hat"] * scale
-        b[self.time] = c["tau"] + (0.0 if self.shift is None else self.shift({k: b[k] for k in self.intrinsic}))
-        log_jacobian = c["lnq"] + jnp.log((1 + q) * (hi - lo)) + jnp.log(scale)
-        return b, log_jacobian
+        b[self.time] = c["tau"] + self._shift(b)
+        return b, log_jacobian + jnp.log(scale)
 
     def from_prior(self, b):
         """Map the coordinates of the prior to the sampling coordinates (the inverse of ``to_prior``)."""
-        c = {k: v for k, v in b.items() if k not in ("q", "chi_1", "chi_2", "d_L", self.time)}
-        q = b["q"]
-        c["lnq"] = jnp.log(q)
-        c["chi_eff"] = (b["chi_1"] + q * b["chi_2"]) / (1 + q)
-        lo, hi = self._spin_line(c["chi_eff"], q)
-        c["cumchidiff"] = (b["chi_2"] - lo) / (hi - lo)
-        ra, dec = self._sky(b)
-        c["d_hat"] = b["d_L"] / (b["M_c"] ** (5 / 6) * network_response(self.weights, self.gmst, ra, dec, b["psi"],
-                                                                         b["iota"]))
-        c["tau"] = b[self.time] - (0.0 if self.shift is None else self.shift({k: b[k] for k in self.intrinsic}))
+        c = {k: v for k, v in b.items() if k not in self.new}
+        c["lnq"] = jnp.log(b["q"])
+        if self.precessing:
+            for k in ("tilt_1", "tilt_2", "theta_jn"):
+                c[f"cos_{k}"] = jnp.cos(b[k])
+        else:
+            q = b["q"]
+            c["chi_eff"] = (b["chi_1"] + q * b["chi_2"]) / (1 + q)
+            lo, hi = self._spin_line(c["chi_eff"], q)
+            c["cumchidiff"] = (b["chi_2"] - lo) / (hi - lo)
+        c["d_hat"] = b["d_L"] / self._scale(b)
+        c["tau"] = b[self.time] - self._shift(b)
         return c
 
     def to_physical(self, c):
@@ -163,7 +195,12 @@ class SamplingCoordinates:
     def log_prior(self, c):
         """The log prior density in the sampling coordinates (minus infinity outside the prior)."""
         b, log_jacobian = self.to_prior(c)
-        inside = (c["lnq"] < 0) & (c["cumchidiff"] > 0) & (c["cumchidiff"] < 1) & (c["d_hat"] > 0)
+        inside = (c["lnq"] < 0) & (c["d_hat"] > 0)
+        if self.precessing:
+            for k in ("cos_tilt_1", "cos_tilt_2", "cos_theta_jn"):
+                inside &= jnp.abs(c[k]) < 1
+        else:
+            inside &= (c["cumchidiff"] > 0) & (c["cumchidiff"] < 1)
         return jnp.where(inside, self.prior.log_prior(b) + log_jacobian, -jnp.inf)
 
     def sample(self, rng, n):
