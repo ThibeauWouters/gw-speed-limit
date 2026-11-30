@@ -15,7 +15,7 @@ that algorithm according to the device.
             spin, the distance scaled by the response, and the linear-free time)
     rung5   the fourth rung with the nested sampler of ``gwsl.de``: differential-evolution moves, compiled as one loop
     rung6   the fifth rung with the loop of the sampler in single precision
-    rung7   the sixth rung marginalised over the calibration uncertainty (IMRPhenomD and IMRPhenomD_NRTidalv2)
+    rung7   the sixth rung marginalised over the calibration uncertainty
 
 The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
 a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
@@ -32,7 +32,7 @@ from .coordinates import SamplingCoordinates, linear_free_shift, network_weights
 from .data import frequency_domain
 from .de import de_nested_sampling
 from .detectors import detector, response, sidereal_time
-from .likelihood import calibrated_likelihood
+from .likelihood import calibrated_likelihood, precessing_likelihood
 from .relbin import binned_likelihood, float32_binned_likelihood
 from .sampler import nested_sampling
 from .search import matched_filter, template_bank
@@ -69,6 +69,9 @@ PRECESSING = {"IMRPhenomXPHM": {"n_stages": 2, "sampler": {"n_live": 1000, "n_de
 DE = {"IMRPhenomD": {"n_live": 2048, "n_delete": 512, "n_steps": 112, "d_hat_max": 2000.0},
       "IMRPhenomD_NRTidalv2": {"n_live": 2048, "n_delete": 1024, "n_steps": 112, "d_hat_max": 4000.0},
       "IMRPhenomXPHM": {"n_live": 4096, "n_delete": 1024, "n_steps": 224, "d_hat_max": 2000.0}}
+# IMRPhenomXPHM with the calibration marginal at each phase computes the density of a batch of points in chunks of
+# this many points, to fit in the memory of the GPU
+CALIBRATION_BATCH = 128
 EXTRINSIC = ["d_L", "iota", "ra", "dec", "psi", "t_c"]
 PRECESSING_PARAMETERS = ["M_c", "q", "a_1", "a_2", "tilt_1", "tilt_2", "phi_12", "phi_jl", "theta_jn", "d_L", "ra", "dec",
                          "psi", "t_c"]
@@ -231,7 +234,7 @@ def from_aligned(p):
 
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
-                     single=False, coordinates=False, de=False, single_loop=False, **settings):
+                     single=False, coordinates=False, de=False, single_loop=False, calibration=False, **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
     along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
@@ -256,12 +259,21 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log, n_refit,
                                                    w["aligned"]["sampler"], refit_last=True,
                                                    relbin=float32_binned_likelihood if single else binned_likelihood,
-                                                   coordinates=coordinates, de=de, single_loop=single_loop)
+                                                   coordinates=coordinates, de=de, single_loop=single_loop,
+                                                   calibration=calibration)
     time_compile = aligned_result.time_compile
     fd = frequency_domain(event)
-    exact = jax.jit(jax.vmap(log_likelihood))
+    extra_relbin = {}
+    if calibration:
+        prior_calibration = event_calibration(event)
+        log_likelihood = precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], waveform,
+                                               calibration=prior_calibration)
+        extra_relbin = {"calibration": prior_calibration}
+        exact = jax.jit(lambda p: jax.lax.map(log_likelihood, p, batch_size=CALIBRATION_BATCH))
+    else:
+        exact = jax.jit(jax.vmap(log_likelihood))
     binned = lambda fiducial: precessing_binned_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], fiducial,
-                                                           single=single, **w["relbin"])
+                                                           single=single, **w["relbin"], **extra_relbin)
     fiducial = from_aligned(best)
 
     t0 = time.perf_counter()
@@ -285,7 +297,8 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
             shift = linear_free_shift(**likelihood.linear_free, waveform="IMRPhenomD", f_ref=s["f_ref"])
             stage_prior = SamplingCoordinates(prior, weights, gmst, shift)
         times_fiducial.append(time.perf_counter() - t0)
-        result = _sample(likelihood, stage_prior, seed + 1000 * stage, log, settings, de, single_loop,
+        result = _sample(likelihood, stage_prior, seed + 1000 * stage, log,
+                         {**settings, "batch_size": CALIBRATION_BATCH} if calibration else settings, de, single_loop,
                          double_density=True)
         time_compile += result.time_compile
         record = {"n_iterations": result.n_iterations, "log_evidence": result.log_evidence,
@@ -379,7 +392,11 @@ def rung7(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     """The seventh rung: the sixth rung with the likelihood marginalised over the calibration uncertainty of the
     detectors, analytically in every call (``gwsl.calibration``), both in the binned likelihood and in the exact
     likelihood of the refits. The likelihood is no longer that of the earlier rungs, so its evidence is compared with
-    that of this rung from here on."""
+    that of this rung from here on. For IMRPhenomXPHM, whose phase is marginalised numerically, the calibration is
+    marginalised at each phase (``gwsl.calibration.phase_terms``)."""
+    if waveform in PRECESSING:
+        return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, single=True,
+                                coordinates=True, de=True, single_loop=True, calibration=True, **settings)
     if waveform not in SETTINGS:
         raise NotImplementedError(f"the seventh rung is not built for {waveform} yet")
     result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,

@@ -59,3 +59,33 @@ def test_the_marginal_agrees_with_monte_carlo_over_the_prior():
                       [jnp.asarray(s, jnp.float32)] * 2, jnp.full(40, sigma ** 2, jnp.float32))
     assert single.dtype == jnp.float32 and abs(float(single) - analytic) < 1e-2
     assert np.isfinite(float(jax.jit(marginal)(z_parts, hh_parts, [jnp.asarray(s)] * 2, jnp.full(40, sigma ** 2))))
+
+
+def test_the_marginal_at_each_phase_agrees_with_monte_carlo_over_the_prior():
+    from gwsl.calibration import phase_terms
+
+    rng = np.random.default_rng(1)
+    f = np.geomspace(20.0, 500.0, 300)
+    s = spline_basis(f, NODES)
+    sigma = 0.05
+    m = np.array([1, 2])                                           # two groups of modes, with m' = 1 and 2
+    r = np.stack([0.3 * f ** (-7 / 6) * np.exp(1j * f / 11.0), 0.8 * f ** (-7 / 6) * np.exp(1j * f / 13.0)])
+    w = np.ones_like(f) / np.sum(np.abs(r[1]) ** 2) * 400
+    phases = np.linspace(0, 2 * np.pi, 8, endpoint=False)
+    e = np.exp(1j * m[:, None] * phases[None, :])
+    h_true = (e[:, 3] @ r) * factor(s, rng.normal(0, sigma, 10), rng.normal(0, sigma, 10))
+    d = h_true + (rng.normal(size=f.size) + 1j * rng.normal(size=f.size)) / np.sqrt(2 * w)
+    y = (r * np.conj(d) * w) @ s
+    gram = np.conj(r).T[:, :, None] * r.T[:, None, :] * w[:, None, None]
+    terms = np.asarray(phase_terms(jnp.asarray(y), jnp.asarray(gram), jnp.asarray(s), jnp.full(20, sigma ** 2),
+                                   jnp.asarray(e)))
+    assert terms[0] == 0.0                                          # a phase far from the signal's: no correction
+    for n in (3,):
+        h = e[:, n] @ r
+        log_l0 = np.real(np.sum(np.conj(d) * h * w)) - 0.5 * np.sum(np.abs(h) ** 2 * w)
+        eps = rng.normal(0, sigma, (100000, 20))
+        k = factor(s, eps[:, :10].T, eps[:, 10:].T).T
+        draws = np.real(np.sum(np.conj(d) * h * k * w, axis=1)) - 0.5 * np.sum(np.abs(h * k) ** 2 * w, axis=1)
+        monte_carlo = logsumexp(draws) - np.log(draws.size)
+        assert abs(monte_carlo - log_l0) > 0.05                    # the marginal matters here
+        assert abs(log_l0 + terms[n] - monte_carlo) < 0.03

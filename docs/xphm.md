@@ -117,3 +117,23 @@ in frequency. The first fiducial comes from the fourth rung of IMRPhenomD.
 ```bash
 gwsl run GW150914 --rung 4 --waveform IMRPhenomXPHM --seeds 1 2 3
 ```
+
+## The seventh rung
+
+The seventh rung includes the calibration uncertainty, as for IMRPhenomD (see [Rung 7](rung7.md)), but IMRPhenomXPHM is
+marginalised over the phase numerically, on a grid of phases, rather than analytically, so the calibration is
+marginalised at each phase of the grid (`gwsl.calibration.phase_terms`). At a fixed phase, the log likelihood is linear
+plus quadratic in the fluctuations of the calibration, without the logarithm of a Bessel function, so its integral
+against their Gaussian prior is exact to second order, and the amplitude and the phase of the calibration decouple
+into two systems of the size of the number of nodes. The contributions of each bin to the inner products of the
+groups of modes are kept for this, and the marginalisation over the phase follows. A phase at which the expansion is
+not valid, far from the phase of the signal, gets no correction. On a simulated signal, the marginal at the phase of
+the signal agrees with a Monte Carlo integral over the prior to 0.03.
+
+This marginal is solved for every phase of the grid, for every detector and every point, which makes it the most
+expensive part of the likelihood. The density of a batch of points is therefore computed in chunks of 128 points
+(`gwsl.de.de_nested_sampling` with `batch_size`), which bounds the memory of a call without changing the result.
+
+```bash
+gwsl run GW150914 --rung 7 --waveform IMRPhenomXPHM --seeds 1 2 3
+```
