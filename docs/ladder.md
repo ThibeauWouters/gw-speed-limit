@@ -9,7 +9,7 @@ from the navigation; the others are the plan.
 |---|---|
 | 1 | The likelihood on every frequency, computed exactly, with a nested slice sampler |
 | 2 | The fiducial found from the data by a matched-filter search, and relative binning around it |
-| 3 | The likelihood in single precision, with the sums over the phase kept in double precision |
+| 3 | The likelihood in single precision, with the phase and the arrival time taken relative to those of the fiducial |
 | 4 | Sampling coordinates in which the posterior is close to uncorrelated, and the arrival time defined such that it is independent of the phase (linear-free time) |
 | 5 | A nested sampler with differential-evolution moves, compiled as a single loop |
 | 6 | The loop of the sampler in single precision |
