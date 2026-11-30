@@ -16,6 +16,7 @@ The fiducial only needs to be known up to a constant complex factor in each dete
 (chirp mass, mass ratio and spins, and tidal deformabilities for a neutron star) and its arrival time in each
 detector, which is what the search gives (see ``gwsl.search``).
 """
+import warnings
 from functools import partial
 from itertools import pairwise
 
@@ -25,7 +26,7 @@ import numpy as np
 
 from .detectors import OMEGA_EARTH, detector, project, response, sidereal_time
 from .likelihood import log_i0
-from .waveforms import WAVEFORMS
+from .waveforms import AMPLITUDE_PHASE, WAVEFORMS
 
 EPSILON = 0.5          # the largest change of the phase difference between any two waveforms within one bin [rad]
 
@@ -57,6 +58,11 @@ def bin_edges(f, epsilon=EPSILON, df_max=None):
 @partial(jax.jit, static_argnames="waveform")
 def _face_on(f, fiducial, f_ref, waveform):
     return WAVEFORMS[waveform](f, {**fiducial, "d_L": 1.0, "iota": 0.0}, f_ref)[0]
+
+
+@partial(jax.jit, static_argnames=("f_ref", "waveform"))
+def _amplitude_phase(f, fiducial, f_ref, waveform):
+    return AMPLITUDE_PHASE[waveform](f, fiducial, f_ref)
 
 
 def fiducial_waveform(f, fiducial, t_detector, f_ref, waveform="IMRPhenomD"):
@@ -129,6 +135,71 @@ def binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_detectors,
             h_h = h_h + jnp.sum(x["B0"] * jnp.abs(r_0) ** 2 + 2 * x["B1"] * jnp.real(jnp.conj(r_0) * r_1)
                                 + x["B2"] * jnp.abs(r_1) ** 2)
         return log_i0(jnp.abs(d_h)) - 0.5 * h_h
+
+    log_likelihood.n_bins = len(edges) - 1
+    return log_likelihood
+
+
+def float32_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_detectors, epsilon=EPSILON, df_max=None,
+                              waveform="IMRPhenomD"):
+    """The likelihood of ``binned_likelihood``, computed in single precision.
+
+    The summary data are built in double precision, as in ``binned_likelihood``, and everything computed for a set of
+    parameters (the waveform at the edges of the bins, its ratio to the fiducial, the detector response, the sums over
+    the bins and the marginalisation over the phase) is in single precision. Three quantities would lose their
+    precision in single precision, and are rewritten such that they do not:
+
+    - the phase of the waveform, of up to thousands of radians, enters only as its difference to the phase of the
+      fiducial, which is small within the posterior;
+    - the arrival time, of seconds from the start of the segment, enters only as its difference to the arrival time of
+      the fiducial in each detector;
+    - the amplitude, of order 1e-20 at 1 Mpc, is divided by the largest amplitude of the fiducial.
+
+    ripple keeps the constants of its models as arrays in double precision, which would promote any arithmetic with
+    them back to double precision, so the likelihood is traced with JAX's 64-bit types switched off, which makes them
+    single precision. The arguments are those of ``binned_likelihood``, and the returned function takes and returns
+    the precision of its parameters.
+    """
+    edges = bin_edges(fd.f, epsilon, df_max)
+    f_e = fd.f[edges]
+    s = summary_data(fd, detectors, fiducial, t_detectors, f_ref, edges, waveform)
+    model = AMPLITUDE_PHASE[waveform]
+    amplitude, phase = (np.asarray(x) for x in _amplitude_phase(
+        jnp.asarray(f_e), {k: jnp.asarray(float(v)) for k, v in fiducial.items()}, f_ref, waveform))
+    scale = amplitude.max()
+    dets = [detector(name) for name in detectors]
+    gmst = sidereal_time(trigger_time)
+    t_trigger = trigger_time - fd.t_start
+    f_e, width = f_e.astype(np.float32), np.diff(f_e).astype(np.float32)
+    a_0, phi_0 = (amplitude / scale).astype(np.float32), phase.astype(np.float32)
+    t_0 = {det: np.float32(t_detectors[det] - t_trigger) for det in detectors}
+    x = {det: {k: s[det][k].astype(np.complex64 if k.startswith("A") else np.float32)
+               for k in ("A0", "A1", "B0", "B1", "B2")} for det in detectors}
+
+    def log_likelihood(p):
+        dtype = jnp.result_type(*p.values())
+        with jax.enable_x64(False), warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Explicitly requested dtype float64")
+            p = {k: jnp.asarray(v, jnp.float32) for k, v in p.items()}
+            amp, phi = model(f_e, p, f_ref)
+            ratio = jnp.where(a_0 > 0, (amp / scale) / np.where(a_0 > 0, a_0, 1), 0)
+            dphi = phi - phi_0
+            cos_iota = jnp.cos(p["iota"])
+            plus = 0.5 * (1 + cos_iota ** 2)
+            d_h, h_h = jnp.zeros((), jnp.complex64), jnp.zeros((), jnp.float32)
+            for det in dets:
+                f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])
+                angle = dphi - (2 * np.pi) * f_e * ((p["t_c"] + delay) - t_0[det.name])
+                r = ratio * jax.lax.complex(jnp.cos(angle), jnp.sin(angle))
+                r_0, r_1 = 0.5 * (r[1:] + r[:-1]), (r[1:] - r[:-1]) / width
+                y = x[det.name]
+                factor = (f_plus * plus - 1j * f_cross * cos_iota) / p["d_L"]
+                d_h = d_h + factor * jnp.sum(r_0 * y["A0"] + r_1 * y["A1"])
+                h_h = h_h + jnp.abs(factor) ** 2 * jnp.sum(y["B0"] * jnp.abs(r_0) ** 2
+                                                           + 2 * y["B1"] * jnp.real(jnp.conj(r_0) * r_1)
+                                                           + y["B2"] * jnp.abs(r_1) ** 2)
+            out = log_i0(jnp.abs(d_h)) - 0.5 * h_h
+        return out.astype(dtype)
 
     log_likelihood.n_bins = len(edges) - 1
     return log_likelihood

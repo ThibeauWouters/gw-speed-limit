@@ -34,6 +34,7 @@ nav:
   - The search: search.md
   - Relative binning: relbin.md
   - "Rung 2: the fiducial from the data": rung2.md
+  - "Rung 3: single precision": rung3.md
   - Injections and the P-P test: injections.md
   - IMRPhenomXPHM: xphm.md
   - IMRPhenomXPHM-SpinTaylor: xphm_st.md

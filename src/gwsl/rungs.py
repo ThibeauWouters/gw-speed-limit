@@ -9,6 +9,7 @@ that algorithm according to the device.
     rung2   the fiducial found from the data, and relative binning around it: a search gives the first fiducial, and
             the fiducial is refitted between stages of sampling; for IMRPhenomXPHM, the first fiducial is the best
             point of the second rung of IMRPhenomD
+    rung3   the second rung with the binned likelihood in single precision (IMRPhenomD and IMRPhenomD_NRTidalv2)
 
 The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
 a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
@@ -22,7 +23,7 @@ import numpy as np
 
 from .data import frequency_domain
 from .detectors import detector, response, sidereal_time
-from .relbin import binned_likelihood
+from .relbin import binned_likelihood, float32_binned_likelihood
 from .sampler import nested_sampling
 from .search import matched_filter, template_bank
 from .waveforms import INTRINSIC
@@ -60,6 +61,7 @@ DESCRIPTIONS = {
              "slice sampler",
     "rung2": "the fiducial found from the data (a matched-filter search, then refits between stages of sampling) "
              "and the likelihood with relative binning around it",
+    "rung3": "the second rung with the binned likelihood in single precision",
 }
 
 
@@ -87,9 +89,11 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     return result, extra
 
 
-def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings, refit_last=False):
+def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings, refit_last=False,
+             relbin=binned_likelihood):
     """The second rung of an aligned-spin waveform; with ``refit_last``, the fiducial is also refitted after the last
-    stage, and the best point of that refit (all of its physical parameters) is returned too."""
+    stage, and the best point of that refit (all of its physical parameters) is returned too. ``relbin`` builds the
+    binned likelihood (``gwsl.relbin.binned_likelihood`` or its single-precision form)."""
     w = SETTINGS[waveform]
     n_stages, settings = w["n_stages"], {**w["sampler"], **settings}
     s = event.settings
@@ -103,8 +107,8 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
         exact = jax.jit(jax.vmap(log_likelihood))
     else:
         exact = jax.jit(lambda p: jax.lax.map(log_likelihood, p, batch_size=w["refit"]))
-    binned = lambda fiducial, t_detectors: binned_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], fiducial,
-                                                             t_detectors, waveform=waveform, **w["relbin"])
+    binned = lambda fiducial, t_detectors: relbin(fd, event.detectors, s["trigger_time"], s["f_ref"], fiducial,
+                                                  t_detectors, waveform=waveform, **w["relbin"])
     keys = INTRINSIC[waveform] + EXTRINSIC
 
     t0 = time.perf_counter()
@@ -252,5 +256,16 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     return result, extra
 
 
-RUNGS = {"rung1": rung1, "rung2": rung2}
-TOP = "rung2"
+def rung3(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT, **settings):
+    """The third rung: the second rung with the binned likelihood in single precision
+    (``gwsl.relbin.float32_binned_likelihood``). The search, the summary data and the refits of the fiducial stay in
+    double precision."""
+    if waveform not in SETTINGS:
+        raise NotImplementedError(f"the third rung is not built for {waveform} yet")
+    result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
+                                relbin=float32_binned_likelihood)
+    return result, extra
+
+
+RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3}
+TOP = "rung3"
