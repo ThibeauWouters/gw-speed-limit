@@ -3,10 +3,12 @@
     gwsl run GW150914 --seeds 1 2 3 --out results       analyse an event and save the runs
     gwsl cards results                                  write the cards of a folder of results
     gwsl publish results --repo-id <namespace>/<name>   add the runs to a dataset on Hugging Face, remaking their cards
+    gwsl pp GW150914 --n 100 --out results              draw a set of injections, analyse them and score the P-P test
 """
 import argparse
 import shlex
 import sys
+from pathlib import Path
 
 from .data import REVISION
 from .run import analyse, save
@@ -33,7 +35,17 @@ def main(argv=None):
     publish.add_argument("root", nargs="?", default="results", help="the folder of results (default ./results)")
     publish.add_argument("--repo-id", required=True, help="the Hugging Face dataset, e.g. speed-limits/gw-speed-limit-ladder")
     publish.add_argument("--message", help="the commit message")
+    pp = commands.add_parser("pp", help="the P-P test: draw a set of injections for an event, analyse them and score them")
+    pp.add_argument("event", help="the event whose settings the injections take (e.g. GW150914)")
+    pp.add_argument("--n", type=int, default=100, help="the number of injections in the set (default 100)")
+    pp.add_argument("--rung", choices=[k.removeprefix("rung") for k in RUNGS], default=TOP.removeprefix("rung"))
+    pp.add_argument("--out", default="results", help="folder for the results (default ./results)")
+    pp.add_argument("--only", nargs="+", type=int, help="analyse only these injections of the set (e.g. 0 1 2)")
+    pp.add_argument("--score-only", action="store_true", help="only score the injections analysed so far")
     args = parser.parse_args(argv)
+    if args.command == "pp":
+        _pp(args)
+        return
     if args.command in ("cards", "publish"):
         from . import cards as c
 
@@ -51,6 +63,23 @@ def main(argv=None):
             path = save(result, info, args.out)
             print(f"{info['event']} seed {seed}: ln Z = {result.log_evidence:.2f} +/- {result.log_evidence_error:.2f}, "
                   f"{result.n_iterations} iterations, {info['time_total']:.0f} s in total -> {path}", flush=True)
+
+
+def _pp(args):
+    from . import pp
+    from .run import WAVEFORM, folder, get_event, hardware
+
+    log = lambda m: print(m, flush=True)
+    event, _ = get_event(args.event)
+    rung = f"rung{args.rung}"
+    if not args.score_only:
+        if not (Path(args.out) / event.name / WAVEFORM / "injections.json").exists():
+            log(f"set: {pp.make_set(event, args.n, args.out, log=log)}")
+        pp.run_set(event, args.out, rung, only=args.only, log=log)
+    root = folder(args.out, event.name, 1, WAVEFORM, rung, hardware()["label"]).parent
+    result = pp.score(root)
+    log(f"{result['n']} injections: combined p = {result['p_combined']:.3f} "
+        f"({'passed' if result['passed'] else 'failed'}) -> {root / 'pp.json'}")
 
 
 if __name__ == "__main__":

@@ -147,15 +147,18 @@ def folder(out, event, seed, waveform=WAVEFORM, rung=TOP, label=None):
     return Path(out) / event / waveform / rung / (label or hardware()["label"]) / f"seed{seed}"
 
 
-def save(result, info, out):
-    """Write the result of a run to its folder under ``out`` (see ``folder``), and return the folder.
+def save(result, info, out, path=None):
+    """Write the result of a run to its folder under ``out`` (see ``folder``), or to ``path`` if given, and return the
+    folder.
 
     ``result.json`` holds the evidence, the number of iterations, the effective sample size, the times, the settings
     of the sampler and ``info``. ``samples.npz`` holds the samples (one array per parameter, in the sampled
     coordinates and in the physical parameters), their posterior weights, their log likelihoods and their log prior
     densities.
     """
-    path = folder(out, info["event"], result.settings["seed"], info["waveform"], info["rung"], info["hardware"]["label"])
+    if path is None:
+        path = folder(out, info["event"], result.settings["seed"], info["waveform"], info["rung"],
+                      info["hardware"]["label"])
     path.mkdir(parents=True, exist_ok=True)
     summary = {**info, "log_evidence": result.log_evidence, "log_evidence_error": result.log_evidence_error,
                "n_iterations": result.n_iterations, "n_samples": len(result.weights), "ess": float(result.ess),
