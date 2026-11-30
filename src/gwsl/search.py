@@ -15,6 +15,7 @@ the arrival time t, is
 and all arrival times are computed at once with an inverse FFT.
 """
 from dataclasses import dataclass
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -73,29 +74,29 @@ def matched_filter(fd, detectors, t_trigger, f_ref, window=WINDOW):
     Returns:
         A function of arrays of chirp masses, mass ratios and spins (one template each), which returns for each
         template and detector the largest rho^2 within the window and the arrival time at which it is reached, relative
-        to the start of the segment [s].
+        to the start of the segment [s]. The data enter the compiled filter as arguments, so that filters of data of
+        the same shape (e.g. many simulated signals) share one compilation.
     """
-    f = jnp.asarray(fd.f)
     n_fft = 1 << int(np.ceil(np.log2(len(fd.f))))
     t = np.arange(n_fft) / (n_fft * fd.df)                           # arrival times, periodic over the segment
     offset = (t - t_trigger + 0.5 / fd.df) % (1 / fd.df) - 0.5 / fd.df
-    inside = jnp.asarray(np.abs(offset) <= window)
-    t = jnp.asarray(t)
-    weight = {det: 4 * fd.df / jnp.asarray(fd.psd[det]) for det in detectors}
-    data = {det: jnp.asarray(fd.data[det]) * weight[det] for det in detectors}
+    weight = np.stack([4 * fd.df / fd.psd[det] for det in detectors])
+    data = np.stack([fd.data[det] for det in detectors]) * weight
+    args = (jnp.asarray(fd.f), jnp.asarray(weight), jnp.asarray(data), jnp.asarray(np.abs(offset) <= window),
+            jnp.asarray(t), f_ref)
+    return lambda M_c, q, chi: _filter(*args, M_c, q, chi, n_fft=n_fft)
 
+
+@partial(jax.jit, static_argnames="n_fft")
+def _filter(f, weight, data, inside, t, f_ref, M_c, q, chi, n_fft):
     def one(M_c, q, chi):
         h, _ = phenomd(f, M_c, q, chi, chi, 1.0, 0.0, f_ref)         # face-on: h_+ is the (2, 2) mode alone
-        rho2, arrival = [], []
-        for det in detectors:
-            norm = jnp.sum(weight[det] * jnp.abs(h) ** 2)
-            x = jnp.zeros(n_fft, complex).at[: len(f)].set(jnp.conj(h) * data[det])
-            r = jnp.where(inside, jnp.abs(n_fft * jnp.fft.ifft(x)) ** 2 / norm, -1.0)
-            rho2.append(jnp.max(r))
-            arrival.append(t[jnp.argmax(r)])
-        return jnp.stack(rho2), jnp.stack(arrival)
+        norm = jnp.sum(weight * jnp.abs(h) ** 2, axis=1)
+        x = jnp.zeros((len(data), n_fft), complex).at[:, : len(f)].set(jnp.conj(h) * data)
+        r = jnp.where(inside, jnp.abs(n_fft * jnp.fft.ifft(x, axis=1)) ** 2 / norm[:, None], -1.0)
+        return jnp.max(r, axis=1), t[jnp.argmax(r, axis=1)]
 
-    return jax.jit(jax.vmap(one))
+    return jax.vmap(one)(M_c, q, chi)
 
 
 def search(fd, detectors, t_trigger, f_ref, bounds, window=WINDOW):
