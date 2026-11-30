@@ -126,13 +126,17 @@ class Prior:
         self._log_prior_many = jax.jit(jax.vmap(self.log_prior))
         self.sampled, self.periodic = SAMPLED, PERIODIC
 
+    def sky(self, zenith, azimuth):
+        """The right ascension and declination of the direction (zenith, azimuth) about the line between the first two
+        detectors."""
+        n = self.basis @ jnp.stack([jnp.sin(zenith) * jnp.cos(azimuth), jnp.sin(zenith) * jnp.sin(azimuth),
+                                    jnp.cos(zenith)])
+        return jnp.mod(jnp.arctan2(n[1], n[0]) + self.gmst, 2 * jnp.pi), jnp.arcsin(jnp.clip(n[2], -1.0, 1.0))
+
     def to_physical(self, c):
         """Map the sampled coordinates to the physical parameters used by the likelihood."""
-        z, a = c["zenith"], c["azimuth"]
-        n = self.basis @ jnp.stack([jnp.sin(z) * jnp.cos(a), jnp.sin(z) * jnp.sin(a), jnp.cos(z)])
         p = {k: c[k] for k in ("M_c", "q", "chi_1", "chi_2", "d_L", "iota", "psi")}
-        p["dec"] = jnp.arcsin(jnp.clip(n[2], -1.0, 1.0))
-        p["ra"] = jnp.mod(jnp.arctan2(n[1], n[0]) + self.gmst, 2 * jnp.pi)
+        p["ra"], p["dec"] = self.sky(c["zenith"], c["azimuth"])
         p["t_c"] = c["t_det"] - response(self.first, p["ra"], p["dec"], 0.0, self.gmst)[2]
         return p
 
@@ -303,12 +307,9 @@ class PrecessingPrior(Prior):
 
     def to_physical(self, c):
         """Map the sampled coordinates to the physical parameters used by the likelihood."""
-        z, a = c["zenith"], c["azimuth"]
-        n = self.basis @ jnp.stack([jnp.sin(z) * jnp.cos(a), jnp.sin(z) * jnp.sin(a), jnp.cos(z)])
         p = {k: c[k] for k in ("M_c", "q", "a_1", "a_2", "tilt_1", "tilt_2", "phi_12", "phi_jl", "theta_jn", "d_L",
                                "psi")}
-        p["dec"] = jnp.arcsin(jnp.clip(n[2], -1.0, 1.0))
-        p["ra"] = jnp.mod(jnp.arctan2(n[1], n[0]) + self.gmst, 2 * jnp.pi)
+        p["ra"], p["dec"] = self.sky(c["zenith"], c["azimuth"])
         p["t_c"] = c["t_det"] - response(self.first, p["ra"], p["dec"], 0.0, self.gmst)[2]
         return p
 

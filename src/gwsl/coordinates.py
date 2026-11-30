@@ -1,0 +1,173 @@
+"""Sampling coordinates in which the posterior is close to uncorrelated.
+
+The prior of an event (``gwsl.prior``) is defined in coordinates close to the physical parameters, in which the
+posterior has long, narrow ridges: the chirp mass is measured far better than the mass ratio, the effective spin far
+better than the two spins, and the distance is degenerate with the inclination and the sky position. A sampler that
+moves along straight lines or along the differences between live points then takes many small steps. Following
+Roulet et al. (2022), we sample instead in
+
+- the logarithm of the mass ratio, ln q, whose posterior is one-sided against q = 1;
+- the effective spin chi_eff = (chi_1 + q chi_2) / (1 + q), and the position ``cumchidiff``, between 0 and 1, along the
+  segment of the line of constant chi_eff that lies inside the prior;
+- d_hat = d_L / (M_c^(5/6) R), with R the response of the network to the source (see ``network_response``), which is
+  proportional to the inverse of the signal-to-noise ratio and so nearly uncorrelated with the orientation and sky;
+- the linear-free arrival time tau (see ``linear_free_shift``), such that changing the masses and spins at fixed tau
+  does not shift the waveform in time.
+
+The other coordinates are those of the prior. The prior itself is unchanged: ``SamplingCoordinates`` maps the new
+coordinates to those of the prior, and adds the logarithm of the Jacobian of the map to the log prior density.
+"""
+import warnings
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from .detectors import detector, response
+from .prior import Prior, PrecessingPrior, TidalPrior
+from .waveforms import AMPLITUDE_PHASE
+
+SHIFT_MAX = 0.05       # the largest linear-free time shift [s]
+
+
+def network_weights(fd, detectors):
+    """The share of each detector in the sensitivity of the network to the inspiral, sum_f f^(-7/3) / S_n(f),
+    normalised to a sum of one."""
+    w = {det: float(np.sum(fd.f ** (-7 / 3) / fd.psd[det])) for det in detectors}
+    return {det: v / sum(w.values()) for det, v in w.items()}
+
+
+def network_response(weights, gmst, ra, dec, psi, iota):
+    """R = sqrt(sum_det w_det |F_+ (1 + cos^2 iota) / 2 - i F_x cos iota|^2), such that the signal-to-noise ratio is
+    proportional to M_c^(5/6) R / d_L.
+
+    Args:
+        weights: the share of each detector (see ``network_weights``).
+        gmst: the Greenwich mean sidereal time at the trigger [rad].
+        ra, dec, psi, iota: the sky position, polarisation angle and inclination [rad].
+    """
+    cos_iota = jnp.cos(iota)
+    r2 = 0.0
+    for name, w in weights.items():
+        f_plus, f_cross, _ = response(detector(name), ra, dec, psi, gmst)
+        r2 = r2 + w * ((f_plus * 0.5 * (1 + cos_iota ** 2)) ** 2 + (f_cross * cos_iota) ** 2)
+    return jnp.sqrt(r2)
+
+
+def linear_free_shift(f_centres, weights, f_edges, phase, waveform, f_ref):
+    """The linear-free time shift for a fiducial: the function that gives, for the intrinsic parameters of a waveform,
+    the slope b / (2 pi) of the weighted least-squares fit Psi(f) - Psi'(f) = a + b f over the bins, where Psi is the
+    phase of the (2, 2) mode and Psi' that of the fiducial.
+
+    The part of the phase difference to the fiducial that is linear in frequency is a shift in time (and phase), so at
+    fixed tau = t - b / (2 pi), a change of the masses and spins only changes the phase by its non-linear part. The
+    shift depends only on the intrinsic parameters, so the map from t to tau has a Jacobian of one. It is clipped to
+    +/- ``SHIFT_MAX`` and, as in the single-precision likelihood, computed in single precision.
+
+    Args:
+        f_centres: the centres of the bins [Hz].
+        weights: the weight of each bin (the signal-to-noise ratio squared of the fiducial in it).
+        f_edges: the edges of the bins [Hz].
+        phase: the phase of the fiducial at the edges of the bins.
+        waveform: the name of the model in ``gwsl.waveforms.AMPLITUDE_PHASE``.
+        f_ref: the reference frequency [Hz].
+    """
+    model = AMPLITUDE_PHASE[waveform]
+    w = (np.asarray(weights) / np.sum(weights)).astype(np.float32)
+    x = np.asarray(f_centres, np.float32)
+    x_c = x - np.sum(w * x)
+    norm = np.float32(np.sum(w * x_c ** 2))
+    f_e, phase = np.asarray(f_edges, np.float32), np.asarray(phase, np.float32)
+
+    def shift(p):
+        dtype = jnp.result_type(*p.values())
+        with jax.enable_x64(False), warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Explicitly requested dtype float64")
+            _, psi = model(f_e, {k: jnp.asarray(v, jnp.float32) for k, v in p.items()}, f_ref)
+            d = psi - phase
+            d = 0.5 * (d[1:] + d[:-1])
+            b = jnp.sum(w * x_c * d) / norm
+            out = jnp.clip(b / (2 * np.pi), -SHIFT_MAX, SHIFT_MAX)
+        return out.astype(dtype)
+
+    return shift
+
+
+class SamplingCoordinates:
+    """The prior of an event in the sampling coordinates of this module.
+
+    Args:
+        prior: the prior (a ``gwsl.prior.Prior`` or ``gwsl.prior.TidalPrior``).
+        weights: the share of each detector in the network (see ``network_weights``).
+        gmst: the Greenwich mean sidereal time at the trigger [rad].
+        shift: the linear-free time shift, a function of the intrinsic parameters (see ``linear_free_shift``), or None
+            for none, in which case tau is the time coordinate of the prior.
+    """
+
+    def __init__(self, prior, weights, gmst, shift=None):
+        if isinstance(prior, PrecessingPrior) or not isinstance(prior, (Prior, TidalPrior)):
+            raise NotImplementedError(f"no sampling coordinates for {type(prior).__name__}")
+        self.prior, self.weights, self.shift = prior, weights, shift
+        self.tidal = isinstance(prior, TidalPrior)
+        self.time = "t_c" if self.tidal else "t_det"
+        self.gmst = gmst
+        self.a_max = prior.bounds.a_max
+        new = {"q": "lnq", "chi_1": "chi_eff", "chi_2": "cumchidiff", "d_L": "d_hat", self.time: "tau"}
+        self.sampled = [new.get(k, k) for k in prior.sampled]
+        self.periodic = prior.periodic
+        self.intrinsic = [k for k in ("M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2") if k in prior.sampled]
+
+    def _sky(self, c):
+        if self.tidal:
+            return jnp.asarray(self.prior.ra), jnp.asarray(self.prior.dec)
+        return self.prior.sky(c["zenith"], c["azimuth"])
+
+    def _spin_line(self, chi_eff, q):
+        """The range of chi_2 on the line chi_1 + q chi_2 = (1 + q) chi_eff inside the square |chi_1|, |chi_2| <= a_max."""
+        a = self.a_max
+        return jnp.maximum(-a, ((1 + q) * chi_eff - a) / q), jnp.minimum(a, ((1 + q) * chi_eff + a) / q)
+
+    def to_prior(self, c):
+        """Map the sampling coordinates to those of the prior; also returns the log of the Jacobian of the map."""
+        b = {k: v for k, v in c.items() if k not in ("lnq", "chi_eff", "cumchidiff", "d_hat", "tau")}
+        q = jnp.exp(c["lnq"])
+        lo, hi = self._spin_line(c["chi_eff"], q)
+        b["q"] = q
+        b["chi_2"] = lo + c["cumchidiff"] * (hi - lo)
+        b["chi_1"] = (1 + q) * c["chi_eff"] - q * b["chi_2"]
+        ra, dec = self._sky(c)
+        scale = c["M_c"] ** (5 / 6) * network_response(self.weights, self.gmst, ra, dec, c["psi"], c["iota"])
+        b["d_L"] = c["d_hat"] * scale
+        b[self.time] = c["tau"] + (0.0 if self.shift is None else self.shift({k: b[k] for k in self.intrinsic}))
+        log_jacobian = c["lnq"] + jnp.log((1 + q) * (hi - lo)) + jnp.log(scale)
+        return b, log_jacobian
+
+    def from_prior(self, b):
+        """Map the coordinates of the prior to the sampling coordinates (the inverse of ``to_prior``)."""
+        c = {k: v for k, v in b.items() if k not in ("q", "chi_1", "chi_2", "d_L", self.time)}
+        q = b["q"]
+        c["lnq"] = jnp.log(q)
+        c["chi_eff"] = (b["chi_1"] + q * b["chi_2"]) / (1 + q)
+        lo, hi = self._spin_line(c["chi_eff"], q)
+        c["cumchidiff"] = (b["chi_2"] - lo) / (hi - lo)
+        ra, dec = self._sky(b)
+        c["d_hat"] = b["d_L"] / (b["M_c"] ** (5 / 6) * network_response(self.weights, self.gmst, ra, dec, b["psi"],
+                                                                         b["iota"]))
+        c["tau"] = b[self.time] - (0.0 if self.shift is None else self.shift({k: b[k] for k in self.intrinsic}))
+        return c
+
+    def to_physical(self, c):
+        """Map the sampling coordinates to the physical parameters used by the likelihood."""
+        return self.prior.to_physical(self.to_prior(c)[0])
+
+    def log_prior(self, c):
+        """The log prior density in the sampling coordinates (minus infinity outside the prior)."""
+        b, log_jacobian = self.to_prior(c)
+        inside = (c["lnq"] < 0) & (c["cumchidiff"] > 0) & (c["cumchidiff"] < 1) & (c["d_hat"] > 0)
+        return jnp.where(inside, self.prior.log_prior(b) + log_jacobian, -jnp.inf)
+
+    def sample(self, rng, n):
+        """Draw n points from the prior, in the sampling coordinates."""
+        b = self.prior.sample(rng, n)
+        c = jax.jit(jax.vmap(self.from_prior))({k: jnp.asarray(v) for k, v in b.items()})
+        return {k: np.asarray(v) for k, v in c.items()}
