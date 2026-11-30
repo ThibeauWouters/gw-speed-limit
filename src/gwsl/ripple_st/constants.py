@@ -1,0 +1,33 @@
+"""
+Constants used in the code.
+"""
+
+# Solar mass (LAL_MSUN_SI)
+MSUN = 1.988409870698050731911960804878414216e30  # kg
+
+# Geometrized nominal solar mass (LAL_MRSUN_SI)
+MRSUN = 1.476625038050124729627979840144936351e3  # m
+
+# Geometrized nominal solar mass time (LAL_MTSUN_SI)
+MTSUN = 4.925490947641266978197229498498379006e-6  # s
+
+# Newton's gravitational constant (LAL_G_SI)
+G = 6.6743e-11  # m^3 / kg / s^2
+
+# Speed of light
+C = 299792458.0  # m / s
+
+# PI
+PI = 3.141592653589793238462643383279502884
+
+# Two PI
+TWO_PI = 6.283185307179586476925286766559005768
+
+# Megaparsec
+MPC = 3.085677581491367278913937957796471611e22  # m
+
+# Astronomical unit (LAL_AU_SI)
+AU = 149597870700.0  # m
+
+# Euler's constant
+EULERGAMMA = 0.577215664901532860606512090082402431
