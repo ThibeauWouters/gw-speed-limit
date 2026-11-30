@@ -2,7 +2,7 @@ import numpy as np
 
 from gwsl.data import FrequencyData
 from gwsl.prior import Bounds
-from gwsl.search import search, template_bank
+from gwsl.search import matched_filter, search, template_bank
 from gwsl.waveforms import phenomd
 
 
@@ -25,3 +25,17 @@ def test_the_search_finds_a_template_of_the_bank_injected_without_noise():
     assert (trigger.M_c, trigger.q, trigger.chi) == (M_c, q, chi)
     assert all(abs(trigger.t_detectors[det] - t) < 1 / (4096 * df) for det, t in times.items())
     assert trigger.n_templates == len(bank[0])
+
+
+def test_filtering_in_batches_gives_the_same_result_and_f_max_cuts_the_band():
+    df, f = 0.25, np.arange(80, 3585) * 0.25
+    bank = template_bank((21.4, 42.0))
+    h, _ = phenomd(f, bank[0][40], 0.5, 0.15, 0.15, 1.0, 0.0, 20.0)
+    psd = np.full(len(f), 1e-46)
+    data = {det: 3e-3 * np.asarray(h) * np.exp(-2j * np.pi * f * 2.03) for det in ("H1", "L1")}
+    fd = FrequencyData(f, df, data, {"H1": psd, "L1": psd}, 0.0)
+    whole = [np.asarray(x) for x in matched_filter(fd, ["H1", "L1"], 2.0, 20.0)(*bank)]
+    batched = [np.asarray(x) for x in matched_filter(fd, ["H1", "L1"], 2.0, 20.0, batch=7)(*bank)]
+    low = [np.asarray(x) for x in matched_filter(fd, ["H1", "L1"], 2.0, 20.0, f_max=300.0)(*bank)]
+    assert np.allclose(whole[0], batched[0], rtol=1e-12) and np.array_equal(whole[1], batched[1])
+    assert 0.5 * whole[0][40].sum() < low[0][40].sum() < whole[0][40].sum()       # the signal is loudest below 300 Hz

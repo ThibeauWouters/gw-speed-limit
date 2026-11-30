@@ -61,7 +61,7 @@ def template_bank(M_c_range, q_min=0.0, step=BANK_STEP, q=BANK_Q, chi=BANK_CHI):
     return tuple(g.ravel() for g in grid)
 
 
-def matched_filter(fd, detectors, t_trigger, f_ref, window=WINDOW):
+def matched_filter(fd, detectors, t_trigger, f_ref, window=WINDOW, f_max=None, batch=None):
     """Build the matched filter of the data of an event.
 
     Args:
@@ -70,6 +70,9 @@ def matched_filter(fd, detectors, t_trigger, f_ref, window=WINDOW):
         t_trigger: the trigger time relative to the start of the segment [s].
         f_ref: the reference frequency of the waveform [Hz].
         window: the largest offset of the arrival time from the trigger time [s].
+        f_max: the highest frequency used by the filter [Hz], by default that of the band.
+        batch: the number of templates filtered at once, by default all of them; a long segment needs fewer at once
+            to fit in memory.
 
     Returns:
         A function of arrays of chirp masses, mass ratios and spins (one template each), which returns for each
@@ -77,18 +80,20 @@ def matched_filter(fd, detectors, t_trigger, f_ref, window=WINDOW):
         to the start of the segment [s]. The data enter the compiled filter as arguments, so that filters of data of
         the same shape (e.g. many simulated signals) share one compilation.
     """
-    n_fft = 1 << int(np.ceil(np.log2(len(fd.f))))
+    keep = slice(None) if f_max is None else fd.f <= f_max
+    f = fd.f[keep]
+    n_fft = 1 << int(np.ceil(np.log2(len(f))))
     t = np.arange(n_fft) / (n_fft * fd.df)                           # arrival times, periodic over the segment
     offset = (t - t_trigger + 0.5 / fd.df) % (1 / fd.df) - 0.5 / fd.df
-    weight = np.stack([4 * fd.df / fd.psd[det] for det in detectors])
-    data = np.stack([fd.data[det] for det in detectors]) * weight
-    args = (jnp.asarray(fd.f), jnp.asarray(weight), jnp.asarray(data), jnp.asarray(np.abs(offset) <= window),
+    weight = np.stack([4 * fd.df / fd.psd[det][keep] for det in detectors])
+    data = np.stack([fd.data[det][keep] for det in detectors]) * weight
+    args = (jnp.asarray(f), jnp.asarray(weight), jnp.asarray(data), jnp.asarray(np.abs(offset) <= window),
             jnp.asarray(t), f_ref)
-    return lambda M_c, q, chi: _filter(*args, M_c, q, chi, n_fft=n_fft)
+    return lambda M_c, q, chi: _filter(*args, M_c, q, chi, n_fft=n_fft, batch=batch)
 
 
-@partial(jax.jit, static_argnames="n_fft")
-def _filter(f, weight, data, inside, t, f_ref, M_c, q, chi, n_fft):
+@partial(jax.jit, static_argnames=("n_fft", "batch"))
+def _filter(f, weight, data, inside, t, f_ref, M_c, q, chi, n_fft, batch):
     def one(M_c, q, chi):
         h, _ = phenomd(f, M_c, q, chi, chi, 1.0, 0.0, f_ref)         # face-on: h_+ is the (2, 2) mode alone
         norm = jnp.sum(weight * jnp.abs(h) ** 2, axis=1)
@@ -96,7 +101,9 @@ def _filter(f, weight, data, inside, t, f_ref, M_c, q, chi, n_fft):
         r = jnp.where(inside, jnp.abs(n_fft * jnp.fft.ifft(x, axis=1)) ** 2 / norm[:, None], -1.0)
         return jnp.max(r, axis=1), t[jnp.argmax(r, axis=1)]
 
-    return jax.vmap(one)(M_c, q, chi)
+    if batch is None:
+        return jax.vmap(one)(M_c, q, chi)
+    return jax.lax.map(lambda x: one(*x), (M_c, q, chi), batch_size=batch)
 
 
 def search(fd, detectors, t_trigger, f_ref, bounds, window=WINDOW):

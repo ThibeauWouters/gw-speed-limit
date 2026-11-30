@@ -24,10 +24,11 @@ from . import __version__
 from .data import DATASET, REVISION, Event, event_folder, frequency_domain, read_event
 from .detectors import sidereal_time
 from .likelihood import phase_marginalised_likelihood
-from .prior import Prior, lvk_bounds
+from .prior import PUBLISHED, Prior, TidalPrior, lvk_bounds
 from .rungs import RUNGS, TOP
 
 WAVEFORM = "IMRPhenomD"
+WAVEFORMS = {"BBH": "IMRPhenomD", "BNS": "IMRPhenomD_NRTidalv2"}   # the model for each class of event
 PACKAGES = ["numpy", "scipy", "jax", "jaxlib", "jax-cuda12-plugin", "ripplegw", "blackjax", "huggingface_hub"]
 
 
@@ -52,8 +53,16 @@ def get_event(event, revision=REVISION):
     return event, source
 
 
+def waveform_of(event):
+    """The waveform model for an event, from its class in the dataset (``WAVEFORMS``); IMRPhenomD if it has none."""
+    return WAVEFORMS[event.info.get("class", "BBH")]
+
+
 def setup(event, revision=REVISION):
     """Get an event and build its likelihood and prior.
+
+    The prior is that of the LVK analysis of the event, or the published one (``gwsl.prior.PUBLISHED``) where the
+    dataset does not hold it. A binary neutron star is analysed at the sky position of its host galaxy.
 
     Args:
         event: the name of an event in the dataset, a local folder with the layout of an event in the dataset, or a
@@ -61,13 +70,20 @@ def setup(event, revision=REVISION):
         revision: the revision of the dataset, if the event is read from it.
 
     Returns:
-        The event (a ``gwsl.data.Event``), the log likelihood and the prior (a ``gwsl.prior.Prior``).
+        The event (a ``gwsl.data.Event``), the name of its waveform model, the log likelihood and the prior.
     """
     event, _ = get_event(event, revision)
     s = event.settings
-    log_likelihood = phase_marginalised_likelihood(frequency_domain(event), event.detectors, s["trigger_time"], s["f_ref"])
-    prior = Prior(lvk_bounds(event.priors, s["trigger_time"]), event.detectors, sidereal_time(s["trigger_time"]))
-    return event, log_likelihood, prior
+    waveform = waveform_of(event)
+    log_likelihood = phase_marginalised_likelihood(frequency_domain(event), event.detectors, s["trigger_time"], s["f_ref"],
+                                                   waveform)
+    if waveform == "IMRPhenomD":
+        prior = Prior(lvk_bounds(event.priors, s["trigger_time"]), event.detectors, sidereal_time(s["trigger_time"]))
+    elif event.priors:
+        raise NotImplementedError("the LVK priors of binary neutron stars are not read yet")
+    else:
+        prior = TidalPrior(**PUBLISHED[event.info.get("gwosc_name", event.name)])
+    return event, waveform, log_likelihood, prior
 
 
 def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, **settings):
@@ -91,14 +107,16 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, **settings):
     started = _now()
     t0 = time.perf_counter()
     event, data = get_event(event, revision)
-    event, log_likelihood, prior = setup(event)
+    event, waveform, log_likelihood, prior = setup(event)
     time_setup = time.perf_counter() - t0
-    result, extra = RUNGS[rung](event, log_likelihood, prior, seed=seed, log=log, **settings)
+    result, extra = RUNGS[rung](event, log_likelihood, prior, waveform=waveform, seed=seed, log=log, **settings)
     s = event.settings
     analysis = {"detectors": event.detectors, "trigger_time": s["trigger_time"], "duration": s["duration"],
                 "post_trigger_duration": s["post_trigger_duration"], "f_min": s["f_min"], "f_max": s["f_max"],
                 "tukey_roll_off": s["tukey_roll_off"], "f_ref": s["f_ref"], "prior": asdict(prior.bounds)}
-    info = {"event": event.name, "waveform": WAVEFORM, "rung": rung, "data": data, "analysis": analysis,
+    if isinstance(prior, TidalPrior):
+        analysis["prior"].update(lambda_max=prior.lambda_max, ra=prior.ra, dec=prior.dec)
+    info = {"event": event.name, "waveform": waveform, "rung": rung, "data": data, "analysis": analysis,
             "code": environment(), "hardware": hardware(), "started": started, "finished": _now(),
             "time_setup": time_setup, **extra}
     return result, info
