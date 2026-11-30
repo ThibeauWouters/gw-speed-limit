@@ -60,3 +60,12 @@ $\phi_{12}$ and $\phi_{JL}$, and the orientation by $\theta_{JN}$ (`gwsl.prior.P
 ```bash
 gwsl run GW150914 --rung 1 --waveform IMRPhenomXPHM-SpinTaylor --seeds 1
 ```
+
+## The cost of the first rung
+
+On the RTX 4500 Ada the likelihood of GW150914 takes 0.28 s for a batch of 200 points (1.4 ms per point), and 0.27 s
+for a batch of 100, against 5.7 ms for 200 points of IMRPhenomD: a call costs about the same whatever the batch, since
+most of it is the sequential integration of the spins. The first rung of IMRPhenomD took 2787 s for 328 iterations of
+100 slice steps, i.e. about 15 likelihood calls of the batch per slice step. With the same sampler, about 330
+iterations of 140 slice steps (14 sampled parameters) would take about 50 hours, with 2000 live points as with 1000,
+per seed.
