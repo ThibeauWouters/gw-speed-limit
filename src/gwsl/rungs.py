@@ -13,6 +13,7 @@ that algorithm according to the device.
             waveform)
     rung4   the third rung, sampled in coordinates in which the posterior is close to uncorrelated (ln q, the effective
             spin, the distance scaled by the response, and the linear-free time)
+    rung5   the fourth rung with the nested sampler of ``gwsl.de``: differential-evolution moves, compiled as one loop
 
 The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
 a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
@@ -26,6 +27,7 @@ import numpy as np
 
 from .coordinates import SamplingCoordinates, linear_free_shift, network_weights
 from .data import frequency_domain
+from .de import de_nested_sampling
 from .detectors import detector, response, sidereal_time
 from .relbin import binned_likelihood, float32_binned_likelihood
 from .sampler import nested_sampling
@@ -57,6 +59,12 @@ SETTINGS = {
 PRECESSING = {"IMRPhenomXPHM": {"n_stages": 2, "sampler": {"n_live": 1000, "n_delete": 100},
                                 "aligned": {"waveform": "IMRPhenomD", "sampler": {"n_live": 1000, "n_delete": 100}},
                                 "relbin": {"epsilon": 0.1, "c_floor": 0.02}}}
+# The settings of the differential-evolution sampler from the fifth rung on: the live points, the points replaced per
+# iteration, the moves of each new point, and the largest d_hat of the box the unit cube maps onto. The stages of
+# IMRPhenomD that find the first fiducial of IMRPhenomXPHM use those of IMRPhenomD.
+DE = {"IMRPhenomD": {"n_live": 2048, "n_delete": 512, "n_steps": 112, "d_hat_max": 2000.0},
+      "IMRPhenomD_NRTidalv2": {"n_live": 2048, "n_delete": 1024, "n_steps": 112, "d_hat_max": 4000.0},
+      "IMRPhenomXPHM": {"n_live": 4096, "n_delete": 1024, "n_steps": 224, "d_hat_max": 2000.0}}
 EXTRINSIC = ["d_L", "iota", "ra", "dec", "psi", "t_c"]
 PRECESSING_PARAMETERS = ["M_c", "q", "a_1", "a_2", "tilt_1", "tilt_2", "phi_12", "phi_jl", "theta_jn", "d_L", "ra", "dec",
                          "psi", "t_c"]
@@ -68,6 +76,7 @@ DESCRIPTIONS = {
     "rung3": "the second rung with the binned likelihood in single precision",
     "rung4": "the third rung, sampled in coordinates in which the posterior is close to uncorrelated, with the "
              "linear-free arrival time",
+    "rung5": "the fourth rung with a nested sampler with differential-evolution moves, compiled as a single loop",
 }
 
 
@@ -96,13 +105,14 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
 
 
 def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings, refit_last=False,
-             relbin=binned_likelihood, coordinates=False):
+             relbin=binned_likelihood, coordinates=False, de=False):
     """The second rung of an aligned-spin waveform; with ``refit_last``, the fiducial is also refitted after the last
     stage, and the best point of that refit (all of its physical parameters) is returned too. ``relbin`` builds the
     binned likelihood (``gwsl.relbin.binned_likelihood`` or its single-precision form). With ``coordinates``, each stage
-    samples in the coordinates of ``gwsl.coordinates``, with the linear-free time of its fiducial."""
+    samples in the coordinates of ``gwsl.coordinates``, with the linear-free time of its fiducial, and with ``de``,
+    with the sampler of ``gwsl.de`` and the settings of ``DE``."""
     w = SETTINGS[waveform]
-    n_stages, settings = w["n_stages"], {**w["sampler"], **settings}
+    n_stages, settings = w["n_stages"], {**(DE[waveform] if de else w["sampler"]), **settings}
     s = event.settings
     fd = frequency_domain(event)
     t_trigger = s["trigger_time"] - fd.t_start
@@ -150,7 +160,7 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
             shift = linear_free_shift(**likelihood.linear_free, waveform=waveform, f_ref=s["f_ref"])
             stage_prior = SamplingCoordinates(prior, weights, gmst, shift)
         times_fiducial.append(time.perf_counter() - t0)
-        result = nested_sampling(likelihood, stage_prior, seed=seed + 1000 * stage, log=log, **settings)
+        result = _sample(likelihood, stage_prior, seed + 1000 * stage, log, settings, de)
         time_compile += result.time_compile
         record = {"n_iterations": result.n_iterations, "log_evidence": result.log_evidence,
                   "time_sampling": result.time_sampling, "fiducial": dict(fiducial),
@@ -181,6 +191,16 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     return result, extra, (p if refit_last else None)
 
 
+def _sample(likelihood, prior, seed, log, settings, de):
+    """One stage of sampling: the nested slice sampler, or the differential-evolution sampler on the box of the
+    sampling coordinates."""
+    if not de:
+        return nested_sampling(likelihood, prior, seed=seed, log=log, **settings)
+    settings = dict(settings)
+    box = prior.box(settings.pop("d_hat_max"))
+    return de_nested_sampling(likelihood, prior, box, seed=seed, log=None, **settings)
+
+
 def from_aligned(p):
     """A point of an aligned-spin waveform as the parameters of a precessing one: the spins along the orbital angular
     momentum (tilts of 0 or pi, kept 1e-3 away from the poles, and magnitudes of at least 1e-3), and theta_jn equal to
@@ -194,7 +214,7 @@ def from_aligned(p):
 
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
-                     single=False, coordinates=False, **settings):
+                     single=False, coordinates=False, de=False, **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
     along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
@@ -205,8 +225,8 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     The aligned-spin analysis, the fiducial of each stage and the stages are timed separately, excluding compilation,
     and their sum is the total time of the analysis. The stages of each waveform use the seeds
     ``seed + 1000 * stage``. With ``single``, both binned likelihoods are computed in single precision, as in the
-    third rung, and with ``coordinates``, both waveforms are sampled in the coordinates of ``gwsl.coordinates``, as in
-    the fourth rung.
+    third rung, with ``coordinates``, both waveforms are sampled in the coordinates of ``gwsl.coordinates``, as in
+    the fourth rung, and with ``de``, both use the sampler of ``gwsl.de``, as in the fifth rung.
     """
     from .relbin import precessing_binned_likelihood
     from .run import setup
@@ -217,7 +237,7 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log, n_refit,
                                                    w["aligned"]["sampler"], refit_last=True,
                                                    relbin=float32_binned_likelihood if single else binned_likelihood,
-                                                   coordinates=coordinates)
+                                                   coordinates=coordinates, de=de)
     time_compile = aligned_result.time_compile
     fd = frequency_domain(event)
     exact = jax.jit(jax.vmap(log_likelihood))
@@ -235,7 +255,7 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
         log(f"first fiducial from {aligned}: M_c {fiducial['M_c']:.4f}, q {fiducial['q']:.3f}, a_1 {fiducial['a_1']:.3f}, "
             f"a_2 {fiducial['a_2']:.3f}; {aligned_extra['time_total']:.1f} s")
 
-    settings = {**w["sampler"], **settings}
+    settings = {**(DE[waveform] if de else w["sampler"]), **settings}
     weights, gmst = network_weights(fd, event.detectors), sidereal_time(s["trigger_time"])
     stages, times_fiducial = [], []
     for stage in range(w["n_stages"]):
@@ -246,7 +266,7 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
             shift = linear_free_shift(**likelihood.linear_free, waveform="IMRPhenomD", f_ref=s["f_ref"])
             stage_prior = SamplingCoordinates(prior, weights, gmst, shift)
         times_fiducial.append(time.perf_counter() - t0)
-        result = nested_sampling(likelihood, stage_prior, seed=seed + 1000 * stage, log=log, **settings)
+        result = _sample(likelihood, stage_prior, seed + 1000 * stage, log, settings, de)
         time_compile += result.time_compile
         record = {"n_iterations": result.n_iterations, "log_evidence": result.log_evidence,
                   "time_sampling": result.time_sampling, "fiducial": dict(fiducial)}
@@ -308,5 +328,18 @@ def rung4(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     return result, extra
 
 
-RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4}
-TOP = "rung4"
+def rung5(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT, **settings):
+    """The fifth rung: the fourth rung with the nested sampler of ``gwsl.de``, with differential-evolution moves and
+    compiled as a single loop, on a box in the sampling coordinates, with the settings of ``DE``."""
+    if waveform in PRECESSING:
+        return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, single=True,
+                                coordinates=True, de=True, **settings)
+    if waveform not in SETTINGS:
+        raise NotImplementedError(f"the fifth rung is not built for {waveform}")
+    result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
+                                relbin=float32_binned_likelihood, coordinates=True, de=True)
+    return result, extra
+
+
+RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4, "rung5": rung5}
+TOP = "rung5"
