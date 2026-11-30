@@ -14,12 +14,16 @@ from the navigation; the others are the plan.
 | 5 | A nested sampler with differential-evolution moves, compiled as a single loop |
 | 6 | The loop of the sampler in single precision |
 | 7 | The calibration uncertainty marginalised analytically |
-| 8 | The likelihood written as CUDA kernels, called from the sampler of rung 5 |
+| 8 | The likelihood written as compiled kernels (CUDA on GPUs, C++ with OpenMP on CPUs), called from the sampler of rung 5 |
 | 9 | The refits between the stages compiled, the search in single precision, the stages that only find the fiducial run with fewer live points, and the settings of the sampler retuned |
-| 10 | A nested sampler fused into one CUDA graph: latent slice moves, independence moves from an ellipsoid per mode of the live points, and mirror moves of the sky position |
+| 10 | A nested sampler fused with the kernels (one CUDA graph on GPUs, one compiled loop on CPUs): latent slice moves, independence moves from an ellipsoid per mode of the live points, and mirror moves of the sky position |
 | 11 | The number of moves of each iteration adapted from how far the points have moved |
 
-Rungs 1 to 7 are written in JAX and run on CPUs and GPUs, and rungs 8 to 11 run on NVIDIA GPUs. The evidence is
+Every rung is run, and timed, on both a CPU and a GPU. Rungs 1 to 7 are written in JAX, which compiles the same code
+for either. From rung 8 on, the likelihood and then the sampler are written by hand for each kind of device, CUDA for
+NVIDIA GPUs and C++ with OpenMP (and the vector instructions of the processor) for CPUs, with the same algorithm and
+the same settings on both, so that the two give the same posteriors and the cost of the optimised analysis can be
+quoted for either. The evidence is
 compared with that of rung 7 from rung 7 on, since the marginalisation over the calibration changes the likelihood.
 Rungs 10 and 11 each change the sampler, so each is also checked with a P-P test on a set of injections
 ([Injections and the P-P test](injections.md)).
