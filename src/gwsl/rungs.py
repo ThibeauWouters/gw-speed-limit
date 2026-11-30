@@ -15,6 +15,7 @@ that algorithm according to the device.
             spin, the distance scaled by the response, and the linear-free time)
     rung5   the fourth rung with the nested sampler of ``gwsl.de``: differential-evolution moves, compiled as one loop
     rung6   the fifth rung with the loop of the sampler in single precision
+    rung7   the sixth rung marginalised over the calibration uncertainty (IMRPhenomD and IMRPhenomD_NRTidalv2)
 
 The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
 a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
@@ -26,10 +27,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .calibration import event_calibration
 from .coordinates import SamplingCoordinates, linear_free_shift, network_weights
 from .data import frequency_domain
 from .de import de_nested_sampling
 from .detectors import detector, response, sidereal_time
+from .likelihood import calibrated_likelihood
 from .relbin import binned_likelihood, float32_binned_likelihood
 from .sampler import nested_sampling
 from .search import matched_filter, template_bank
@@ -79,6 +82,7 @@ DESCRIPTIONS = {
              "linear-free arrival time",
     "rung5": "the fourth rung with a nested sampler with differential-evolution moves, compiled as a single loop",
     "rung6": "the fifth rung with the loop of the sampler in single precision",
+    "rung7": "the sixth rung with the likelihood marginalised over the calibration uncertainty of the detectors",
 }
 
 
@@ -107,13 +111,14 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
 
 
 def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings, refit_last=False,
-             relbin=binned_likelihood, coordinates=False, de=False, single_loop=False):
+             relbin=binned_likelihood, coordinates=False, de=False, single_loop=False, calibration=False):
     """The second rung of an aligned-spin waveform; with ``refit_last``, the fiducial is also refitted after the last
     stage, and the best point of that refit (all of its physical parameters) is returned too. ``relbin`` builds the
     binned likelihood (``gwsl.relbin.binned_likelihood`` or its single-precision form). With ``coordinates``, each stage
     samples in the coordinates of ``gwsl.coordinates``, with the linear-free time of its fiducial, and with ``de``,
     with the sampler of ``gwsl.de`` and the settings of ``DE``, whose loop is in single precision with
-    ``single_loop``."""
+    ``single_loop``. With ``calibration``, both the binned likelihood and the exact likelihood of the refits are
+    marginalised over the calibration uncertainty of the detectors (``gwsl.calibration``)."""
     w = SETTINGS[waveform]
     n_stages, settings = w["n_stages"], {**(DE[waveform] if de else w["sampler"]), **settings}
     s = event.settings
@@ -124,12 +129,18 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     weights = network_weights(fd, event.detectors)
     bank = template_bank(prior.bounds.M_c, prior.bounds.q_min, **w["bank"])
     search = matched_filter(fd, event.detectors, t_trigger, s["f_ref"], **w["filter"])
+    extra_relbin = {}
+    if calibration:
+        prior_calibration = event_calibration(event)
+        log_likelihood = calibrated_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], prior_calibration,
+                                               waveform)
+        extra_relbin = {"calibration": prior_calibration}
     if w["refit"] is None:
         exact = jax.jit(jax.vmap(log_likelihood))
     else:
         exact = jax.jit(lambda p: jax.lax.map(log_likelihood, p, batch_size=w["refit"]))
     binned = lambda fiducial, t_detectors: relbin(fd, event.detectors, s["trigger_time"], s["f_ref"], fiducial,
-                                                  t_detectors, waveform=waveform, **w["relbin"])
+                                                  t_detectors, waveform=waveform, **w["relbin"], **extra_relbin)
     keys = INTRINSIC[waveform] + EXTRINSIC
 
     t0 = time.perf_counter()
@@ -364,5 +375,19 @@ def rung6(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     return result, extra
 
 
-RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4, "rung5": rung5, "rung6": rung6}
-TOP = "rung6"
+def rung7(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT, **settings):
+    """The seventh rung: the sixth rung with the likelihood marginalised over the calibration uncertainty of the
+    detectors, analytically in every call (``gwsl.calibration``), both in the binned likelihood and in the exact
+    likelihood of the refits. The likelihood is no longer that of the earlier rungs, so its evidence is compared with
+    that of this rung from here on."""
+    if waveform not in SETTINGS:
+        raise NotImplementedError(f"the seventh rung is not built for {waveform} yet")
+    result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
+                                relbin=float32_binned_likelihood, coordinates=True, de=True, single_loop=True,
+                                calibration=True)
+    return result, extra
+
+
+RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4, "rung5": rung5, "rung6": rung6,
+         "rung7": rung7}
+TOP = "rung7"

@@ -28,6 +28,8 @@ class Event:
         settings: the LVK analysis settings (segment, frequency band, roll-off, and so on).
         priors: the priors of the LVK analysis, as written by bilby.
         info: the rest of ``event.json``, which records where every file came from.
+        calibration: for each detector with one, the calibration uncertainty envelope released with the LVK analysis,
+            as rows of the frequency and the median, lower and upper amplitude and phase.
     """
 
     name: str
@@ -37,6 +39,7 @@ class Event:
     settings: dict
     priors: dict = field(repr=False)
     info: dict = field(repr=False)
+    calibration: dict = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -59,7 +62,8 @@ class FrequencyData:
 
 
 def event_folder(name, revision=REVISION, repo_id=DATASET, cache_dir=None):
-    """Download the files of one event (without its plots) and return the local folder.
+    """Download the files of one event (its strain, PSDs, calibration envelopes and metadata, without its plots) and
+    return the local folder.
 
     The name can be the short name (``GW150914``) or the full one (``GW150914_095045``). Files are cached by
     ``huggingface_hub``, so the download only happens once per revision.
@@ -76,7 +80,8 @@ def event_folder(name, revision=REVISION, repo_id=DATASET, cache_dir=None):
             raise KeyError(f"{name} is not in {repo_id} (revision {revision})")
         name = names[name]
     root = snapshot_download(repo_id, repo_type="dataset", revision=revision, cache_dir=cache_dir,
-                             allow_patterns=[f"events/{name}/*.json", f"events/{name}/strain/*", f"events/{name}/psd/*"])
+                             allow_patterns=[f"events/{name}/*.json", f"events/{name}/strain/*", f"events/{name}/psd/*",
+                                             f"events/{name}/calibration/*"])
     return Path(root) / "events" / name
 
 
@@ -102,7 +107,9 @@ def read_event(folder):
             strain[det] = (z["strain"], float(z["gps_start"]), float(z["sample_rate"]))
         f, s = np.loadtxt(folder / info["psd"][det]["path"], unpack=True)
         psd[det] = (f, s)
-    return Event(info["event"], list(settings["detectors"]), strain, psd, settings, lvk["priors"], info)
+    calibration = {det: np.loadtxt(folder / c["envelope"]) for det, c in info.get("calibration", {}).items()
+                   if "envelope" in c and (folder / c["envelope"]).exists()}
+    return Event(info["event"], list(settings["detectors"]), strain, psd, settings, lvk["priors"], info, calibration)
 
 
 def segment(x, t0, rate, start, duration):

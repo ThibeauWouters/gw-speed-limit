@@ -141,7 +141,7 @@ def binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_detectors,
 
 
 def float32_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_detectors, epsilon=EPSILON, df_max=None,
-                              waveform="IMRPhenomD"):
+                              waveform="IMRPhenomD", calibration=None):
     """The likelihood of ``binned_likelihood``, computed in single precision.
 
     The summary data are built in double precision, as in ``binned_likelihood``, and everything computed for a set of
@@ -159,7 +159,16 @@ def float32_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_de
     them back to double precision, so the likelihood is traced with JAX's 64-bit types switched off, which makes them
     single precision. The arguments are those of ``binned_likelihood``, and the returned function takes and returns
     the precision of its parameters.
+
+    With ``calibration`` (the prior of ``gwsl.calibration.calibration_prior``), the likelihood is also marginalised over
+    the calibration uncertainty of the detectors (``gwsl.calibration.marginal``): the data are calibrated with the mean
+    of the prior before the summary data are built, the contribution of each bin to <d | h> and <h | h> is kept rather
+    than summed, and the splines of the calibration are evaluated at the centres of the bins.
     """
+    from .calibration import calibrated, marginal, spline_basis, variances
+
+    if calibration is not None:
+        fd = calibrated(fd, calibration)
     edges = bin_edges(fd.f, epsilon, df_max)
     f_e = fd.f[edges]
     s = summary_data(fd, detectors, fiducial, t_detectors, f_ref, edges, waveform)
@@ -175,6 +184,10 @@ def float32_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_de
     t_0 = {det: np.float32(t_detectors[det] - t_trigger) for det in detectors}
     x = {det: {k: s[det][k].astype(np.complex64 if k.startswith("A") else np.float32)
                for k in ("A0", "A1", "B0", "B1", "B2")} for det in detectors}
+    if calibration is not None:
+        centres = 0.5 * (fd.f[edges[1:]] + fd.f[edges[:-1]])
+        bases = [spline_basis(centres, calibration[det]["f"]).astype(np.float32) for det in detectors]
+        sigma2 = variances(calibration, detectors).astype(np.float32)
 
     def log_likelihood(p):
         dtype = jnp.result_type(*p.values())
@@ -186,7 +199,7 @@ def float32_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_de
             dphi = phi - phi_0
             cos_iota = jnp.cos(p["iota"])
             plus = 0.5 * (1 + cos_iota ** 2)
-            d_h, h_h = jnp.zeros((), jnp.complex64), jnp.zeros((), jnp.float32)
+            z_parts, hh_parts = [], []
             for det in dets:
                 f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])
                 angle = dphi - (2 * np.pi) * f_e * ((p["t_c"] + delay) - t_0[det.name])
@@ -194,11 +207,14 @@ def float32_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_de
                 r_0, r_1 = 0.5 * (r[1:] + r[:-1]), (r[1:] - r[:-1]) / width
                 y = x[det.name]
                 factor = (f_plus * plus - 1j * f_cross * cos_iota) / p["d_L"]
-                d_h = d_h + factor * jnp.sum(r_0 * y["A0"] + r_1 * y["A1"])
-                h_h = h_h + jnp.abs(factor) ** 2 * jnp.sum(y["B0"] * jnp.abs(r_0) ** 2
-                                                           + 2 * y["B1"] * jnp.real(jnp.conj(r_0) * r_1)
-                                                           + y["B2"] * jnp.abs(r_1) ** 2)
-            out = log_i0(jnp.abs(d_h)) - 0.5 * h_h
+                z_parts.append(factor * (r_0 * y["A0"] + r_1 * y["A1"]))
+                hh_parts.append(jnp.abs(factor) ** 2 * (y["B0"] * jnp.abs(r_0) ** 2
+                                                        + 2 * y["B1"] * jnp.real(jnp.conj(r_0) * r_1)
+                                                        + y["B2"] * jnp.abs(r_1) ** 2))
+            if calibration is None:
+                out = log_i0(jnp.abs(sum(jnp.sum(z) for z in z_parts))) - 0.5 * sum(jnp.sum(h) for h in hh_parts)
+            else:
+                out = marginal(z_parts, hh_parts, bases, sigma2)
         return out.astype(dtype)
 
     log_likelihood.n_bins = len(edges) - 1

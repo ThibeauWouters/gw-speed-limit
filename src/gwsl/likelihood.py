@@ -124,3 +124,37 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPheno
         return jnp.where(ok & jnp.isfinite(out), out, -jnp.inf)
 
     return log_likelihood
+
+
+def calibrated_likelihood(fd, detectors, trigger_time, f_ref, calibration, waveform="IMRPhenomD"):
+    """The likelihood of ``phase_marginalised_likelihood``, also marginalised over the calibration uncertainty of the
+    detectors (see ``gwsl.calibration``), on every frequency.
+
+    Args:
+        fd, detectors, trigger_time, f_ref, waveform: as for ``phase_marginalised_likelihood``.
+        calibration: the prior on the calibration of each detector (``gwsl.calibration.calibration_prior``).
+    """
+    from .calibration import calibrated, marginal, spline_basis, variances
+
+    fd = calibrated(fd, calibration)
+    f = jnp.asarray(fd.f)
+    dets = [detector(name) for name in detectors]
+    weight = {name: 4 * fd.df / jnp.asarray(fd.psd[name]) for name in detectors}
+    data = {name: jnp.conj(jnp.asarray(fd.data[name])) * weight[name] for name in detectors}
+    bases = [jnp.asarray(spline_basis(fd.f, calibration[name]["f"])) for name in detectors]
+    sigma2 = jnp.asarray(variances(calibration, detectors))
+    gmst = sidereal_time(trigger_time)
+    t_trigger = trigger_time - fd.t_start
+    model = WAVEFORMS[waveform]
+
+    def log_likelihood(p):
+        h_plus, h_cross = model(f, p, f_ref)
+        z_parts, hh_parts = [], []
+        for det in dets:
+            f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])
+            h = project(f, h_plus, h_cross, f_plus, f_cross, t_trigger + p["t_c"] + delay)
+            z_parts.append(data[det.name] * h)
+            hh_parts.append(weight[det.name] * jnp.abs(h) ** 2)
+        return marginal(z_parts, hh_parts, bases, sigma2)
+
+    return log_likelihood
