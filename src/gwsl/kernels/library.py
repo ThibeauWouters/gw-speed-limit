@@ -1,6 +1,7 @@
-"""Finding, loading and registering the compiled kernels: the shared library of each platform, built by
-``scripts/build_kernels.sh``, and its handlers as XLA custom calls."""
+"""Finding, loading and registering the compiled kernels: the shared library of each platform, built by ``pip
+install .`` (CMakeLists.txt) or ``scripts/build_kernels.sh``, and its handlers as XLA custom calls."""
 import ctypes
+import importlib
 import os
 from pathlib import Path
 
@@ -20,9 +21,16 @@ _registered = set()
 
 
 def library(platform):
-    """The path of the shared library of a platform ("cpu" or "CUDA"): next to this file, or in the folder of the
-    environment variable GWSL_KERNEL_DIR (for development builds)."""
-    return Path(os.environ.get("GWSL_KERNEL_DIR", Path(__file__).parent)) / LIBRARIES[platform]
+    """The path of the shared library of a platform ("cpu" or "CUDA"): in the folder of the environment variable
+    GWSL_KERNEL_DIR if it is set (for development builds), else next to the modules of this package, where pip
+    installs it (with an editable install, in the package's folder in site-packages)."""
+    name = LIBRARIES[platform]
+    if "GWSL_KERNEL_DIR" in os.environ:
+        return Path(os.environ["GWSL_KERNEL_DIR"]) / name
+    for folder in importlib.import_module(__package__).__path__:
+        if (Path(folder) / name).exists():
+            return Path(folder) / name
+    return Path(__file__).parent / name
 
 
 def available(platform):

@@ -25,14 +25,20 @@ dev = ["pytest", "ruff", "matplotlib>=3.9", "corner>=2.2", "pyarrow>=17"]
 docs = ["mkdocs-material", "mkdocstrings[python]"]
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+# the kernels are built against the XLA FFI headers of the jax that runs them (jax.ffi.include_dir())
+requires = ["scikit-build-core>=0.10", "jax==0.10.2"]
+build-backend = "scikit_build_core.build"
 
-[tool.hatch.metadata]
-allow-direct-references = true
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+cmake.version = ">=3.24"
+build.verbose = false
+wheel.packages = ["src/gwsl"]
+sdist.exclude = ["src/gwsl/kernels/*.so"]
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/gwsl"]
+[tool.scikit-build.cmake.define]
+GWSL_NATIVE = {env = "GWSL_NATIVE", default = "ON"}
+GWSL_CUDA = {env = "GWSL_CUDA", default = "AUTO"}
 
 [tool.pytest.ini_options]
 markers = ["network: needs to download data from Hugging Face"]

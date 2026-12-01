@@ -15,10 +15,11 @@ waveforms and for IMRPhenomXPHM with the angles of the multiple-scale analysis o
 (``likelihood/precessing.h`` and ``waveforms/xphm/``, with ``precessing_binned_likelihood``). Each device has its own
 form of each step (``likelihood/*_cpu.h`` and ``*_gpu.cuh``); see docs/rung12.md.
 
-The kernels are built into shared libraries next to this file (see ``scripts/build_kernels.sh``);
-``available`` tells whether the library of a platform is there. The modules here find and register them (``library``),
-and build the aligned-spin (``aligned``) and precessing (``precessing``) likelihoods, the exact likelihood of the refits
-(``exact``) and the compiled samplers (``sampling``); their public names are all here.
+The kernels are built into shared libraries next to this file by ``pip install .`` (CMakeLists.txt), or into a
+folder of their own by ``scripts/build_kernels.sh``; ``available`` tells whether the library of a platform is there.
+The modules here find and register them (``library``), and build the aligned-spin (``aligned``) and precessing
+(``precessing``) likelihoods, the exact likelihood of the refits (``exact``) and the compiled samplers (``sampling``);
+their public names are all here.
 """
 from .aligned import PARAMETERS, TARGET, WAVEFORMS, CompiledLikelihood, binned_likelihood
 from .exact import EXACT_KEYS, EXACT_NODES, EXACT_PRUNE, exact_likelihood, exact_precessing_likelihood

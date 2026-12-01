@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds the compiled kernels of gwsl.kernels: the library of the CPU and, if nvcc is found, that of the GPU.
+# Builds the compiled kernels of gwsl.kernels: the library of the CPU and, if nvcc is found, that of the GPU, with the
+# flags of CMakeLists.txt (which pip install . uses), for development without reinstalling the package.
 #
 #   scripts/build_kernels.sh [out_dir]
 #

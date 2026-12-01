@@ -2,7 +2,7 @@
 // tables of the aligned-spin likelihood on the device, and the arguments of the precessing handlers.
 //
 // Built with nvcc -O3 -arch=<the GPU's> -use_fast_math, from the CUDA toolkit of the runtime that JAX uses (12.9
-// here); see scripts/build_kernels.sh.
+// here); see CMakeLists.txt.
 #pragma once
 
 #include <cuda_runtime.h>
