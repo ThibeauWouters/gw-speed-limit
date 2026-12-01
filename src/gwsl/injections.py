@@ -153,12 +153,13 @@ class Simulator:
 
 
 def optimal_snr(simulator, parameters):
-    """The optimal network signal-to-noise ratio of a signal in the band of the analysis, without the window."""
+    """The optimal network signal-to-noise ratio of a signal in the band of the analysis, without the window, where the
+    design curve is defined (not at the Nyquist frequency)."""
     s = simulator.event.settings
     h = simulator.signal(parameters, 0.0)
     rho2 = 0.0
     for det in simulator.event.detectors:
-        band = (simulator.f >= s["f_min"][det]) & (simulator.f <= s["f_max"][det])
+        band = (simulator.f >= s["f_min"][det]) & (simulator.f <= s["f_max"][det]) & (simulator.psd[det] > 0)
         rho2 += 4 * simulator.df * np.sum(np.abs(h[det][band]) ** 2 / simulator.psd[det][band])
     return float(np.sqrt(rho2))
 
