@@ -59,27 +59,28 @@ GWSL_HD float network_response(const Chart& c, const Tables& t, float ra, float 
 }
 
 // The spins along the line of constant chi_eff, and the ends of the line (lo, hi) for chi_2
-GWSL_HD void spins_on_line(const Chart& c, float q, float chi_eff, float cum, float* chi_1, float* chi_2, float* lo,
-                           float* hi) {
-    float a = c.a_max;
-    *lo = fmaxf(-a, ((1.0f + q) * chi_eff - a) / q);
-    *hi = fminf(a, ((1.0f + q) * chi_eff + a) / q);
+template <class R>
+GWSL_HD void spins_on_line(const Chart& c, R q, R chi_eff, R cum, R* chi_1, R* chi_2, R* lo, R* hi) {
+    R a = c.a_max;
+    *lo = math::fmax(-a, ((R(1.0) + q) * chi_eff - a) / q);
+    *hi = math::fmin(a, ((R(1.0) + q) * chi_eff + a) / q);
     *chi_2 = *lo + cum * (*hi - *lo);
-    *chi_1 = (1.0f + q) * chi_eff - q * *chi_2;
+    *chi_1 = (R(1.0) + q) * chi_eff - q * *chi_2;
 }
 
 // The parameters of a cube point that the waveform's set-up reads (M_c, q, the spins and the deformabilities), as
-// chart_point computes them
-GWSL_HD void chart_intrinsic(const Chart& c, const float* u, float* p) {
-    float x[6];
+// chart_point computes them; the CPU computes them in double precision for the set-up (setup_waveform_double)
+template <class R>
+GWSL_HD void chart_intrinsic(const Chart& c, const float* u, R* p) {
+    R x[6];
     const int n = c.tidal ? 6 : 4;
-    for (int i = 0; i < n; i++) x[i] = c.lo[i] + c.width[i] * u[i];
-    float lo, hi;
+    for (int i = 0; i < n; i++) x[i] = R(c.lo[i]) + R(c.width[i]) * R(u[i]);
+    R lo, hi;
     p[M_C] = x[0];
-    p[Q] = expf(x[1]);
+    p[Q] = math::exp(x[1]);
     spins_on_line(c, p[Q], x[2], x[3], &p[CHI_1], &p[CHI_2], &lo, &hi);
-    p[LAMBDA_1] = c.tidal ? x[4] : 0.0f;
-    p[LAMBDA_2] = c.tidal ? x[5] : 0.0f;
+    p[LAMBDA_1] = c.tidal ? x[4] : R(0.0);
+    p[LAMBDA_2] = c.tidal ? x[5] : R(0.0);
 }
 
 // The sky of a sampled point: the unit vector n towards the source in the Earth's frame, and its right ascension and

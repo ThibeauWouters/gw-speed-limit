@@ -116,6 +116,31 @@ GWSL_HD Waveform setup_waveform(const Tables& t, const float* p) {
     return w;
 }
 
+// A model of numbers only (PhenomDT, NRTidalT) rounded from double to single precision
+template <template <class> class Model>
+inline void round_to_single(const Model<double>& from, Model<float>& to) {
+    static_assert(sizeof(Model<double>) == 2 * sizeof(Model<float>), "a model of numbers only");
+    const double* a = reinterpret_cast<const double*>(&from);
+    float* b = reinterpret_cast<float*>(&to);
+    for (size_t i = 0; i < sizeof(Model<float>) / sizeof(float); i++) b[i] = (float)a[i];
+}
+
+// The set-up of the CPU: in double precision from parameters in double precision (chart_intrinsic), then rounded to
+// single precision for the edges
+inline Waveform setup_waveform_double(const Tables& t, const double* p) {
+    Waveform w;
+    w.tidal = t.waveform == IMRPHENOMD_NRTIDALV2;
+    NRTidalT<double> model = {};
+    if (w.tidal)
+        model = nrtidal_setup<BOTH_PARTS, double>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_1], p[LAMBDA_2],
+                                                  (double)t.f_ref, (double)t.df, t.qnm);
+    else
+        model.bbh = phenomd_setup<BOTH_PARTS, double>(p[M_C], p[Q], p[CHI_1], p[CHI_2], (double)t.f_ref,
+                                                      (double)t.df, t.qnm);
+    round_to_single(model, w.model);
+    return w;
+}
+
 // The amplitude ratio and phase difference to the fiducial at edge e; returns the edge's term of the linear-free
 // shift (times 2 pi).
 GWSL_HD float edge(const Tables& t, const Waveform& w, int e, float* out) {

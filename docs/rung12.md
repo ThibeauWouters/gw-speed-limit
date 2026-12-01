@@ -14,8 +14,8 @@ map, as `gwsl.coordinates.SamplingCoordinates` does; `density.h` adds the likeli
 linear-free shift. The density agrees with the JAX density of the sampler loop: the same support, and values to the
 rounding of single precision.
 
-On the CPU the density is written for one thread with the loops over the edges and the bins in a form that
-vectorises: the powers of the frequency of each edge are made once a stage, so that the waveform needs no logarithm,
+On the CPU the density is written for one thread: the waveform of a point is set up in double precision and rounded to
+single precision for the edges, and the loops over the edges and the bins are in a form that vectorises: the powers of the frequency of each edge are made once a stage, so that the waveform needs no logarithm,
 root or power at an edge; only the edges below the fiducial's cutoff are evaluated; the phasor of an edge is made once
 for each detector; the sums that the calibration marginal needs are made in one pass over the bins; and the two
 systems of a detector (amplitude and phase) are factorised together.
@@ -40,7 +40,7 @@ The fiducial is refitted between stages with the exact likelihood of the candida
 precision whichever device samples: the candidates are spread over the threads, one at a time, and each evaluates its
 waveform at every frequency of the data and the sums that the calibration marginal needs with the spline basis at
 each frequency. The waveforms of the refits are the same models as those of the samplers, on a template of their
-precision. For GW170817 (259 201 frequencies), the eight candidates of a refit take about 0.2 s on eight threads.
+precision. For GW170817 (259 201 frequencies), the eight candidates of a refit take about 0.3 s on eight threads.
 
 ## Check
 

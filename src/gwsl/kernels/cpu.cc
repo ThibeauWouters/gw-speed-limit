@@ -63,7 +63,9 @@ static ffi::Error likelihood_cpu(Floats params, Floats edges, Floats widths, Flo
 #pragma omp for schedule(static)
         for (int j = 0; j < n; j++) {
             const float* pj = p + N_PARAMETERS * j;
-            Waveform w = setup_waveform(fast.t, pj);
+            double intrinsic[N_PARAMETERS];
+            for (int i = 0; i < N_PARAMETERS; i++) intrinsic[i] = pj[i];
+            Waveform w = setup_waveform_double(fast.t, intrinsic);
             float s = linear_free_shift(fast.t, edges_fast(fast.t, w, state.ws.edges));
             Extrinsic x = extrinsic(fast.t, pj, s);
             bins_by_detector(fast.t, x, state.ws.edges, state.scratch.phasors, state.ws.bins);
