@@ -6,7 +6,7 @@
 //           part (warp 1), the chart and the prior (warp 2), the detectors' responses (warp 3)
 //   edges   a warp is a slot, and its threads hold consecutive edges of the bins: the waveform at the edges, the
 //           linear-free shift, the phasors and the bins of each detector, and the sums of the calibration's local basis
-//   solve   a thread is a block (detector, amplitude or phase) of a slot's calibration marginal (likelihood.h:
+//   solve   a thread is a block (detector, amplitude or phase) of a slot's calibration marginal (marginal.h:
 //           band_solve); then a thread for each walker takes its moves (accept) and its next candidates (propose)
 //
 // with a barrier after each. A walker has CANDIDATES slots. With three, they are its next move inside the unit cube
@@ -32,6 +32,107 @@ constexpr int QUEUE = 16;              // the moves of a walker drawn ahead of i
 constexpr int LOCAL_NODES = 10;        // the nodes of the marginal in the local basis
 constexpr int SUM_THREADS = 3;         // the threads that share the sums of a B-spline
 constexpr int WINDOW = 6;              // the B-splines of a thread's window (the window form of the local basis's sums)
+
+// The tables of the calibration in the local basis of the B-splines (marginal.h: band_solve), made on the host
+struct LocalCalibration {
+    std::vector<int> first;         // (n_detectors, n_bins): the first B-spline that does not vanish in the bin
+    std::vector<float> weights;     // (n_detectors, n_bins, BAND): the B-splines first .. first + 3 at the bin
+    float precision[MAX_DETECTORS][2][MAX_NODES][BAND];   // A^T Sigma^-1 A of each block: (j, j + k), k = 0 .. 3
+    float node_map[MAX_DETECTORS][2][MAX_NODES][5];       // A_(k, k - 2 .. k + 2) / sigma_k
+    float log_variance_sum;         // ln det Sigma - 2 n_blocks ln |det A|
+};
+
+// The cubic B-splines at x that do not vanish there (the last interval includes its end; x outside the knots
+// extrapolates the end intervals, as the spline does); returns the first of them
+inline int bsplines_at(const double* knots, int n, double x, double* out) {
+    int mu = 3;
+    while (mu < n - 1 && x >= knots[mu + 1]) mu++;
+    out[0] = 1.0;
+    for (int d = 1; d <= 3; d++) {                 // de Boor's recursion
+        double saved = 0.0;
+        for (int r = 0; r < d; r++) {
+            double right = knots[mu + r + 1] - x, left = x - knots[mu + 1 + r - d], q = out[r] / (right + left);
+            out[r] = saved + right * q;
+            saved = left * q;
+        }
+        out[d] = saved;
+    }
+    return mu - 3;
+}
+
+// The tables of the local basis from those of the likelihood (on the host, after finish_tables); false if the basis
+// of the tables is not such a spline (then the node basis is used)
+inline bool local_calibration(const Tables& t, LocalCalibration& out) {
+    const int n = t.n_nodes, nb = t.n_active - 1;
+    if (n < 5 || n > MAX_NODES) return false;
+    double knots[MAX_NODES + 4], A[MAX_NODES][MAX_NODES] = {}, values[BAND];
+    for (int i = 0; i < 4; i++) {
+        knots[i] = 0.0;
+        knots[n + i] = (double)(n - 1);
+    }
+    for (int i = 4; i < n; i++) knots[i] = (double)(i - 2);
+    for (int k = 0; k < n; k++) {                  // the nodes are at 0 .. n - 1 in these units
+        int j0 = bsplines_at(knots, n, (double)k, values);
+        for (int i = 0; i < BAND; i++) A[k][j0 + i] = values[i];
+        for (int j = 0; j < n; j++)
+            if ((j < k - 2 || j > k + 2) && A[k][j] != 0.0) return false;
+    }
+    out.first.assign((size_t)t.n_detectors * t.n_bins, 0);
+    out.weights.assign((size_t)t.n_detectors * t.n_bins * BAND, 0.0f);
+    for (int d = 0; d < t.n_detectors; d++)
+        for (int b = 0; b < nb; b++) {
+            const float* s = t.basis + ((size_t)d * t.n_bins + b) * n;
+            double x = 0.0, B[MAX_NODES];
+            for (int k = 0; k < n; k++) x += (double)k * (double)s[k];      // the spline through the node numbers
+            int j0 = bsplines_at(knots, n, x, values);
+            for (int j = 0; j < n; j++) {
+                B[j] = 0.0;
+                for (int k = 0; k < n; k++) B[j] += (double)s[k] * A[k][j];
+                bool inside = j >= j0 && j < j0 + BAND;
+                if (!inside && std::fabs(B[j]) > 1e-5) return false;
+                if (inside && std::fabs(B[j] - values[j - j0]) > 1e-5) return false;
+            }
+            out.first[(size_t)d * t.n_bins + b] = j0;
+            for (int i = 0; i < BAND; i++) out.weights[((size_t)d * t.n_bins + b) * BAND + i] = (float)B[j0 + i];
+        }
+    double log_variances = 0.0;
+    std::memset(out.precision, 0, sizeof(out.precision));
+    std::memset(out.node_map, 0, sizeof(out.node_map));
+    for (int d = 0; d < t.n_detectors; d++)
+        for (int part = 0; part < 2; part++) {
+            const float* s2 = t.variances + (2 * d + part) * n;
+            for (int j = 0; j < n; j++)
+                for (int l = j; l < n; l++) {
+                    double p = 0.0;
+                    for (int k = 0; k < n; k++) p += A[k][l] * A[k][j] / (double)s2[k];
+                    if (l - j < BAND) out.precision[d][part][j][l - j] = (float)p;
+                    else if (p != 0.0) return false;
+                }
+            for (int k = 0; k < n; k++) {
+                log_variances += std::log((double)s2[k]);
+                for (int i = 0; i < 5; i++) {
+                    int j = k - 2 + i;
+                    out.node_map[d][part][k][i] = (j >= 0 && j < n) ? (float)(A[k][j] / std::sqrt((double)s2[k])) : 0.0f;
+                }
+            }
+        }
+    double log_det = 0.0;                          // ln |det A|, by elimination with partial pivoting
+    for (int c = 0; c < n; c++) {
+        int p = c;
+        for (int r = c + 1; r < n; r++)
+            if (std::fabs(A[r][c]) > std::fabs(A[p][c])) p = r;
+        if (A[p][c] == 0.0) return false;
+        for (int j = 0; j < n; j++) std::swap(A[c][j], A[p][j]);
+        log_det += std::log(std::fabs(A[c][c]));
+        for (int r = c + 1; r < n; r++) {
+            double f = A[r][c] / A[c][c];
+            for (int j = c; j < n; j++) A[r][j] -= f * A[c][j];
+        }
+    }
+    out.log_variance_sum = (float)(log_variances - 2.0 * (2 * t.n_detectors) * log_det);
+    return true;
+}
+
 
 __device__ __forceinline__ float warp_total(float x) {
     for (int o = 16; o > 0; o /= 2) x += __shfl_xor_sync(FULL_WARP, x, o);

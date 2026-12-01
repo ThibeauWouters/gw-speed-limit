@@ -7,7 +7,7 @@
 
 #include <vector>
 
-#include "likelihood/likelihood.h"
+#include "likelihood/marginal.h"
 #include "waveforms/nrtidal.h"
 #include "waveforms/xphm/xphm_st.h"
 

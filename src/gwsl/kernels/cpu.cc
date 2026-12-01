@@ -1,5 +1,5 @@
 // The binned likelihood as an XLA custom call on the CPU: the points are spread over threads with OpenMP, and each
-// runs the four steps of likelihood.h in turn.
+// runs the four steps of aligned.h in turn.
 #include <omp.h>
 
 #include <vector>
@@ -82,7 +82,7 @@ static ffi::Error likelihood_cpu(Floats params, Floats edges, Floats widths, Flo
 // A density of the samplers on the CPU is an object with a State (the memory of one thread) and the density of a point
 // of the cube with a state, so that the density and the stages below serve every likelihood.
 
-// The binned likelihood of the aligned-spin waveforms (likelihood.h)
+// The binned likelihood of the aligned-spin waveforms (aligned.h)
 struct AlignedDensity {
     const Chart& chart;
     CpuTables fast;

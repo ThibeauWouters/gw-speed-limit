@@ -23,7 +23,7 @@
 //      factorisations of the size of the spline (the amplitude and the phase), and the sum over the grid.
 #pragma once
 
-#include "likelihood/likelihood.h"
+#include "likelihood/tables.h"
 #include "waveforms/xphm/edge32.h"
 #include "waveforms/xphm/xphm_st.h"
 

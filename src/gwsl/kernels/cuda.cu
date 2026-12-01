@@ -1,5 +1,5 @@
 // The binned likelihood as an XLA custom call on the GPU: one warp of 32 threads for each point, which share the
-// items of each step of likelihood.h (the edges, the bins, the moments), with the sums over them reduced across the
+// items of each step of aligned.h (the edges, the bins, the moments), with the sums over them reduced across the
 // warp; the last step, the marginalisation, runs on the first thread of the warp. The workspace of the points is
 // scratch memory from XLA. The density and the DE stage run in the staged form of aligned_gpu.cuh.
 //

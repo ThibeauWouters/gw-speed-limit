@@ -8,7 +8,7 @@
 //   precessing, sampled sky:     M_c, ln q, a_1, a_2, cos tilt_1, cos tilt_2, phi_12, phi_jl, cos theta_jn, d_hat,
 //                                zenith, azimuth, psi, tau
 // where tau is the arrival time at the first detector (sampled sky) or at the centre of the Earth (fixed sky) before
-// the linear-free shift, which the likelihood gives (likelihood.h). The aligned-spin charts are in single precision,
+// the linear-free shift, which the likelihood gives (aligned.h). The aligned-spin charts are in single precision,
 // as their likelihood; the precessing chart is in double precision, as the density of IMRPhenomXPHM is in JAX (the
 // waveform and the spins in the frame of the orbital angular momentum need it).
 #pragma once
