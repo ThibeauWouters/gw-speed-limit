@@ -50,7 +50,10 @@ struct StageTables {
     float log_variance_sum;            // of the local basis
     const float4* edges;               // (3, places): the powers of f (two records, N_POWERS), and 1 / A_fid, the phase
                                        // of the fiducial, 2 pi f and the weight of the edge in the linear-free shift
-    const float4* bins;                // (n_detectors, 2, places): the summary data of the bin that starts at the edge
+    const float4* bins;                // (n_detectors, 2, places): the bin that starts at the edge, as the reference
+                                       // design has it: its part of <d | h> before the detector's factor is
+                                       // alpha r_b + beta r_b+1 (alpha, beta complex: the first record), its part of
+                                       // <h | h> U- |r_b|^2 + U+ |r_b+1|^2 + V Re(r_b conj(r_b+1)) (the second)
     const float4* weights;             // (n_detectors, nodes, places): B-splines j .. j + 3 at bin b, zero beyond
     const int4* ranges;                // (n_detectors, nodes): the bins [lo, hi) in which B-spline j does not vanish
     const float* precision;            // (n_detectors, 2, nodes, BAND): the prior's band in the local basis
@@ -93,7 +96,7 @@ inline bool stage_tables(const Tables& host, StageTablesHost& out) {
         const float* x = host.edges + 4 * from;
         float4* r = &d[out.edges];
         r[place] = make_float4(p[0], p[1], p[2], p[3]);
-        r[P + place] = make_float4(p[4], p[5], p[6], e < nb ? p[7] : 0.0f);
+        r[P + place] = make_float4(p[4], p[5], p[6], 0.0f);
         r[2 * P + place] = make_float4(e < ne ? x[1] : 0.0f, e < ne ? x[2] : 0.0f, (2.0f * PI) * x[0], e < ne ? x[3] : 0.0f);
         s.f_max = fmaxf(s.f_max, x[0]);
     }
@@ -101,9 +104,17 @@ inline bool stage_tables(const Tables& host, StageTablesHost& out) {
     for (int det = 0; det < nd; det++)
         for (int b = 0; b < nb; b++) {
             const int place = 32 * (b % s.epl) + b / s.epl;
+            // with r0 = (r_b + r_b+1) / 2 and r1 = (r_b+1 - r_b) / width, the bin's terms r0 A0 + r1 A1 and
+            // B0 |r0|^2 + 2 B1 Re(r0 conj(r1)) + B2 |r1|^2 (bin_terms) in the values at the edges
             const float* y = host.bins + 7 * ((size_t)det * host.n_bins + b);
-            d[out.bins + (size_t)(2 * det) * P + place] = make_float4(y[0], y[1], y[2], y[3]);
-            d[out.bins + (size_t)(2 * det + 1) * P + place] = make_float4(y[4], y[5], y[6], 0.0f);
+            const double iw = 1.0 / (double)host.widths[b], a0r = y[0], a0i = y[1], a1r = y[2], a1i = y[3];
+            const double B0 = y[4], B1 = y[5], B2 = y[6];
+            d[out.bins + (size_t)(2 * det) * P + place] =
+                make_float4((float)(0.5 * a0r - iw * a1r), (float)(0.5 * a0i - iw * a1i), (float)(0.5 * a0r + iw * a1r),
+                            (float)(0.5 * a0i + iw * a1i));
+            d[out.bins + (size_t)(2 * det + 1) * P + place] =
+                make_float4((float)(0.25 * B0 - iw * B1 + iw * iw * B2), (float)(0.25 * B0 + iw * B1 + iw * iw * B2),
+                            (float)(0.5 * B0 - 2.0 * iw * iw * B2), 0.0f);
         }
     out.weights = take(s.calibration ? (size_t)nd * n * P : 0);
     out.ranges = take(s.calibration ? (size_t)nd * n : 0);
@@ -167,6 +178,7 @@ struct Group {
     Response response[SLOTS][MAX_DETECTORS][2];
     // the edge stage's: z (Re, Im), <h | h>, and 1 if the point is inside the prior; the sums of the local basis
     float4 sums[SLOTS];
+    float4 factor[SLOTS][MAX_DETECTORS];     // the detectors' factors f (Re, Im) and |f|^2
     float4 local[SLOTS][MAX_DETECTORS][LOCAL_NODES][2];
     // the solve stage's
     BlockSums blocks[SLOTS][2 * MAX_DETECTORS];
@@ -347,10 +359,13 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         if (lane == 0) g.sums[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
+    // the set-up in registers, as the reference design unpacks it: the stores to the scratch below do not then make the
+    // compiler read it again
     const Waveform& wp = g.phase[slot];
     const Waveform& wa = g.amplitude[slot];
-    const MassPowers& m = g.powers[slot];
-    const bool merger_ringdown = !(s.f_max < wp.model.bbh.f2 && s.f_max < wa.model.bbh.f4);
+    const PhenomD bp = wp.model.bbh, ba = wa.model.bbh;
+    const MassPowers m = g.powers[slot];
+    const bool merger_ringdown = !(s.f_max < bp.f2 && s.f_max < ba.f4);
     float2* values = reinterpret_cast<float2*>(scratch);               // (places): the ratio and phase difference
     float4* bins = reinterpret_cast<float4*>(values + s.places);       // (at_once, places): the bins, in their order
     const float4* edge_a = s.edges;
@@ -360,10 +375,10 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
     for (int j = 0; j < s.epl; j++) {
         const int place = 32 * j + lane;
         const float4 a = edge_a[place], b = edge_b[place], e = edge_c[place];
-        const float p[N_POWERS] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
         float amplitude, phase;
+        const float p[N_POWERS] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
         if (wp.tidal) nrtidal_fast(wp.model, wa.model, m, p, &amplitude, &phase, merger_ringdown);
-        else phenomd_fast(wp.model.bbh, wa.model.bbh, m, p, &amplitude, &phase, merger_ringdown);
+        else phenomd_fast(bp, ba, m, p, &amplitude, &phase, merger_ringdown);
         const float dphi = phase - e.y;
         values[place] = make_float2(amplitude * t.inv_scale * e.x, dphi);
         sum += e.w * dphi;
@@ -385,7 +400,9 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         const float dt = (ex.t_c + r.delay) - t.detectors[13 * d + 12];
         const float f_re = r.f_plus * ex.plus * ex.inv_distance, f_im = -r.f_cross * ex.cos_iota * ex.inv_distance;
         const float f2 = f_re * f_re + f_im * f_im;
+        if (lane == 0) g.factor[slot][d] = make_float4(f_re, f_im, f2, 0.0f);
         const float4* y = s.bins + (size_t)(2 * d) * s.places;
+        float y_re = 0.0f, y_im = 0.0f, y_h = 0.0f;           // the detector's sums before its factor
         float lower_re, lower_im;
         edge_phasor(values[lane], edge_c[lane].z, dt, &lower_re, &lower_im);
         const float next_re = __shfl_down_sync(FULL_WARP, lower_re, 1), next_im = __shfl_down_sync(FULL_WARP, lower_im, 1);
@@ -393,17 +410,23 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
             const int place = 32 * j + lane;
             float upper_re = next_re, upper_im = next_im;
             if (j + 1 < s.epl) edge_phasor(values[place + 32], edge_c[place + 32].z, dt, &upper_re, &upper_im);
-            const float4 y0 = y[place], y1 = y[s.places + place];
-            const float yb[7] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z};
-            float o[3];
-            bin_terms(yb, edge_b[place].w, lower_re, lower_im, upper_re, upper_im, f_re, f_im, f2, o);
-            z_re += o[0];
-            z_im += o[1];
-            h += o[2];
-            if (s.calibration) bins[(s.at_once > 1 ? d * s.places : 0) + lane * s.epl + j] = make_float4(o[0], o[1], o[2], 0.0f);
+            const float4 ab = y[place], uv = y[s.places + place];
+            const float b_re = ab.x * lower_re - ab.y * lower_im + ab.z * upper_re - ab.w * upper_im;
+            const float b_im = ab.x * lower_im + ab.y * lower_re + ab.z * upper_im + ab.w * upper_re;
+            const float b_h = uv.x * (lower_re * lower_re + lower_im * lower_im)
+                            + uv.y * (upper_re * upper_re + upper_im * upper_im)
+                            + uv.z * (lower_re * upper_re + lower_im * upper_im);
+            y_re += b_re;
+            y_im += b_im;
+            y_h += b_h;
+            if (s.calibration)
+                bins[(s.at_once > 1 ? d * s.places : 0) + lane * s.epl + j] = make_float4(b_re, b_im, b_h, 0.0f);
             lower_re = upper_re;
             lower_im = upper_im;
         }
+        z_re += f_re * y_re - f_im * y_im;
+        z_im += f_re * y_im + f_im * y_re;
+        h += f2 * y_h;
         PART_MARK(5)
         if (s.calibration && s.at_once == 1) local_basis_sums(s, d, 1, bins, g.local[slot], lane);
         PART_MARK(6)
@@ -444,9 +467,12 @@ __device__ __forceinline__ void solve_stage(const Chart& c, const Tables& t, con
     if (s.calibration) {
         float xg[LOCAL_NODES], xv[LOCAL_NODES], xw[LOCAL_NODES];
         if (active)
+        {
+            const float4 f = g.factor[slot][blk / 2];
             g.blocks[slot][blk] = band_solve<LOCAL_NODES>(&g.local[slot][blk / 2][0][0].x,
                                                           s.precision + blk * LOCAL_NODES * BAND, blk & 1,
-                                                          i1_over_i0(az), z.x / az, z.y / az, xg, xv, xw);
+                                                          i1_over_i0(az), z.x / az, z.y / az, xg, xv, xw, f.x, f.y, f.z);
+        }
         __syncwarp();
         PART_MARK(7)
         MarginalTerms terms;

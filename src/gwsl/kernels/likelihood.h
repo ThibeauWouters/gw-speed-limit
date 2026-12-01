@@ -903,20 +903,22 @@ inline bool local_calibration(const Tables& t, LocalCalibration& out) {
 
 // The factorisation and the solves of one block (detector, amplitude or phase) of the marginal in the local basis, as
 // block_solve in the node basis: sums are the detector's LOCAL_SUMS sums of each B-spline, precision the block's band of
-// A^T Sigma^-1 A (N x BAND); xg, xv, xw receive D^-1 (g, v, w)
+// A^T Sigma^-1 A (N x BAND); xg, xv, xw receive D^-1 (g, v, w). The sums may be those of the bins before the detector's
+// factor f (f_re, f_im) and |f|^2 (f2), which then multiply them here.
 template <int N>
 GWSL_HD BlockSums band_solve(const float* sums, const float* precision, int part, float r, float u_re, float u_im,
-                             float* xg, float* xv, float* xw) {
+                             float* xg, float* xv, float* xw, float f_re = 1.0f, float f_im = 0.0f, float f2 = 1.0f) {
     float g[N], v[N], w[N], L[N][BAND], inv[N];    // L[j][k]: the element (j + k, j) of the factor
     GWSL_UNROLL
     for (int k = 0; k < N; k++) {
         const float* m = sums + LOCAL_SUMS * k;
-        float a_re = u_re * m[0] + u_im * m[1], a_im = u_re * m[1] - u_im * m[0];
+        const float z_re = f_re * m[0] - f_im * m[1], z_im = f_re * m[1] + f_im * m[0];
+        float a_re = u_re * z_re + u_im * z_im, a_im = u_re * z_im - u_im * z_re;
         w[k] = part == 0 ? a_re : a_im;
         v[k] = part == 0 ? a_im : -a_re;
-        g[k] = part == 0 ? r * a_re - m[2] : r * a_im;
+        g[k] = part == 0 ? r * a_re - f2 * m[2] : r * a_im;
         GWSL_UNROLL
-        for (int i = 0; i < BAND; i++) L[k][i] = m[4 + i] + precision[BAND * k + i];
+        for (int i = 0; i < BAND; i++) L[k][i] = f2 * m[4 + i] + precision[BAND * k + i];
     }
     BlockSums s = {0, 0, 0, 0, 0, 0, 0, 0, true};
     float prod = 1.0f;

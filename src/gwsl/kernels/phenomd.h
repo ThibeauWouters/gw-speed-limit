@@ -536,4 +536,5 @@ GWSL_HD void phenomd_fast(const PhenomD& w, const MassPowers& m, const float* p,
     phenomd_fast(w, w, m, p, amplitude, phase);
 }
 
+
 }  // namespace gwsl
