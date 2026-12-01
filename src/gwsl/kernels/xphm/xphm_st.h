@@ -46,6 +46,19 @@ GWSL_HD bool xphm_st_row(double m1, double m2, const double* chi1, const double*
     return !w->row.msa;
 }
 
+// The parts of xphm_st_modes apart (the GPU): the observer and the amplitude, and the final spin of the modes
+GWSL_HD void xphm_st_observer(double m1, double m2, const double* chi1, const double* chi2, double distance,
+                              double inclination, double phi_ref, double f_ref, XPHMST* w) {
+    const double total = m1 + m2;
+    w->w.m_sec = lal_m_sec(m1, m2);
+    w->w.amp0 = total * MRSUN * total * MTSUN / (distance * MPC);
+    w->w.mf_cut = twist_cut(m1 * m2 / (total * total), chi1[2], chi2[2], w->w.m_sec);
+    const JFrame frame = j_frame(m1, m2, chi1, chi2, phi_ref, inclination, f_ref, false);
+    harmonics(frame.theta_jn, w->w.observer.y);
+    w->w.observer.cos_2zeta = cos(2.0 * frame.zeta);
+    w->w.observer.sin_2zeta = sin(2.0 * frame.zeta);
+}
+
 // The modes and the observer of the SpinTaylor angles, which do not depend on the solve
 GWSL_HD void xphm_st_modes(double m1, double m2, const double* chi1, const double* chi2, double distance,
                            double inclination, double phi_ref, double f_ref, XPHMST* w) {
@@ -60,12 +73,12 @@ GWSL_HD void xphm_st_modes(double m1, double m2, const double* chi1, const doubl
     modes_setup(m1, m2, chi1[2], chi2[2], f_ref, FinalSpin{w->row.final_spin, w->row.final_spin}, &w->w.modes);
 }
 
-// After the solve of both sides (r; ignored where the row has no solve): the status, and the end of the inspiral angles,
-// the MRD continuation and the table of gamma, or the set-up of the MSA angles (which replaces the modes). Returns
-// VALID, FULL (the slots are too small) or FAILED (a step of the solve became too small; no waveform).
-GWSL_HD int xphm_st_finish(double m1, double m2, const double* chi1, const double* chi2, double distance,
-                           double inclination, double phi_ref, double f_ref, const SideResult* r,
-                           const NodeSlots& slots, XPHMST* w) {
+// After the solve of both sides (r; ignored where the row has no solve): the status in the head, and w->msa where LAL
+// falls back to the MSA angles (whose set-up, xphm_setup with final spin mod 2, replaces the modes). Returns VALID, FULL
+// (the slots are too small) or FAILED (a step of the solve became too small; no waveform); with VALID and not w->msa the
+// table is to be made (spintaylor_table).
+GWSL_HD int xphm_st_status(double m1, double m2, const double* chi1, const double* chi2, double distance,
+                           double inclination, double phi_ref, double f_ref, const SideResult* r, XPHMST* w) {
     SpinTaylorHead& h = w->head;
     h = SpinTaylorHead{};
     h.status = NO_SOLVE;
@@ -79,10 +92,18 @@ GWSL_HD int xphm_st_finish(double m1, double m2, const double* chi1, const doubl
         h.u_ref = r[1].u_ref;
     }
     w->msa = h.status == NO_SOLVE;
-    if (w->msa) {
-        xphm_setup(m1, m2, chi1, chi2, distance, inclination, phi_ref, f_ref, &w->w, 2);
-        return VALID;
-    }
+    return VALID;
+}
+
+// xphm_st_status, then the set-up of the MSA angles or the end of the inspiral angles, the MRD continuation and the table
+// of gamma
+GWSL_HD int xphm_st_finish(double m1, double m2, const double* chi1, const double* chi2, double distance,
+                           double inclination, double phi_ref, double f_ref, const SideResult* r,
+                           const NodeSlots& slots, XPHMST* w) {
+    const int status = xphm_st_status(m1, m2, chi1, chi2, distance, inclination, phi_ref, f_ref, r, w);
+    if (status == VALID && w->msa) xphm_setup(m1, m2, chi1, chi2, distance, inclination, phi_ref, f_ref, &w->w, 2);
+    if (status != VALID || w->msa) return status;
+    SpinTaylorHead& h = w->head;
     spintaylor_table(w->row, slots, &h);
     w->nodes = nodes_of(slots, h.count[0], h.count[1], h.u_ref);
     return VALID;

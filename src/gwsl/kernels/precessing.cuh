@@ -4,7 +4,8 @@
 //   precessing_front   a thread a row: the chart, the prior, the linear-free shift and the point, the detectors'
 //                      response, and the set-up of the waveform (with the SpinTaylor angles: the row of the solve)
 //   precessing_solve   a thread a (row, side): the solve of one side of the SpinTaylor equations
-//   precessing_modes   a thread a row, on a side stream beside the solve: the modes and the observer
+//   precessing_fits    a warp a row, on a side stream beside the solve: the fit record of the modes, and the observer
+//   precessing_modes   a thread a (row, part of the modes), on the side stream
 //   precessing_finish  a thread a row: the status of the solve, the end of the inspiral angles, the MRD continuation
 //                      and the table of gamma, or LAL's fallback to the MSA angles
 //   precessing_resolve a thread a row whose solve filled its slots: the set-up again with slots of MAX_CAPACITY nodes
@@ -39,6 +40,10 @@ constexpr int ACC_THREADS = 128, ITEM_THREADS = 64, ITEM_GRID = 16;   // ITEM_GR
 struct PrecessingRows {
     xphm::XPHMST* waveform;           // (max_rows,)
     PrecessingPoint* point;           // (max_rows,)
+    double* fits;                     // (max_rows, fits::FIT_COUNT): the fit record of the modes
+    double* tau;                      // (max_rows,): the time of the chart, before the linear-free shift
+    float* shift_of;                  // (max_rows, 4): what the shift needs (precessing_point_unshifted)
+    int* outside;                     // (max_rows,): the shifted times leave the prior
     xphm::SideResult* sides;          // (max_rows, 2): the solve of each side
     xphm::Row32* row32;               // (max_rows,): what the edges need of a row in mixed precision
     xphm::MassPowers* mass;           // (max_rows,)
@@ -79,7 +84,9 @@ GWSL_HD size_t precessing_pool_nodes(const PrecessingTables& t) {
 // The bytes of the memory of max_rows rows, and its layout from a base (aligned to 16 bytes)
 inline size_t precessing_rows_bytes(const PrecessingTables& t, int max_rows) {
     auto up = [](size_t b) { return (b + 15) / 16 * 16; };
-    return up(sizeof(xphm::XPHMST) * max_rows) + up(sizeof(PrecessingPoint) * max_rows)
+    return up(sizeof(xphm::XPHMST) * max_rows) + up(sizeof(PrecessingPoint) * max_rows) + up(sizeof(double) * max_rows)
+         + up(sizeof(double) * xphm::fits::FIT_COUNT * max_rows)
+         + up(sizeof(float) * 4 * max_rows) + up(sizeof(int) * max_rows)
          + up(sizeof(xphm::SideResult) * 2 * max_rows) + up(sizeof(xphm::Row32) * max_rows)
          + up(sizeof(xphm::MassPowers) * max_rows) + up(sizeof(PrecessingExtrinsic) * max_rows)
          + up(sizeof(double) * max_rows) + up(sizeof(int) * max_rows)
@@ -101,6 +108,14 @@ inline PrecessingRows precessing_rows(const PrecessingTables& t, int max_rows, v
     p += up(sizeof(xphm::XPHMST) * max_rows);
     r.point = reinterpret_cast<PrecessingPoint*>(p);
     p += up(sizeof(PrecessingPoint) * max_rows);
+    r.fits = reinterpret_cast<double*>(p);
+    p += up(sizeof(double) * xphm::fits::FIT_COUNT * max_rows);
+    r.tau = reinterpret_cast<double*>(p);
+    p += up(sizeof(double) * max_rows);
+    r.shift_of = reinterpret_cast<float*>(p);
+    p += up(sizeof(float) * 4 * max_rows);
+    r.outside = reinterpret_cast<int*>(p);
+    p += up(sizeof(int) * max_rows);
     r.sides = reinterpret_cast<xphm::SideResult*>(p);
     p += up(sizeof(xphm::SideResult) * 2 * max_rows);
     r.row32 = reinterpret_cast<xphm::Row32*>(p);
@@ -157,10 +172,11 @@ GWSL_HD void finish_row(const PrecessingRows& r, int j) {
 
 // valid: 1 for a row with a waveform, 2 for one whose solve filled its slots, 0 for one without a waveform; between
 // the front and the finish, 3 for a row to solve and 4 for one with LAL's fallback to the MSA angles
-enum { ROW_NONE = 0, ROW_VALID = 1, ROW_FULL = 2, ROW_SOLVE = 3, ROW_MSA = 4 };
+enum { ROW_NONE = 0, ROW_VALID = 1, ROW_FULL = 2, ROW_SOLVE = 3, ROW_MSA = 4, ROW_FALLBACK = 5 };
 
 // The status of a row at its end: valid, the tally of the rows that filled their slots, and no density for the others
 GWSL_HD void end_row(const PrecessingRows& r, int j, int status, const int* index, float* out) {
+    if (status == xphm::VALID && r.outside[j]) status = xphm::FAILED;   // the shifted times left the prior
     r.valid[j] = status == xphm::VALID ? ROW_VALID : (status == xphm::FULL ? ROW_FULL : ROW_NONE);
     if (status == xphm::VALID) finish_row(r, j);
 #ifdef __CUDA_ARCH__
@@ -169,6 +185,7 @@ GWSL_HD void end_row(const PrecessingRows& r, int j, int status, const int* inde
     if (status != xphm::VALID && status != xphm::FULL) out[index[j]] = -INFINITY;
 }
 
+template <bool SPINTAYLOR>
 __global__ void precessing_front(Chart c, PrecessingTables t, PrecessingRows r, const float* rows, const int* count,
                                  const int* index, int d, float* out) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -177,12 +194,19 @@ __global__ void precessing_front(Chart c, PrecessingTables t, PrecessingRows r, 
     for (int i = 0; i < d; i++) u[i] = rows[(size_t)j * d + i];
     PrecessingPoint& p = r.point[j];
     double log_prior;
-    const bool inside = precessing_point(c, t, u, &p, &log_prior);
-    r.log_prior[j] = log_prior;
-    if (!inside) return end_row(r, j, xphm::FAILED, index, out);
-    precessing_extrinsic(t, p, &r.extrinsic[j]);
+    r.outside[j] = 0;
+    if (SPINTAYLOR) {   // the shift and the response on the side stream (precessing_shift_rows), beside the solve
+        const bool inside = precessing_point_unshifted(c, t, u, &p, &log_prior, &r.tau[j], r.shift_of + 4 * j);
+        r.log_prior[j] = log_prior;
+        if (!inside) return end_row(r, j, xphm::FAILED, index, out);
+    } else {
+        const bool inside = precessing_point(c, t, u, &p, &log_prior);
+        r.log_prior[j] = log_prior;
+        if (!inside) return end_row(r, j, xphm::FAILED, index, out);
+        precessing_extrinsic(t, p, &r.extrinsic[j]);
+    }
     xphm::XPHMST& w = r.waveform[j];
-    if (t.waveform != XPHM_SPINTAYLOR) {
+    if (!SPINTAYLOR) {
         xphm::xphm_setup(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &w.w);
         w.msa = true;
         return end_row(r, j, xphm::VALID, index, out);
@@ -192,27 +216,142 @@ __global__ void precessing_front(Chart c, PrecessingTables t, PrecessingRows r, 
 }
 
 // A thread a (row, side), the lanes of a block with one side (blockIdx.y), and the right-hand side of the equations in
-// single precision, as the reference design's solve (XPHM_SOLVE_F32, XPHM_SOLVE_SIDE)
+// single precision, as the reference design's solve (XPHM_SOLVE_F32, XPHM_SOLVE_SIDE). (Its XPHM_SOLVE_OWN, 4 of 8 warps
+// of a block solving with their stages in shared memory, was slower here: 844 against 692 us a tick on the RTX 4500.)
 __global__ void precessing_solve(PrecessingTables t, PrecessingRows r, const int* count) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x, side = blockIdx.y;
     if (j >= *count || r.valid[j] != ROW_SOLVE) return;
     r.sides[2 * j + side] = xphm::solve_side<float>(r.waveform[j].row, side, t.spintaylor.tol, row_slots(t, r, j));
 }
 
-__global__ void precessing_modes(PrecessingTables t, PrecessingRows r, const int* count) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= *count || r.valid[j] != ROW_SOLVE) return;
-    const PrecessingPoint& p = r.point[j];
-    xphm::xphm_st_modes(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &r.waveform[j]);
-}
-
-__global__ void precessing_finish(PrecessingTables t, PrecessingRows r, const int* count, const int* index, float* out) {
+// The linear-free shift, t_c with it and the response of each row to solve (the reference design's shift and response
+// kernels on its second side stream, XPHM_SIDE2), a thread a row
+__global__ void precessing_shift_rows(Chart c, PrecessingTables t, PrecessingRows r, const int* count) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= *count || (r.valid[j] != ROW_SOLVE && r.valid[j] != ROW_MSA)) return;
+    PrecessingPoint& p = r.point[j];
+    if (!precessing_point_shift(c, t, r.shift_of + 4 * j, r.tau[j], &p)) {
+        r.outside[j] = 1;
+        return;
+    }
+    precessing_extrinsic(t, p, &r.extrinsic[j]);
+}
+
+// The modes of each row to solve beside the solve, in two launches as the reference design's fits and modes kernels: a
+// warp a row for the fit record (its lanes the plain items, then the remnant) and the observer, then a thread a (row,
+// part of the modes)
+constexpr int FIT_WARPS = 4, MODE_PARTS = 5;
+
+__global__ void __launch_bounds__(32 * FIT_WARPS) precessing_fits(PrecessingTables t, PrecessingRows r, const int* count) {
+    const int lane = threadIdx.x & 31, j = blockIdx.x * FIT_WARPS + (threadIdx.x >> 5);
+    if (j >= *count || r.valid[j] != ROW_SOLVE) return;
     const PrecessingPoint& p = r.point[j];
-    const int status = xphm::xphm_st_finish(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, r.sides + 2 * j,
-                                            row_slots(t, r, j), &r.waveform[j]);
-    end_row(r, j, status, index, out);
+    const xphm::fits::Base b = xphm::base_of(p.m_1, p.m_2, p.chi_1[2], p.chi_2[2]);
+    double* F = r.fits + (size_t)j * xphm::fits::FIT_COUNT;
+    for (int item = lane; item < xphm::fits::N_PLAIN; item += 32) xphm::fits::plain_item(item, b, F);
+    if (lane == 0) {
+        const double fs = r.waveform[j].row.final_spin;
+        xphm::fit_record_tail(b, xphm::FinalSpin{fs, fs}, F);
+    } else if (lane == 1) {
+        xphm::xphm_st_observer(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &r.waveform[j]);
+    }
+}
+
+__global__ void precessing_modes(PrecessingTables t, PrecessingRows r, const int* count) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int j = (int)(i / MODE_PARTS), part = (int)(i % MODE_PARTS);
+    if (j >= *count || r.valid[j] != ROW_SOLVE) return;
+    const PrecessingPoint& p = r.point[j];
+    xphm::modes_part(p.m_1, p.m_2, p.chi_1[2], p.chi_2[2], t.f_ref, r.fits + (size_t)j * xphm::fits::FIT_COUNT, part,
+                     &r.waveform[j].w.modes);
+}
+
+// The status of the solve and the end of the inspiral angles, the MRD continuation and the table of gamma of each row (the
+// reference design's table_kernel): a block of TABLE_THREADS a row, in stages, each giving its parts to different threads
+// (spintaylor_table's steps, in its order):
+//   1. the TAIL time samples of the tail
+//   2. the spline of the tail, LAL's f_max, the grid of the table
+//   3. the alpha coefficients; the beta coefficients; the points of the nodes of the tail
+//   4. the 5 values of each cell of the table; the nodes of the tail
+//   5. the sums of the table; F at the switch frequency and at the reference
+constexpr int TABLE_THREADS = 32;
+
+__global__ void __launch_bounds__(TABLE_THREADS) precessing_finish(PrecessingTables t, PrecessingRows r, const int* count,
+                                                                   const int* index, float* out) {
+    using namespace xphm;
+    __shared__ int status;
+    __shared__ TailSample sample[TAIL];
+    __shared__ TailSpline spline;
+    __shared__ double point[TAIL_POINTS][4];
+    __shared__ double value[TABLE + 1][5];
+    const int j = blockIdx.x, k = threadIdx.x;
+    if (j >= *count || (r.valid[j] != ROW_SOLVE && r.valid[j] != ROW_MSA)) return;
+    XPHMST& w = r.waveform[j];
+    const NodeSlots slots = row_slots(t, r, j);
+    if (k == 0) {
+        const PrecessingPoint& p = r.point[j];
+        status = xphm_st_status(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, r.sides + 2 * j, &w);
+    }
+    __syncthreads();
+    if (status != VALID || w.msa) {         // LAL's fallback: the MSA angles are set up by precessing_msa
+        if (k == 0) {
+            if (status == VALID) r.valid[j] = ROW_FALLBACK;
+            else end_row(r, j, status, index, out);
+        }
+        return;
+    }
+    const SpinTaylorRow& row = w.row;
+    SpinTaylorHead& h = w.head;
+    Nodes n = nodes_of(slots, h.count[0], h.count[1], h.u_ref);
+    if (k < TAIL) sample[k] = tail_sample(row, h, n, slots, k);
+    __syncthreads();
+    if (k == 0) tail_spline(row, sample, &spline, &h);
+    __syncthreads();
+    if (k == 0) mrd_alpha(spline, n, &h);
+    if (k == 1) mrd_beta(row, spline, n, &h);
+    for (int e = k - 2; k >= 2 && e < TAIL_POINTS; e += TABLE_THREADS - 2) tail_point(spline, e, point[e]);
+    __syncthreads();
+    // the values of the table: the integrand at the nodes, and the Gauss-Legendre terms of each cell
+    constexpr double gx[4] = {-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526};
+    constexpr double gw[4] = {0.3478548451374538, 0.6521451548625461, 0.6521451548625461, 0.3478548451374538};
+    for (int e = k; e < 5 * (TABLE + 1); e += TABLE_THREADS) {
+        const int i = e / 5, c = e % 5;
+        double v = 0.0;
+        if (c == 0) v = mrd_integrand(h, row.kappa, h.q0 + i * h.step);
+        else if (i < TABLE)
+            v = 0.5 * h.step * gw[c - 1] * mrd_integrand(h, row.kappa, h.q0 + (i + 0.5 + 0.5 * gx[c - 1]) * h.step);
+        value[i][c] = v;
+    }
+    if (k >= TABLE_THREADS - TAIL_NODES) {      // the nodes of the tail, after the nodes of side 1 below its first sample
+        const int q = k - (TABLE_THREADS - TAIL_NODES);
+        const double hu = spline.u[q + 1] - spline.u[q];
+        slots.u[1][spline.first + q] = spline.u[q];
+        fit_node(point + 4 * q, hu, slots.c[1] + (long)(spline.first + q) * NODE);
+    }
+    __syncthreads();
+    if (k == 0) {
+        h.count[1] = spline.first + TAIL_NODES;
+        n = nodes_of(slots, h.count[0], h.count[1], h.u_ref);
+        double sum = 0.0;
+        for (int i = 0; i <= TABLE; ++i) {
+            h.table[i] = sum;
+            h.table[TABLE + 1 + i] = value[i][0];
+            if (i == TABLE) break;
+            sum += (value[i][1] + value[i][2]) + (value[i][3] + value[i][4]);
+        }
+        spintaylor_ends(row, n, &h);
+        w.nodes = n;
+        end_row(r, j, VALID, index, out);
+    }
+}
+
+// The MSA angles of the rows with LAL's fallback (precessing_finish), a thread a row
+__global__ void precessing_msa(PrecessingTables t, PrecessingRows r, const int* count, const int* index, float* out) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= *count || r.valid[j] != ROW_FALLBACK) return;
+    const PrecessingPoint& p = r.point[j];
+    xphm::xphm_setup(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &r.waveform[j].w, 2);
+    end_row(r, j, xphm::VALID, index, out);
 }
 
 __global__ void precessing_resolve(Chart c, PrecessingTables t, PrecessingRows r, const float* rows, const int* count,
@@ -241,11 +380,19 @@ __global__ void precessing_resolve(Chart c, PrecessingTables t, PrecessingRows r
 // design's copr32_kernel): hl (rows, n_edges, COPR_STRIDE) float pairs, five modes and a pad
 constexpr int COPR_THREADS = 96, EDGE_THREADS = 160, COPR_STRIDE = 6;
 
-__global__ void __launch_bounds__(COPR_THREADS) copr32_kernel(PrecessingTables t, PrecessingRows r, const int* count) {
+// which: COPR_ALL (the rows with a waveform), COPR_SOLVE (on the side stream beside the solve: the rows to solve, whose
+// modes do not depend on it), COPR_MSA (after the finish: the rows that took LAL's fallback to the MSA angles, whose
+// modes it set up again)
+enum { COPR_ALL, COPR_SOLVE, COPR_MSA };
+
+__global__ void __launch_bounds__(COPR_THREADS) copr32_kernel(PrecessingTables t, PrecessingRows r, const int* count,
+                                                              int which) {
     __shared__ xphm::Modes modes;
     __shared__ xphm::ModesT<float> modes32;     // the single-precision copy, as the reference design's
     const int j = blockIdx.x;
-    if (j >= *count || r.valid[j] != ROW_VALID) return;
+    if (j >= *count) return;
+    const int v = r.valid[j];
+    if (which == COPR_SOLVE ? v != ROW_SOLVE : (v != ROW_VALID || (which == COPR_MSA && !r.waveform[j].msa))) return;
     const xphm::XPHM& w = r.waveform[j].w;
     {
         const double* src = reinterpret_cast<const double*>(&w.modes);
@@ -258,7 +405,7 @@ __global__ void __launch_bounds__(COPR_THREADS) copr32_kernel(PrecessingTables t
         }
     }
     __syncthreads();
-    const xphm::MassPowers mass = r.mass[j];
+    const xphm::MassPowers mass = which == COPR_SOLVE ? xphm::mass_powers(w.m_sec) : r.mass[j];
     const double amp0 = w.amp0, mf_cut = w.mf_cut;
     for (int e = threadIdx.x; e < t.n_edges; e += blockDim.x) {
         xphm::Cf hl[COPR_STRIDE] = {};
@@ -558,23 +705,32 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
                                      const int* count, const int* index, int max_rows, int d, float* out,
                                      int item_blocks, const AcctTables& at) {
     const unsigned blocks = (max_rows + 63) / 64;
-    precessing_front<<<blocks, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
+    if (t.waveform == XPHM_SPINTAYLOR) precessing_front<true><<<blocks, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
+    else precessing_front<false><<<blocks, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
     if (t.waveform == XPHM_SPINTAYLOR) {
         if (ps.side) {
-            cudaEventRecord(ps.fork, stream);             // the modes beside the solve
+            cudaEventRecord(ps.fork, stream);             // the shift, the modes and their values at the edges beside the solve
             cudaStreamWaitEvent(ps.side, ps.fork, 0);
-            precessing_modes<<<blocks, 64, 0, ps.side>>>(t, r, count);
+            precessing_shift_rows<<<blocks, 64, 0, ps.side>>>(c, t, r, count);
+            precessing_fits<<<(max_rows + FIT_WARPS - 1) / FIT_WARPS, 32 * FIT_WARPS, 0, ps.side>>>(t, r, count);
+            precessing_modes<<<(unsigned)(((long)max_rows * MODE_PARTS + 63) / 64), 64, 0, ps.side>>>(t, r, count);
+            copr32_kernel<<<max_rows, COPR_THREADS, 0, ps.side>>>(t, r, count, COPR_SOLVE);
             cudaEventRecord(ps.join, ps.side);
         } else {
-            precessing_modes<<<blocks, 64, 0, stream>>>(t, r, count);
+            precessing_shift_rows<<<blocks, 64, 0, stream>>>(c, t, r, count);
+            precessing_fits<<<(max_rows + FIT_WARPS - 1) / FIT_WARPS, 32 * FIT_WARPS, 0, stream>>>(t, r, count);
+            precessing_modes<<<(unsigned)(((long)max_rows * MODE_PARTS + 63) / 64), 64, 0, stream>>>(t, r, count);
         }
         precessing_solve<<<dim3(blocks, 2), 64, 0, stream>>>(t, r, count);
         if (ps.side) cudaStreamWaitEvent(stream, ps.join, 0);
-        precessing_finish<<<blocks, 64, 0, stream>>>(t, r, count, index, out);
+        precessing_finish<<<max_rows, TABLE_THREADS, 0, stream>>>(t, r, count, index, out);
+        precessing_msa<<<blocks, 64, 0, stream>>>(t, r, count, index, out);
         cudaMemsetAsync(r.pool_next, 0, sizeof(int), stream);
         precessing_resolve<<<(max_rows + 63) / 64, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
     }
-    copr32_kernel<<<max_rows, COPR_THREADS, 0, stream>>>(t, r, count);
+    // the rows of the MSA waveform, or of the MSA fallback (their modes are set up in the finish), or all
+    copr32_kernel<<<max_rows, COPR_THREADS, 0, stream>>>(t, r, count,
+                                                        t.waveform == XPHM_SPINTAYLOR && ps.side ? COPR_MSA : COPR_ALL);
     edge32_kernel<<<max_rows, EDGE_THREADS, sizeof(double) * 2 * PRECESSING_CAPACITY, stream>>>(t, r, count);
     const int n_int = t.n_nodes > 0 ? t.n_nodes - 1 : 0;
     const size_t acc_bytes = sizeof(float) * ((size_t)t.n_bins * N_HARMONICS + (size_t)n_int * N_MOMENTS);

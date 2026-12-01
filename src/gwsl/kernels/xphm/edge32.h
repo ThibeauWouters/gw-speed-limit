@@ -408,40 +408,41 @@ GWSL_HD void twist_pair(Cf star, Cf minus, bool odd, Cf* hp, Cf* hc) {
     *hc = {si - minus.im, minus.re - sr};
 }
 
-// The twist (hp, hc) of the modes of group mp (k: the modes, 1 or 2 of them) from its angles; q0, q1, q2 of the row
-GWSL_HD int twist32(const Row32& c, const Ang32& a, int mp, Cf* hp, Cf* hc, int* k) {
+// The twist (hp, hc) of the modes of group mp from its angles (q0, q1, q2 of the row), each given to put(k, hp, hc)
+template <class Put>
+GWSL_HD void twist32(const Row32& c, const Ang32& a, int mp, Put put) {
     const float zr = a.z.re, zi = a.z.im;
     const float tp = c.q0 * a.c2, tq = c.q1 * a.s2, tr = 2.f * c.q2 * a.cs, tp2 = c.q0 * a.s2, tq2 = c.q1 * a.c2;
     const Cf A = {(tp + tq) * zr + tr, (tp - tq) * zi}, B = {(tp2 + tq2) * zr - tr, (tp2 - tq2) * zi};    // u1^2, u2^2
+    Cf hp, hc;
     if (mp == 1) {
         const Cf C = {(c.q1 - c.q0) * a.cs * zr + c.q2 * (a.c2 - a.s2), -a.cs * zi};                        // u1 u2
         const Cf st = cmul(A, C), mi = cmul(C, B);
-        twist_pair({TW21 * st.re, TW21 * st.im}, {TW21 * mi.re, -TW21 * mi.im}, false, &hp[0], &hc[0]);
-        k[0] = 0;
-        return 1;
+        twist_pair({TW21 * st.re, TW21 * st.im}, {TW21 * mi.re, -TW21 * mi.im}, false, &hp, &hc);
+        put(0, hp, hc);
+        return;
     }
     const Cf A2 = cmul(A, A), B2 = cmul(B, B);      // u1^4; u2^4 (the second sum has its conjugate)
     if (mp == 2) {
-        twist_pair({TW22 * A2.re, TW22 * A2.im}, {TW22 * B2.re, -TW22 * B2.im}, false, &hp[0], &hc[0]);
+        twist_pair({TW22 * A2.re, TW22 * A2.im}, {TW22 * B2.re, -TW22 * B2.im}, false, &hp, &hc);
+        put(1, hp, hc);
         const float n1 = tp + tq + tr * zr, n2 = 1.f - n1;                                                  // |u1|^2, |u2|^2
         const float ws = TW32 * n1 - TW325 * n2, wm = TW325 * n1 - TW32 * n2;
-        twist_pair({ws * A2.re, ws * A2.im}, {wm * B2.re, -wm * B2.im}, true, &hp[1], &hc[1]);
-        k[0] = 1;
-        k[1] = 2;
-        return 2;
+        twist_pair({ws * A2.re, ws * A2.im}, {wm * B2.re, -wm * B2.im}, true, &hp, &hc);
+        put(2, hp, hc);
+        return;
     }
     const Cf H = {(c.q1 - c.q0) * a.cs + c.q2 * (a.c2 - a.s2) * zr, c.q2 * zi};                            // u1 conj(u2)
     const Cf B2c = {B2.re, -B2.im};
     if (mp == 3) {
         const Cf st = cmul(A2, H), mi = cmul(B2c, H);
-        twist_pair({-TW33 * st.re, -TW33 * st.im}, {TW33 * mi.re, TW33 * mi.im}, true, &hp[0], &hc[0]);
-        k[0] = 3;
-        return 1;
+        twist_pair({-TW33 * st.re, -TW33 * st.im}, {TW33 * mi.re, TW33 * mi.im}, true, &hp, &hc);
+        put(3, hp, hc);
+        return;
     }
     const Cf H2 = cmul(H, H), st = cmul(A2, H2), mi = cmul(B2c, H2);
-    twist_pair({TW44 * st.re, TW44 * st.im}, {TW44 * mi.re, TW44 * mi.im}, false, &hp[0], &hc[0]);
-    k[0] = 4;
-    return 1;
+    twist_pair({TW44 * st.re, TW44 * st.im}, {TW44 * mi.re, TW44 * mi.im}, false, &hp, &hc);
+    put(4, hp, hc);
 }
 
 }  // namespace xphm

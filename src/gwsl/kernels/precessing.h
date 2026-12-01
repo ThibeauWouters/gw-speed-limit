@@ -255,27 +255,29 @@ GWSL_HD void precessing_twist32(const PrecessingTables& t, const xphm::SpinTaylo
         return;
     }
     Cf rot[MAX_DETECTORS];
-    for (int d = 0; d < t.n_detectors; d++) rot[d] = xphm::phasor32(-f * x.dt[d]);
+#pragma unroll
+    for (int d = 0; d < MAX_DETECTORS; d++)
+        if (d < t.n_detectors) rot[d] = xphm::phasor32(-f * x.dt[d]);
+    auto put = [&](int k, Cf hp, Cf hc, const xphm::Ang32& a) {
+        const Cf he = xphm::cmul(hl[k], a.e);
+#pragma unroll
+        for (int d = 0; d < MAX_DETECTORS; d++) {
+            if (d >= t.n_detectors) break;
+            const Cf C = {fp[d] * hp.re + fx[d] * hc.re, fp[d] * hp.im + fx[d] * hc.im};
+            const float* wc = t.weights32 + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e);
+            const Cf v = xphm::cmul(xphm::cmul(he, C), xphm::cmul(Cf{wc[0], wc[1]}, rot[d]));
+            out(d, k)[0] = v.re;
+            out(d, k)[1] = v.im;
+        }
+    };
     // (2 pi / m')^(-1/3): u at the angle frequency 2 Mf / m' from (Mf)^(-1/3)
     constexpr double scale[4] = {0.5419260701392891, 0.6827840632552957, 0.781592641796772, 0.8602540138280996};
+#pragma unroll 1
     for (int mp = 1; mp <= 4; ++mp) {
         const xphm::Ang32 a = msa ? xphm::msa_angles32(*msa, q.mf, mp)
                                   : xphm::angles32(head, nodes, c, q.mf * (2.0 / mp), scale[mp - 1] * q.it,
                                                    q.inv * (0.5 * mp), mp);
-        Cf hp[2], hc[2];
-        int ks[2];
-        const int n = xphm::twist32(c, a, mp, hp, hc, ks);
-        for (int i = 0; i < n; ++i) {
-            const int k = ks[i];
-            const Cf he = xphm::cmul(hl[k], a.e);
-            for (int d = 0; d < t.n_detectors; d++) {
-                const Cf C = {fp[d] * hp[i].re + fx[d] * hc[i].re, fp[d] * hp[i].im + fx[d] * hc[i].im};
-                const float* wc = t.weights32 + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e);
-                const Cf v = xphm::cmul(xphm::cmul(he, C), xphm::cmul(Cf{wc[0], wc[1]}, rot[d]));
-                out(d, k)[0] = v.re;
-                out(d, k)[1] = v.im;
-            }
-        }
+        xphm::twist32(c, a, mp, [&](int k, Cf hp, Cf hc) { put(k, hp, hc, a); });
     }
 }
 

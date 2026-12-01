@@ -741,10 +741,26 @@ GWSL_HD double cos_beta_mrd(const SpinTaylorHead& h, double kappa, double mf, do
     return cos(exp(-mf * kappa) * i1 * i1 * (h.beta[0] + i1 * (h.beta[1] + i1 * h.beta[2])) + h.beta[3]);
 }
 
-// The integrand of the MRD part of gamma in q = 1 / Mf^2: cos(beta) d alpha / d q (alpha_MRD is a quadratic in q)
+// The integrand of the MRD part of gamma in q = 1 / Mf^2: cos(beta) d alpha / d q (alpha_MRD is a quadratic in q). On the
+// GPU cos(beta_MRD) is single precision, as the reference design makes it (XPHM_TABLE32: the square root, exp and cos were
+// most of its table's double-precision work): beta is a small term plus 0 or pi, so the cosine of the small term, with the
+// sign. The table's values then differ by single-precision rounding.
 GWSL_HD double mrd_integrand(const SpinTaylorHead& h, double kappa, double q) {
+#ifdef __CUDA_ARCH__
+    double cb;
+    if (h.flat) {
+        cb = h.cos_sign;
+    } else {
+        const float i1 = sqrtf((float)q), mf = 1.0f / i1;
+        const float c = cosf(expf(-mf * (float)kappa) * i1 * i1
+                             * ((float)h.beta[0] + i1 * ((float)h.beta[1] + i1 * (float)h.beta[2])));
+        cb = (double)(h.beta[3] != 0.0 ? -c : c);
+    }
+    return -cb * (2.0 * h.alpha[1] * q + h.alpha[2]);
+#else
     const double i1 = sqrt(q);
     return -cos_beta_mrd(h, kappa, 1.0 / i1, i1) * (2.0 * h.alpha[1] * q + h.alpha[2]);
+#endif
 }
 
 // The MRD integral of the table at q, by the cubic Hermite interpolation of its cell
@@ -1035,6 +1051,20 @@ GWSL_HD void fit_node(const double (*f)[4], double hu, double* n) {
     }
 }
 
+// F at the switch frequency and at the reference, from the nodes (a reference above the switch frequency: from the
+// table)
+GWSL_HD void spintaylor_ends(const SpinTaylorRow& row, const Nodes& n, SpinTaylorHead* h) {
+    const Point p = node_point_mf(n, h->f_switch);
+    h->F_switch = p.g - p.s * atan2(p.l[1], p.l[0]);
+    const double mf = row.mf_ref + row.shift;
+    if (mf > h->f_switch) {
+        h->F_ref = h->F_switch - mrd_integral(*h, 1.0 / (mf * mf));
+    } else {
+        const Point r = node_point_mf(n, mf);
+        h->F_ref = r.g - r.s * atan2(r.l[1], r.l[0]);
+    }
+}
+
 // The end of the inspiral angles, the MRD continuation and the table of gamma of a source after its solve; h has
 // the status, the counts of the nodes, u_ref, u_end and t_end of the solve
 GWSL_HD void spintaylor_table(const SpinTaylorRow& row, const NodeSlots& slots, SpinTaylorHead* h) {
@@ -1068,19 +1098,7 @@ GWSL_HD void spintaylor_table(const SpinTaylorRow& row, const NodeSlots& slots, 
             cell[r] = 0.5 * h->step * gw[r] * mrd_integrand(*h, row.kappa, h->q0 + (i + 0.5 + 0.5 * gx[r]) * h->step);
         sum += (cell[0] + cell[1]) + (cell[2] + cell[3]);
     }
-    // F at the switch frequency and at the reference, from the nodes (a reference above the switch frequency: from
-    // the table)
-    {
-        const Point p = node_point_mf(n, h->f_switch);
-        h->F_switch = p.g - p.s * atan2(p.l[1], p.l[0]);
-        const double mf = row.mf_ref + row.shift;
-        if (mf > h->f_switch) {
-            h->F_ref = h->F_switch - mrd_integral(*h, 1.0 / (mf * mf));
-        } else {
-            const Point r = node_point_mf(n, mf);
-            h->F_ref = r.g - r.s * atan2(r.l[1], r.l[0]);
-        }
-    }
+    spintaylor_ends(row, n, h);
 }
 
 // alpha, cos(beta) and epsilon at the angle frequency mf (the Mf of a mode with m' times 2 / m')

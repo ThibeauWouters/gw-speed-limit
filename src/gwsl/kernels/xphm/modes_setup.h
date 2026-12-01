@@ -131,8 +131,15 @@ struct FinalSpin {
 };
 
 // The record of the fit values of a source (fits.h): the plain fits, then the remnant and the quasi-normal modes
+// The values of the record after its plain items: the remnant and the ringdowns of the higher modes
+GWSL_HD void fit_record_tail(const fits::Base& b, FinalSpin af, double* F);
+
 GWSL_HD void fit_record(const fits::Base& b, FinalSpin af, double* F) {
     for (int item = 0; item < fits::N_PLAIN; ++item) fits::plain_item(item, b, F);
+    fit_record_tail(b, af, F);
+}
+
+GWSL_HD void fit_record_tail(const fits::Base& b, FinalSpin af, double* F) {
     // the final mass, f_MECO, f_ISCO (from the final spin of aligned spins), f_ring and f_damp of (2, 2)
     {
         const double a = final_spin_aligned(b.eta, b.chi1, b.chi2), mass = 1.0 - radiated_energy(b.eta, b.chi1, b.chi2);
@@ -924,6 +931,32 @@ GWSL_HD void m32_phase(const Wf22& w, const double* F, const Common& c, const Li
 // ------------------------------------------------------------------------------------------------- the set-up
 // The coefficients of the five modes of a source. m1 >= m2 [solar masses]; chi1, chi2: the spins along the orbital
 // angular momentum; f_ref [Hz]; af: the final spins of the remnant.
+// One part of the set-up of the modes from the fit record F (fit_record): 0 the (2, 2) mode, 1..3 the (2, 1), (3, 3),
+// (4, 4) modes, 4 the (3, 2) mode; the parts are independent, so that the threads of a GPU make them side by side
+GWSL_HD void modes_part(double m1, double m2, double chi1, double chi2, double f_ref, const double* F, int part, Modes* out) {
+    const fits::Base b = base_of(m1, m2, chi1, chi2);
+    const Wf22 w = wf22_of(b, m1 + m2, f_ref, F);
+    Common c;
+    common_setup(w, F, &c);
+    if (part >= 1 && part <= 3) {
+        ModeHM* hm[3] = {&out->m21, &out->m33, &out->m44};
+        hm_amp_setup(part - 1, w, F, hm[part - 1]);
+        hm_phase_setup(part - 1, w, F, c, hm[part - 1]);
+        return;
+    }
+    XasAmp q;
+    xas_amp_setup(w, F, &q);
+    if (part == 0) {
+        mode22_setup(w, c, q, &out->m22);
+        return;
+    }
+    Link32 k;
+    m32_first(w, F, &out->m32, &k);
+    m32_ringdown(w, F, c, q, &out->m32, &k);
+    m32_amp(F, k, &out->m32);
+    m32_phase(w, F, c, k, &out->m32);
+}
+
 GWSL_HD void modes_setup(double m1, double m2, double chi1, double chi2, double f_ref, FinalSpin af, Modes* out) {
     double F[fits::FIT_COUNT];
     const fits::Base b = base_of(m1, m2, chi1, chi2);

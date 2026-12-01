@@ -738,12 +738,10 @@ static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, P
     cudaGetDevice(&device);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
     const int item_blocks = (sms > 0 ? sms : 60) * ITEM_GRID;
-    // The modes beside the solve on a side stream only with GWSL_SIDE_STREAM: a fork to another stream inside the if
-    // nodes of the adaptive blocks of the latent stage (latent.cuh) ends the process (CUDA 12.9 and 13, driver 610),
-    // while it works in the body of the while node
+    // the modes beside the solve on a side stream (GWSL_ONE_STREAM: on the front's)
     static PrecessingStreams streams;
     PrecessingStreams ps;
-    if (getenv("GWSL_SIDE_STREAM")) {
+    if (!getenv("GWSL_ONE_STREAM")) {
         if (!streams.make()) return {};
         ps = streams;
     }
