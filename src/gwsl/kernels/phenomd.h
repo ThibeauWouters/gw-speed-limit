@@ -98,6 +98,41 @@ GWSL_TABLE float COEFFICIENTS[19][11] = {
      -2.0608880519866943f},
 };
 
+// The single- and double-precision forms of the mathematical functions, so that the exact model below computes in
+// the precision of its template parameter: the single-precision form calls the single-precision functions
+namespace math {
+#define GWSL_MATH(name, single) \
+    GWSL_HD float name(float x) { return single(x); } \
+    GWSL_HD double name(double x) { return ::name(x); }
+GWSL_MATH(cbrt, cbrtf)
+GWSL_MATH(log, logf)
+GWSL_MATH(sqrt, sqrtf)
+GWSL_MATH(atan, atanf)
+GWSL_MATH(exp, expf)
+GWSL_MATH(fabs, fabsf)
+GWSL_MATH(floor, floorf)
+#undef GWSL_MATH
+GWSL_HD float pow(float x, float y) { return powf(x, y); }
+GWSL_HD double pow(double x, double y) { return ::pow(x, y); }
+GWSL_HD float fmax(float x, float y) { return fmaxf(x, y); }
+GWSL_HD double fmax(double x, double y) { return ::fmax(x, y); }
+GWSL_HD float fmin(float x, float y) { return fminf(x, y); }
+GWSL_HD double fmin(double x, double y) { return ::fmin(x, y); }
+}  // namespace math
+
+constexpr double PI_DOUBLE = 3.14159265358979323846;
+
+// The coefficient table in the precision of the model (the double-precision form is for the CPU)
+#include "phenomd_double.inc"
+template <class R>
+struct Coefficients {
+    GWSL_HD static const float* row(int i) { return COEFFICIENTS[i]; }
+};
+template <>
+struct Coefficients<double> {
+    static const double* row(int i) { return COEFFICIENTS_DOUBLE[i]; }
+};
+
 // The quasi-normal-mode frequencies of the remnant, as tables on a uniform grid of the final spin (ripple's
 // QNMData_fRD and QNMData_fdamp), linearly interpolated.
 struct QNMTables {
@@ -106,143 +141,155 @@ struct QNMTables {
     int n;
 };
 
-GWSL_HD float qnm_interp(const float* table, int n, float a) {
-    float t = (a + 1.0f) * ((float)(n - 1) / 2.0f);
-    int i = (int)floorf(t);
+template <class R>
+GWSL_HD R qnm_interp(const float* table, int n, R a) {
+    R t = (a + R(1.0)) * ((R)(n - 1) / R(2.0));
+    int i = (int)math::floor(t);
     i = i < 0 ? 0 : (i > n - 2 ? n - 2 : i);
-    return table[i] + (t - (float)i) * (table[i + 1] - table[i]);
+    return table[i] + (t - (R)i) * (table[i + 1] - table[i]);
 }
 
 // Everything about the waveform that depends only on its parameters.
-struct PhenomD {
-    float m_1, m_2, M_s, eta, chi_1, chi_2;
-    float quadrupole[2];                                     // the 2PN and 3PN terms of the quadrupole-monopole phase of
+template <class R>
+struct PhenomDT {
+    R m_1, m_2, M_s, eta, chi_1, chi_2;
+    R quadrupole[2];                                     // the 2PN and 3PN terms of the quadrupole-monopole phase of
                                                              // neutron stars (IMRPhenomD_NRTidalv2), else zero
-    float c[19];                                             // the phenomenological coefficients
-    float phi[10];                                           // the TaylorF2 phase: phi_2 .. phi_7 and the logarithms
-    float A[7];                                              // the inspiral amplitude: A_2 .. A_6
-    float f_ringdown, f_damping;                             // [Hz]
-    float f1, f2, f3, f4;                                    // the transition frequencies [Hz]
-    float beta_1, beta_0, alpha_1, alpha_0;                  // the matching of the phase
-    float delta[5];                                          // the intermediate amplitude
-    float t_0, psi_ref, Mf_ref;                              // the alignment of the time and phase
-    float amp_0;                                             // the prefactor of the amplitude at 1 Mpc
-    float f_cut;                                             // the last frequency of the grid below the end of the model
+    R c[19];                                             // the phenomenological coefficients
+    R phi[10];                                           // the TaylorF2 phase: phi_2 .. phi_7 and the logarithms
+    R A[7];                                              // the inspiral amplitude: A_2 .. A_6
+    R f_ringdown, f_damping;                             // [Hz]
+    R f1, f2, f3, f4;                                    // the transition frequencies [Hz]
+    R beta_1, beta_0, alpha_1, alpha_0;                  // the matching of the phase
+    R delta[5];                                          // the intermediate amplitude
+    R t_0, psi_ref, Mf_ref;                              // the alignment of the time and phase
+    R amp_0;                                             // the prefactor of the amplitude at 1 Mpc
+    R f_cut;                                             // the last frequency of the grid below the end of the model
 };
+
+using PhenomD = PhenomDT<float>;
 
 // The TaylorF2 coefficients of the phase
 enum { PHI2, PHI3, PHI4, PHI5, PHI5_LOG, PHI6, PHI6_LOG, PHI7 };
 
-GWSL_HD float inspiral_phase(const PhenomD& w, float Mf, float* derivative) {
-    float v = cbrtf(PI * Mf), log_v = logf(v);
-    float v2 = v * v, iv = 1.0f / v, iv2 = iv * iv, iv5 = iv2 * iv2 * iv;
-    const float* p = w.phi;
-    float tf2 = iv5 + p[PHI2] * iv2 * iv + p[PHI3] * iv2 + p[PHI4] * iv + p[PHI5_LOG] * log_v + p[PHI5]
+template <class R>
+GWSL_HD R inspiral_phase(const PhenomDT<R>& w, R Mf, R* derivative) {
+    R v = math::cbrt(R(PI_DOUBLE) * Mf), log_v = math::log(v);
+    R v2 = v * v, iv = R(1.0) / v, iv2 = iv * iv, iv5 = iv2 * iv2 * iv;
+    const R* p = w.phi;
+    R tf2 = iv5 + p[PHI2] * iv2 * iv + p[PHI3] * iv2 + p[PHI4] * iv + p[PHI5_LOG] * log_v + p[PHI5]
               + p[PHI6_LOG] * log_v * v + p[PHI6] * v + p[PHI7] * v2;
-    float pref = 3.0f / (128.0f * w.eta);
-    float m13 = cbrtf(Mf), m23 = m13 * m13;
-    const float* c = w.c;
-    float out = tf2 * pref - PI / 4.0f
-              + (c[7] * Mf + 0.75f * c[8] * Mf * m13 + 0.6f * c[9] * Mf * m23 + 0.5f * c[10] * Mf * Mf) / w.eta
+    R pref = R(3.0) / (R(128.0) * w.eta);
+    R m13 = math::cbrt(Mf), m23 = m13 * m13;
+    const R* c = w.c;
+    R out = tf2 * pref - R(PI_DOUBLE) / R(4.0)
+              + (c[7] * Mf + R(0.75) * c[8] * Mf * m13 + R(0.6) * c[9] * Mf * m23 + R(0.5) * c[10] * Mf * Mf) / w.eta
               + pref * (w.quadrupole[0] * iv + w.quadrupole[1] * v);
     if (derivative) {
         // d/dv of the TaylorF2 bracket, times dv/dMf = pi / (3 v^2)
-        float d = -5.0f * iv5 * iv - 3.0f * p[PHI2] * iv2 * iv2 - 2.0f * p[PHI3] * iv2 * iv - p[PHI4] * iv2
-                + p[PHI5_LOG] * iv + p[PHI6_LOG] * (log_v + 1.0f) + p[PHI6] + 2.0f * p[PHI7] * v;
+        R d = -R(5.0) * iv5 * iv - R(3.0) * p[PHI2] * iv2 * iv2 - R(2.0) * p[PHI3] * iv2 * iv - p[PHI4] * iv2
+                + p[PHI5_LOG] * iv + p[PHI6_LOG] * (log_v + R(1.0)) + p[PHI6] + R(2.0) * p[PHI7] * v;
         d += -w.quadrupole[0] * iv2 + w.quadrupole[1];
-        *derivative = d * pref * PI / (3.0f * v2) + (c[7] + c[8] * m13 + c[9] * m23 + c[10] * Mf) / w.eta;
+        *derivative = d * pref * R(PI_DOUBLE) / (R(3.0) * v2) + (c[7] + c[8] * m13 + c[9] * m23 + c[10] * Mf) / w.eta;
     }
     return out;
 }
 
-GWSL_HD float intermediate_phase(const PhenomD& w, float Mf, float* derivative) {
-    const float* c = w.c;
-    float i3 = 1.0f / (Mf * Mf * Mf);
+template <class R>
+GWSL_HD R intermediate_phase(const PhenomDT<R>& w, R Mf, R* derivative) {
+    const R* c = w.c;
+    R i3 = R(1.0) / (Mf * Mf * Mf);
     if (derivative) *derivative = (c[11] + c[12] / Mf + c[13] * i3 / Mf) / w.eta;
-    return (c[11] * Mf + c[12] * logf(Mf) - c[13] * i3 / 3.0f) / w.eta;
+    return (c[11] * Mf + c[12] * math::log(Mf) - c[13] * i3 / R(3.0)) / w.eta;
 }
 
-GWSL_HD float ringdown_phase(const PhenomD& w, float Mf, float* derivative) {
-    const float* c = w.c;
-    float Mf_rd = w.f_ringdown * w.M_s, Mf_damp = w.f_damping * w.M_s;
-    float y = (Mf - c[18] * Mf_rd) / Mf_damp;
-    float q = powf(Mf, 0.75f);
-    if (derivative) *derivative = (c[14] + c[15] / (Mf * Mf) + c[16] * q / Mf + c[17] / (Mf_damp * (1.0f + y * y))) / w.eta;
-    return (c[14] * Mf - c[15] / Mf + 4.0f * c[16] * q / 3.0f + c[17] * atanf(y)) / w.eta;
+template <class R>
+GWSL_HD R ringdown_phase(const PhenomDT<R>& w, R Mf, R* derivative) {
+    const R* c = w.c;
+    R Mf_rd = w.f_ringdown * w.M_s, Mf_damp = w.f_damping * w.M_s;
+    R y = (Mf - c[18] * Mf_rd) / Mf_damp;
+    R q = math::pow(Mf, R(0.75));
+    if (derivative) *derivative = (c[14] + c[15] / (Mf * Mf) + c[16] * q / Mf + c[17] / (Mf_damp * (R(1.0) + y * y))) / w.eta;
+    return (c[14] * Mf - c[15] / Mf + R(4.0) * c[16] * q / R(3.0) + c[17] * math::atan(y)) / w.eta;
 }
 
-GWSL_HD float inspiral_amplitude(const PhenomD& w, float Mf, float* derivative) {
-    float m13 = cbrtf(Mf), m23 = m13 * m13, m43 = Mf * m13, m53 = Mf * m23, m2 = Mf * Mf;
-    const float* A = w.A;
-    const float* c = w.c;
+template <class R>
+GWSL_HD R inspiral_amplitude(const PhenomDT<R>& w, R Mf, R* derivative) {
+    R m13 = math::cbrt(Mf), m23 = m13 * m13, m43 = Mf * m13, m53 = Mf * m23, m2 = Mf * Mf;
+    const R* A = w.A;
+    const R* c = w.c;
     if (derivative)
-        *derivative = (2.0f / 3.0f) * A[2] / m13 + A[3] + (4.0f / 3.0f) * A[4] * m13 + (5.0f / 3.0f) * A[5] * m23
-                    + 2.0f * A[6] * Mf + (7.0f / 3.0f) * c[0] * m43 + (8.0f / 3.0f) * c[1] * m53 + 3.0f * c[2] * m2;
-    return 1.0f + A[2] * m23 + A[3] * Mf + A[4] * m43 + A[5] * m53 + A[6] * m2 + c[0] * m2 * m13 + c[1] * m2 * m23
+        *derivative = (R(2.0) / R(3.0)) * A[2] / m13 + A[3] + (R(4.0) / R(3.0)) * A[4] * m13 + (R(5.0) / R(3.0)) * A[5] * m23
+                    + R(2.0) * A[6] * Mf + (R(7.0) / R(3.0)) * c[0] * m43 + (R(8.0) / R(3.0)) * c[1] * m53 + R(3.0) * c[2] * m2;
+    return R(1.0) + A[2] * m23 + A[3] * Mf + A[4] * m43 + A[5] * m53 + A[6] * m2 + c[0] * m2 * m13 + c[1] * m2 * m23
          + c[2] * m2 * Mf;
 }
 
-GWSL_HD float ringdown_amplitude(const PhenomD& w, float Mf, float* derivative) {
-    const float* c = w.c;
-    float s = w.f_damping * w.M_s * c[6], u = Mf - w.f_ringdown * w.M_s, den = u * u + s * s;
-    float a = expf(-u * c[5] / s) * (s * c[4]) / den;
-    if (derivative) *derivative = a * (-c[5] / s - 2.0f * u / den);
+template <class R>
+GWSL_HD R ringdown_amplitude(const PhenomDT<R>& w, R Mf, R* derivative) {
+    const R* c = w.c;
+    R s = w.f_damping * w.M_s * c[6], u = Mf - w.f_ringdown * w.M_s, den = u * u + s * s;
+    R a = math::exp(-u * c[5] / s) * (s * c[4]) / den;
+    if (derivative) *derivative = a * (-c[5] / s - R(2.0) * u / den);
     return a;
 }
 
 // The coefficients of the intermediate amplitude, a polynomial of degree four through the inspiral amplitude and its
 // derivative at f1, the value c[3] at the midpoint, and the ringdown amplitude and its derivative at f3 (in f M).
-GWSL_HD void intermediate_amplitude_coefficients(float f1, float f3, float v1, float v2, float v3, float d1, float d3,
-                                                 float* delta) {
-    float f2 = 0.5f * (f1 + f3);
-    float f12 = f1 - f2, f13 = f1 - f3, f23 = f2 - f3;
-    float f1_2 = f1 * f1, f2_2 = f2 * f2, f3_2 = f3 * f3;
-    float f1_3 = f1_2 * f1, f2_3 = f2_2 * f2, f3_3 = f3_2 * f3;
-    float f1_4 = f1_3 * f1, f2_4 = f2_3 * f2, f3_4 = f3_3 * f3, f1_5 = f1_4 * f1, f3_5 = f3_4 * f3;
-    float den = f12 * f12 * f13 * f13 * f13 * f23 * f23;
+template <class R>
+GWSL_HD void intermediate_amplitude_coefficients(R f1, R f3, R v1, R v2, R v3, R d1, R d3,
+                                                 R* delta) {
+    R f2 = R(0.5) * (f1 + f3);
+    R f12 = f1 - f2, f13 = f1 - f3, f23 = f2 - f3;
+    R f1_2 = f1 * f1, f2_2 = f2 * f2, f3_2 = f3 * f3;
+    R f1_3 = f1_2 * f1, f2_3 = f2_2 * f2, f3_3 = f3_2 * f3;
+    R f1_4 = f1_3 * f1, f2_4 = f2_3 * f2, f3_4 = f3_3 * f3, f1_5 = f1_4 * f1, f3_5 = f3_4 * f3;
+    R den = f12 * f12 * f13 * f13 * f13 * f23 * f23;
     delta[0] = (-(d3 * f1_2 * f12 * f12 * f2 * f13 * f23 * f3) + d1 * f1 * f12 * f2 * f13 * f23 * f23 * f3_2
-                + f3_2 * (f2 * f23 * f23 * (-4.0f * f1_2 + 3.0f * f1 * f2 + 2.0f * f1 * f3 - f2 * f3) * v1
+                + f3_2 * (f2 * f23 * f23 * (-R(4.0) * f1_2 + R(3.0) * f1 * f2 + R(2.0) * f1 * f3 - f2 * f3) * v1
                           + f1_2 * f13 * f13 * f13 * v2)
-                + f1_2 * f12 * f12 * f2 * (f1 * f2 - 2.0f * f1 * f3 - 3.0f * f2 * f3 + 4.0f * f3_2) * v3) / den;
-    delta[1] = (d3 * f1 * f13 * f23 * (2.0f * f2 * f3 + f1 * (f2 + f3))
-                - (f3 * (d1 * f12 * f13 * f23 * f23 * (2.0f * f1 * f2 + (f1 + f2) * f3)
-                         + 2.0f * f1 * (f3_4 * (v1 - v2) + 3.0f * f2_4 * (v1 - v3) + f1_4 * (v2 - v3)
-                                        + 4.0f * f2_3 * f3 * (-v1 + v3) + 2.0f * f1_3 * f3 * (-v2 + v3)
-                                        + f1 * (2.0f * f3_3 * (-v1 + v2) + 6.0f * f2_2 * f3 * (v1 - v3)
-                                                + 4.0f * f2_3 * (-v1 + v3)))))
+                + f1_2 * f12 * f12 * f2 * (f1 * f2 - R(2.0) * f1 * f3 - R(3.0) * f2 * f3 + R(4.0) * f3_2) * v3) / den;
+    delta[1] = (d3 * f1 * f13 * f23 * (R(2.0) * f2 * f3 + f1 * (f2 + f3))
+                - (f3 * (d1 * f12 * f13 * f23 * f23 * (R(2.0) * f1 * f2 + (f1 + f2) * f3)
+                         + R(2.0) * f1 * (f3_4 * (v1 - v2) + R(3.0) * f2_4 * (v1 - v3) + f1_4 * (v2 - v3)
+                                        + R(4.0) * f2_3 * f3 * (-v1 + v3) + R(2.0) * f1_3 * f3 * (-v2 + v3)
+                                        + f1 * (R(2.0) * f3_3 * (-v1 + v2) + R(6.0) * f2_2 * f3 * (v1 - v3)
+                                                + R(4.0) * f2_3 * (-v1 + v3)))))
                   / (f12 * f12)) / (f13 * f13 * f13 * f23 * f23);
-    delta[2] = (d1 * f12 * f13 * f23 * f23 * (f1 * f2 + 2.0f * (f1 + f2) * f3 + f3_2)
-                - d3 * f12 * f12 * f13 * f23 * (f1_2 + f2 * f3 + 2.0f * f1 * (f2 + f3))
-                - 4.0f * f1_2 * f2_3 * v1 + 3.0f * f1 * f2_4 * v1 - 4.0f * f1 * f2_3 * f3 * v1 + 3.0f * f2_4 * f3 * v1
-                + 12.0f * f1_2 * f2 * f3_2 * v1 - 4.0f * f2_3 * f3_2 * v1 - 8.0f * f1_2 * f3_3 * v1 + f1 * f3_4 * v1
-                + f3_5 * v1 + f1_5 * v2 + f1_4 * f3 * v2 - 8.0f * f1_3 * f3_2 * v2 + 8.0f * f1_2 * f3_3 * v2
+    delta[2] = (d1 * f12 * f13 * f23 * f23 * (f1 * f2 + R(2.0) * (f1 + f2) * f3 + f3_2)
+                - d3 * f12 * f12 * f13 * f23 * (f1_2 + f2 * f3 + R(2.0) * f1 * (f2 + f3))
+                - R(4.0) * f1_2 * f2_3 * v1 + R(3.0) * f1 * f2_4 * v1 - R(4.0) * f1 * f2_3 * f3 * v1 + R(3.0) * f2_4 * f3 * v1
+                + R(12.0) * f1_2 * f2 * f3_2 * v1 - R(4.0) * f2_3 * f3_2 * v1 - R(8.0) * f1_2 * f3_3 * v1 + f1 * f3_4 * v1
+                + f3_5 * v1 + f1_5 * v2 + f1_4 * f3 * v2 - R(8.0) * f1_3 * f3_2 * v2 + R(8.0) * f1_2 * f3_3 * v2
                 - f1 * f3_4 * v2 - f3_5 * v2
-                - f12 * f12 * (f1_3 + f2 * (3.0f * f2 - 4.0f * f3) * f3 + f1_2 * (2.0f * f2 + f3)
-                               + f1 * (3.0f * f2 - 4.0f * f3) * (f2 + 2.0f * f3)) * v3) / den;
-    delta[3] = ((d3 * f13 * (2.0f * f1 + f2 + f3)) / f23 - (d1 * f13 * (f1 + f2 + 2.0f * f3)) / f12
-                + (2.0f * (f3_4 * (-v1 + v2) + 2.0f * f1_2 * f23 * f23 * (v1 - v3) + 2.0f * f2_2 * f3_2 * (v1 - v3)
-                           + 2.0f * f1_3 * f3 * (v2 - v3) + f2_4 * (-v1 + v3) + f1_4 * (-v2 + v3)
-                           + 2.0f * f1 * f3 * (f3_2 * (v1 - v2) + f2_2 * (v1 - v3) + 2.0f * f2 * f3 * (-v1 + v3))))
+                - f12 * f12 * (f1_3 + f2 * (R(3.0) * f2 - R(4.0) * f3) * f3 + f1_2 * (R(2.0) * f2 + f3)
+                               + f1 * (R(3.0) * f2 - R(4.0) * f3) * (f2 + R(2.0) * f3)) * v3) / den;
+    delta[3] = ((d3 * f13 * (R(2.0) * f1 + f2 + f3)) / f23 - (d1 * f13 * (f1 + f2 + R(2.0) * f3)) / f12
+                + (R(2.0) * (f3_4 * (-v1 + v2) + R(2.0) * f1_2 * f23 * f23 * (v1 - v3) + R(2.0) * f2_2 * f3_2 * (v1 - v3)
+                           + R(2.0) * f1_3 * f3 * (v2 - v3) + f2_4 * (-v1 + v3) + f1_4 * (-v2 + v3)
+                           + R(2.0) * f1 * f3 * (f3_2 * (v1 - v2) + f2_2 * (v1 - v3) + R(2.0) * f2 * f3 * (-v1 + v3))))
                   / (f12 * f12 * f23 * f23)) / (f13 * f13 * f13);
-    delta[4] = (-(d3 * f12 * f12 * f13 * f23) + d1 * f12 * f13 * f23 * f23 - 3.0f * f1 * f2_2 * v1 + 2.0f * f2_3 * v1
-                + 6.0f * f1 * f2 * f3 * v1 - 3.0f * f2_2 * f3 * v1 - 3.0f * f1 * f3_2 * v1 + f3_3 * v1 + f1_3 * v2
-                - 3.0f * f1_2 * f3 * v2 + 3.0f * f1 * f3_2 * v2 - f3_3 * v2
-                - f12 * f12 * (f1 + 2.0f * f2 - 3.0f * f3) * v3) / den;
+    delta[4] = (-(d3 * f12 * f12 * f13 * f23) + d1 * f12 * f13 * f23 * f23 - R(3.0) * f1 * f2_2 * v1 + R(2.0) * f2_3 * v1
+                + R(6.0) * f1 * f2 * f3 * v1 - R(3.0) * f2_2 * f3 * v1 - R(3.0) * f1 * f3_2 * v1 + f3_3 * v1 + f1_3 * v2
+                - R(3.0) * f1_2 * f3 * v2 + R(3.0) * f1 * f3_2 * v2 - f3_3 * v2
+                - f12 * f12 * (f1 + R(2.0) * f2 - R(3.0) * f3) * v3) / den;
 }
 
 // The phase at f [Hz] before its alignment, with the matching constants
-GWSL_HD float raw_phase(const PhenomD& w, float f) {
-    float Mf = f * w.M_s;
-    if (f < w.f1) return inspiral_phase(w, Mf, nullptr);
-    if (f < w.f2) return intermediate_phase(w, Mf, nullptr) + w.beta_1 * Mf + w.beta_0;
-    return ringdown_phase(w, Mf, nullptr) + w.alpha_0 + w.alpha_1 * Mf;
+template <class R>
+GWSL_HD R raw_phase(const PhenomDT<R>& w, R f) {
+    R Mf = f * w.M_s;
+    if (f < w.f1) return inspiral_phase(w, Mf, static_cast<R*>(nullptr));
+    if (f < w.f2) return intermediate_phase(w, Mf, static_cast<R*>(nullptr)) + w.beta_1 * Mf + w.beta_0;
+    return ringdown_phase(w, Mf, static_cast<R*>(nullptr)) + w.alpha_0 + w.alpha_1 * Mf;
 }
 
 // The component masses for a chirp mass and mass ratio, as ripple's Mc_eta_to_ms
-GWSL_HD void component_masses(float M_c, float q, float* m_1, float* m_2) {
-    float eta = q / ((1.0f + q) * (1.0f + q));
-    float M = M_c / powf(eta, 0.6f);
-    *m_2 = 0.5f * (M - sqrtf(fmaxf(M * M - 4.0f * M * M * eta, 0.0f)));
+template <class R>
+GWSL_HD void component_masses(R M_c, R q, R* m_1, R* m_2) {
+    R eta = q / ((R(1.0) + q) * (R(1.0) + q));
+    R M = M_c / math::pow(eta, R(0.6));
+    *m_2 = R(0.5) * (M - math::sqrt(math::fmax(M * M - R(4.0) * M * M * eta, R(0.0))));
     *m_1 = M - *m_2;
 }
 
@@ -253,131 +300,131 @@ enum { PHASE_PART = 1, AMPLITUDE_PART = 2, BOTH_PARTS = 3 };
 // Set up the waveform for its parameters. df is the spacing of the first two frequencies at which the waveform is
 // evaluated, which sets where the amplitude is cut, as in ripple. dq_1 and dq_2 are the quadrupole parameters of the
 // two bodies minus one (zero for black holes; see nrtidal.h). PARTS: the parts of the set-up to compute.
-template <int PARTS = BOTH_PARTS>
-GWSL_HD PhenomD phenomd_setup(float M_c, float q, float chi_1, float chi_2, float f_ref, float df, const QNMTables& qnm,
-                              float dq_1 = 0.0f, float dq_2 = 0.0f) {
+template <int PARTS = BOTH_PARTS, class R = float>
+GWSL_HD PhenomDT<R> phenomd_setup(R M_c, R q, R chi_1, R chi_2, R f_ref, R df, const QNMTables& qnm,
+                              R dq_1 = R(0.0), R dq_2 = R(0.0)) {
     constexpr bool PHASE = PARTS & PHASE_PART, AMPLITUDE = PARTS & AMPLITUDE_PART;
-    PhenomD w;
-    float m_1, m_2;
+    PhenomDT<R> w;
+    R m_1, m_2;
     component_masses(M_c, q, &m_1, &m_2);
-    float m1_s = m_1 * MTSUN, m2_s = m_2 * MTSUN, M_s = m1_s + m2_s;
-    float eta = m1_s * m2_s / (M_s * M_s);
+    R m1_s = m_1 * R(4.925490947641267e-6), m2_s = m_2 * R(4.925490947641267e-6), M_s = m1_s + m2_s;
+    R eta = m1_s * m2_s / (M_s * M_s);
     w.m_1 = m_1;
     w.m_2 = m_2;
     w.M_s = M_s;
     w.eta = eta;
     w.chi_1 = chi_1;
     w.chi_2 = chi_2;
-    float eta2 = eta * eta, eta3 = eta2 * eta, eta4 = eta3 * eta;
+    R eta2 = eta * eta, eta3 = eta2 * eta, eta4 = eta3 * eta;
 
-    float seta = sqrtf(fabsf(1.0f - 4.0f * eta));
-    float chi_pn = 0.5f * (chi_1 + chi_2) * (1.0f - 76.0f * eta / 113.0f) + seta * 0.5f * (chi_1 - chi_2);
-    float x = chi_pn - 1.0f;
+    R seta = math::sqrt(math::fabs(R(1.0) - R(4.0) * eta));
+    R chi_pn = R(0.5) * (chi_1 + chi_2) * (R(1.0) - R(76.0) * eta / R(113.0)) + seta * R(0.5) * (chi_1 - chi_2);
+    R x = chi_pn - R(1.0);
     // the amplitude reads c[0] to c[6], the phase c[5] to c[18]
     for (int i = AMPLITUDE ? 0 : 5; i < (PHASE ? 19 : 7); i++) {
-        const float* t = COEFFICIENTS[i];
+        const auto* t = Coefficients<R>::row(i);
         w.c[i] = t[0] + t[1] * eta + x * (t[2] + t[3] * eta + t[4] * eta2) + x * x * (t[5] + t[6] * eta + t[7] * eta2)
                + x * x * x * (t[8] + t[9] * eta + t[10] * eta2);
     }
 
     // the TaylorF2 phase
-    float m1M = m1_s / M_s, m2M = m2_s / M_s;
+    R m1M = m1_s / M_s, m2M = m2_s / M_s;
     if (PHASE) {
         // the quadrupole-monopole terms (TaylorF2's 4PNQM2SO + 4PNQM2S at 2PN and 6PNQM2S at 3PN)
-        w.quadrupole[0] = (-720.0f / 9.6f * m1M * m1M + 240.0f / 9.6f * m1M * m1M) * dq_1 * chi_1 * chi_1
-                        + (-720.0f / 9.6f * m2M * m2M + 240.0f / 9.6f * m2M * m2M) * dq_2 * chi_2 * chi_2;
-        w.quadrupole[1] = (4703.5f / 8.4f + 2935.0f / 6.0f * m1M - 120.0f * m1M * m1M) * m1M * m1M * dq_1 * chi_1 * chi_1
-                        + (4703.5f / 8.4f + 2935.0f / 6.0f * m2M - 120.0f * m2M * m2M) * m2M * m2M * dq_2 * chi_2 * chi_2;
-        float* p = w.phi;
-        p[PHI2] = 5.0f * (74.3f / 8.4f + 11.0f * eta) / 9.0f;
-        p[PHI3] = -16.0f * PI + (m1M * (25.0f + 38.0f / 3.0f * m1M) * chi_1 + m2M * (25.0f + 38.0f / 3.0f * m2M) * chi_2);
-        p[PHI4] = 5.0f * (3058.673f / 7.056f + 5429.0f / 7.0f * eta + 617.0f * eta2) / 72.0f
-                + (247.0f / 4.8f * eta) * chi_1 * chi_2 + (-721.0f / 4.8f * eta) * chi_1 * chi_2
-                + ((-720.0f / 9.6f * m1M * m1M) + (1.0f / 9.6f * m1M * m1M)) * chi_1 * chi_1
-                + ((-720.0f / 9.6f * m2M * m2M) + (1.0f / 9.6f * m2M * m2M)) * chi_2 * chi_2
-                + ((240.0f / 9.6f * m1M * m1M) + (-7.0f / 9.6f * m1M * m1M)) * chi_1 * chi_1
-                + ((240.0f / 9.6f * m2M * m2M) + (-7.0f / 9.6f * m2M * m2M)) * chi_2 * chi_2;
-        float s5 = (-m1M * (1391.5f / 8.4f - m1M * (1.0f - m1M) * 10.0f / 3.0f
-                            + m1M * (1276.0f / 8.1f + m1M * (1.0f - m1M) * 170.0f / 9.0f))) * chi_1
-                 + (-m2M * (1391.5f / 8.4f - m2M * (1.0f - m2M) * 10.0f / 3.0f
-                            + m2M * (1276.0f / 8.1f + m2M * (1.0f - m2M) * 170.0f / 9.0f))) * chi_2;
-        p[PHI5] = 5.0f / 9.0f * (772.9f / 8.4f - 13.0f * eta) * PI + s5;
-        p[PHI5_LOG] = (5.0f / 3.0f) * (772.9f / 8.4f - 13.0f * eta) * PI + 3.0f * s5;
-        p[PHI6] = (11583.231236531f / 4.694215680f - 640.0f / 3.0f * PI * PI - 684.8f / 2.1f * EULER_GAMMA)
-                + eta * (-15737.765635f / 3.048192f + 225.5f / 1.2f * PI * PI) + eta2 * 76.055f / 1.728f
-                - eta3 * 127.825f / 1.296f + (-684.8f / 2.1f) * logf(4.0f)
-                + (PI * m1M * (1490.0f / 3.0f + m1M * 260.0f)) * chi_1 + (PI * m2M * (1490.0f / 3.0f + m2M * 260.0f)) * chi_2;
-        p[PHI6_LOG] = -684.8f / 2.1f;
-        p[PHI7] = PI * (770.96675f / 2.54016f + 378.515f / 1.512f * eta - 740.45f / 7.56f * eta2)
-                + (m1M * (-17097.8035f / 4.8384f + eta * 28764.25f / 6.72f + eta2 * 47.35f / 1.44f
-                          + m1M * (-7189.233785f / 1.524096f + eta * 458.555f / 3.024f - eta2 * 534.5f / 7.2f))) * chi_1
-                + (m2M * (-17097.8035f / 4.8384f + eta * 28764.25f / 6.72f + eta2 * 47.35f / 1.44f
-                          + m2M * (-7189.233785f / 1.524096f + eta * 458.555f / 3.024f - eta2 * 534.5f / 7.2f))) * chi_2;
+        w.quadrupole[0] = (-R(720.0) / R(9.6) * m1M * m1M + R(240.0) / R(9.6) * m1M * m1M) * dq_1 * chi_1 * chi_1
+                        + (-R(720.0) / R(9.6) * m2M * m2M + R(240.0) / R(9.6) * m2M * m2M) * dq_2 * chi_2 * chi_2;
+        w.quadrupole[1] = (R(4703.5) / R(8.4) + R(2935.0) / R(6.0) * m1M - R(120.0) * m1M * m1M) * m1M * m1M * dq_1 * chi_1 * chi_1
+                        + (R(4703.5) / R(8.4) + R(2935.0) / R(6.0) * m2M - R(120.0) * m2M * m2M) * m2M * m2M * dq_2 * chi_2 * chi_2;
+        R* p = w.phi;
+        p[PHI2] = R(5.0) * (R(74.3) / R(8.4) + R(11.0) * eta) / R(9.0);
+        p[PHI3] = -R(16.0) * R(PI_DOUBLE) + (m1M * (R(25.0) + R(38.0) / R(3.0) * m1M) * chi_1 + m2M * (R(25.0) + R(38.0) / R(3.0) * m2M) * chi_2);
+        p[PHI4] = R(5.0) * (R(3058.673) / R(7.056) + R(5429.0) / R(7.0) * eta + R(617.0) * eta2) / R(72.0)
+                + (R(247.0) / R(4.8) * eta) * chi_1 * chi_2 + (-R(721.0) / R(4.8) * eta) * chi_1 * chi_2
+                + ((-R(720.0) / R(9.6) * m1M * m1M) + (R(1.0) / R(9.6) * m1M * m1M)) * chi_1 * chi_1
+                + ((-R(720.0) / R(9.6) * m2M * m2M) + (R(1.0) / R(9.6) * m2M * m2M)) * chi_2 * chi_2
+                + ((R(240.0) / R(9.6) * m1M * m1M) + (-R(7.0) / R(9.6) * m1M * m1M)) * chi_1 * chi_1
+                + ((R(240.0) / R(9.6) * m2M * m2M) + (-R(7.0) / R(9.6) * m2M * m2M)) * chi_2 * chi_2;
+        R s5 = (-m1M * (R(1391.5) / R(8.4) - m1M * (R(1.0) - m1M) * R(10.0) / R(3.0)
+                            + m1M * (R(1276.0) / R(8.1) + m1M * (R(1.0) - m1M) * R(170.0) / R(9.0)))) * chi_1
+                 + (-m2M * (R(1391.5) / R(8.4) - m2M * (R(1.0) - m2M) * R(10.0) / R(3.0)
+                            + m2M * (R(1276.0) / R(8.1) + m2M * (R(1.0) - m2M) * R(170.0) / R(9.0)))) * chi_2;
+        p[PHI5] = R(5.0) / R(9.0) * (R(772.9) / R(8.4) - R(13.0) * eta) * R(PI_DOUBLE) + s5;
+        p[PHI5_LOG] = (R(5.0) / R(3.0)) * (R(772.9) / R(8.4) - R(13.0) * eta) * R(PI_DOUBLE) + R(3.0) * s5;
+        p[PHI6] = (R(11583.231236531) / R(4.694215680) - R(640.0) / R(3.0) * R(PI_DOUBLE) * R(PI_DOUBLE) - R(684.8) / R(2.1) * R(0.5772156649015329))
+                + eta * (-R(15737.765635) / R(3.048192) + R(225.5) / R(1.2) * R(PI_DOUBLE) * R(PI_DOUBLE)) + eta2 * R(76.055) / R(1.728)
+                - eta3 * R(127.825) / R(1.296) + (-R(684.8) / R(2.1)) * math::log(R(4.0))
+                + (R(PI_DOUBLE) * m1M * (R(1490.0) / R(3.0) + m1M * R(260.0))) * chi_1 + (R(PI_DOUBLE) * m2M * (R(1490.0) / R(3.0) + m2M * R(260.0))) * chi_2;
+        p[PHI6_LOG] = -R(684.8) / R(2.1);
+        p[PHI7] = R(PI_DOUBLE) * (R(770.96675) / R(2.54016) + R(378.515) / R(1.512) * eta - R(740.45) / R(7.56) * eta2)
+                + (m1M * (-R(17097.8035) / R(4.8384) + eta * R(28764.25) / R(6.72) + eta2 * R(47.35) / R(1.44)
+                          + m1M * (-R(7189.233785) / R(1.524096) + eta * R(458.555) / R(3.024) - eta2 * R(534.5) / R(7.2)))) * chi_1
+                + (m2M * (-R(17097.8035) / R(4.8384) + eta * R(28764.25) / R(6.72) + eta2 * R(47.35) / R(1.44)
+                          + m2M * (-R(7189.233785) / R(1.524096) + eta * R(458.555) / R(3.024) - eta2 * R(534.5) / R(7.2)))) * chi_2;
     }
 
     // the inspiral amplitude
-    float sp1 = 1.0f + seta, c12 = chi_1 * chi_1, c22 = chi_2 * chi_2;
+    R sp1 = R(1.0) + seta, c12 = chi_1 * chi_1, c22 = chi_2 * chi_2;
     if (AMPLITUDE) {
-        float* A = w.A;
-        A[2] = ((-969.0f + 1804.0f * eta) * powf(PI, 2.0f / 3.0f)) / 672.0f;
-        A[3] = ((chi_1 * (81.0f * sp1 - 44.0f * eta) + chi_2 * (81.0f - 81.0f * seta - 44.0f * eta)) * PI) / 48.0f;
-        A[4] = ((-27312085.0f - 10287648.0f * c22 - 10287648.0f * c12 * sp1 + 10287648.0f * c22 * seta
-                 + 24.0f * (-1975055.0f + 857304.0f * c12 - 994896.0f * chi_1 * chi_2 + 857304.0f * c22) * eta
-                 + 35371056.0f * eta2) * powf(PI, 4.0f / 3.0f)) / 8.128512e6f;
-        A[5] = (powf(PI, 5.0f / 3.0f)
-                * (chi_2 * (-285197.0f * (-1.0f + seta) + 4.0f * (-91902.0f + 1579.0f * seta) * eta - 35632.0f * eta2)
-                   + chi_1 * (285197.0f * sp1 - 4.0f * (91902.0f + 1579.0f * seta) * eta - 35632.0f * eta2)
-                   + 42840.0f * (-1.0f + 4.0f * eta) * PI)) / 32256.0f;
-        A[6] = -((PI * PI)
-                 * (-336.0f * (-3248849057.0f + 2943675504.0f * c12 - 3339284256.0f * chi_1 * chi_2 + 2943675504.0f * c22)
+        R* A = w.A;
+        A[2] = ((-R(969.0) + R(1804.0) * eta) * math::pow(R(PI_DOUBLE), R(2.0) / R(3.0))) / R(672.0);
+        A[3] = ((chi_1 * (R(81.0) * sp1 - R(44.0) * eta) + chi_2 * (R(81.0) - R(81.0) * seta - R(44.0) * eta)) * R(PI_DOUBLE)) / R(48.0);
+        A[4] = ((-R(27312085.0) - R(10287648.0) * c22 - R(10287648.0) * c12 * sp1 + R(10287648.0) * c22 * seta
+                 + R(24.0) * (-R(1975055.0) + R(857304.0) * c12 - R(994896.0) * chi_1 * chi_2 + R(857304.0) * c22) * eta
+                 + R(35371056.0) * eta2) * math::pow(R(PI_DOUBLE), R(4.0) / R(3.0))) / R(8.128512e6);
+        A[5] = (math::pow(R(PI_DOUBLE), R(5.0) / R(3.0))
+                * (chi_2 * (-R(285197.0) * (-R(1.0) + seta) + R(4.0) * (-R(91902.0) + R(1579.0) * seta) * eta - R(35632.0) * eta2)
+                   + chi_1 * (R(285197.0) * sp1 - R(4.0) * (R(91902.0) + R(1579.0) * seta) * eta - R(35632.0) * eta2)
+                   + R(42840.0) * (-R(1.0) + R(4.0) * eta) * R(PI_DOUBLE))) / R(32256.0);
+        A[6] = -((R(PI_DOUBLE) * R(PI_DOUBLE))
+                 * (-R(336.0) * (-R(3248849057.0) + R(2943675504.0) * c12 - R(3339284256.0) * chi_1 * chi_2 + R(2943675504.0) * c22)
                         * eta2
-                    - 324322727232.0f * eta3
-                    - 7.0f * (-177520268561.0f + 107414046432.0f * c22 + 107414046432.0f * c12 * sp1
-                              - 107414046432.0f * c22 * seta
-                              + 11087290368.0f * (chi_1 + chi_2 + chi_1 * seta - chi_2 * seta) * PI)
-                    + 12.0f * eta * (-545384828789.0f - 176491177632.0f * chi_1 * chi_2 + 202603761360.0f * c22
-                                     + 77616.0f * c12 * (2610335.0f + 995766.0f * seta) - 77287373856.0f * c22 * seta
-                                     + 5841690624.0f * (chi_1 + chi_2) * PI + 21384760320.0f * (PI * PI))))
-               / 6.0085960704e10f;
+                    - R(324322727232.0) * eta3
+                    - R(7.0) * (-R(177520268561.0) + R(107414046432.0) * c22 + R(107414046432.0) * c12 * sp1
+                              - R(107414046432.0) * c22 * seta
+                              + R(11087290368.0) * (chi_1 + chi_2 + chi_1 * seta - chi_2 * seta) * R(PI_DOUBLE))
+                    + R(12.0) * eta * (-R(545384828789.0) - R(176491177632.0) * chi_1 * chi_2 + R(202603761360.0) * c22
+                                     + R(77616.0) * c12 * (R(2610335.0) + R(995766.0) * seta) - R(77287373856.0) * c22 * seta
+                                     + R(5841690624.0) * (chi_1 + chi_2) * R(PI_DOUBLE) + R(21384760320.0) * (R(PI_DOUBLE) * R(PI_DOUBLE)))))
+               / R(6.0085960704e10);
     }
 
     // the remnant: final spin, radiated energy and the quasi-normal modes
-    float S = (chi_1 * m1_s * m1_s + chi_2 * m2_s * m2_s) / (M_s * M_s), S2 = S * S, S3 = S2 * S;
-    float a_f = eta * (3.4641016151377544f - 4.399247300629289f * eta + 9.397292189321194f * eta2
-                       - 13.180949901606242f * eta3
-                       + S * ((1.0f / eta - 0.0850917821418767f - 5.837029316602263f * eta)
-                              + (0.1014665242971878f - 2.0967746996832157f * eta) * S
-                              + (-1.3546806617824356f + 4.108962025369336f * eta) * S2
-                              + (-0.8676969352555539f + 2.064046835273906f * eta) * S3));
-    float mm1 = 0.5f * (1.0f + seta), mm2 = 0.5f * (1.0f - seta);
-    float s = (mm1 * mm1 * chi_1 + mm2 * mm2 * chi_2) / (mm1 * mm1 + mm2 * mm2);
-    float e_rad = ((0.055974469826360077f * eta + 0.5809510763115132f * eta2 - 0.9606726679372312f * eta3
-                    + 3.352411249771192f * eta4)
-                   * (1.0f + (-0.0030302335878845507f - 2.0066110851351073f * eta + 7.7050567802399215f * eta2) * s))
-                  / (1.0f + (-0.6714403054720589f - 1.4756929437702908f * eta + 7.304676214885011f * eta2) * s);
-    w.f_ringdown = qnm_interp(qnm.f_ringdown, qnm.n, a_f) / (1.0f - e_rad) / M_s;
-    w.f_damping = qnm_interp(qnm.f_damping, qnm.n, a_f) / (1.0f - e_rad) / M_s;
+    R S = (chi_1 * m1_s * m1_s + chi_2 * m2_s * m2_s) / (M_s * M_s), S2 = S * S, S3 = S2 * S;
+    R a_f = eta * (R(3.4641016151377544) - R(4.399247300629289) * eta + R(9.397292189321194) * eta2
+                       - R(13.180949901606242) * eta3
+                       + S * ((R(1.0) / eta - R(0.0850917821418767) - R(5.837029316602263) * eta)
+                              + (R(0.1014665242971878) - R(2.0967746996832157) * eta) * S
+                              + (-R(1.3546806617824356) + R(4.108962025369336) * eta) * S2
+                              + (-R(0.8676969352555539) + R(2.064046835273906) * eta) * S3));
+    R mm1 = R(0.5) * (R(1.0) + seta), mm2 = R(0.5) * (R(1.0) - seta);
+    R s = (mm1 * mm1 * chi_1 + mm2 * mm2 * chi_2) / (mm1 * mm1 + mm2 * mm2);
+    R e_rad = ((R(0.055974469826360077) * eta + R(0.5809510763115132) * eta2 - R(0.9606726679372312) * eta3
+                    + R(3.352411249771192) * eta4)
+                   * (R(1.0) + (-R(0.0030302335878845507) - R(2.0066110851351073) * eta + R(7.7050567802399215) * eta2) * s))
+                  / (R(1.0) + (-R(0.6714403054720589) - R(1.4756929437702908) * eta + R(7.304676214885011) * eta2) * s);
+    w.f_ringdown = qnm_interp(qnm.f_ringdown, qnm.n, a_f) / (R(1.0) - e_rad) / M_s;
+    w.f_damping = qnm_interp(qnm.f_damping, qnm.n, a_f) / (R(1.0) - e_rad) / M_s;
 
     // the transition frequencies
-    float M_total = (m_1 + m_2) * MTSUN;
-    w.f1 = 0.018f / M_total;
-    w.f2 = 0.5f * w.f_ringdown;
-    w.f3 = 0.014f / M_total;
-    float g2 = w.c[5], g3 = w.c[6];
-    w.f4 = g2 >= 1.0f ? fabsf(w.f_ringdown + (-w.f_damping * g3) / g2)
-                      : fabsf(w.f_ringdown + (w.f_damping * (-1.0f + sqrtf(1.0f - g2 * g2)) * g3) / g2);
+    R M_total = (m_1 + m_2) * R(4.925490947641267e-6);
+    w.f1 = R(0.018) / M_total;
+    w.f2 = R(0.5) * w.f_ringdown;
+    w.f3 = R(0.014) / M_total;
+    R g2 = w.c[5], g3 = w.c[6];
+    w.f4 = g2 >= R(1.0) ? math::fabs(w.f_ringdown + (-w.f_damping * g3) / g2)
+                      : math::fabs(w.f_ringdown + (w.f_damping * (-R(1.0) + math::sqrt(R(1.0) - g2 * g2)) * g3) / g2);
 
     // the phase: C1 matching at f1 and f2
     if (PHASE) {
-        float Mf1 = w.f1 * M_s, Mf2 = w.f2 * M_s;
-        float d_ins, d_int;
-        float phi_ins = inspiral_phase(w, Mf1, &d_ins);
-        float phi_int = intermediate_phase(w, Mf1, &d_int);
+        R Mf1 = w.f1 * M_s, Mf2 = w.f2 * M_s;
+        R d_ins, d_int;
+        R phi_ins = inspiral_phase(w, Mf1, &d_ins);
+        R phi_int = intermediate_phase(w, Mf1, &d_int);
         w.beta_1 = d_ins - d_int;
         w.beta_0 = phi_ins - w.beta_1 * Mf1 - phi_int;
-        float d_rd;
+        R d_rd;
         phi_int = intermediate_phase(w, Mf2, &d_int) + w.beta_1 * Mf2;
-        float phi_rd = ringdown_phase(w, Mf2, &d_rd);
+        R phi_rd = ringdown_phase(w, Mf2, &d_rd);
         w.alpha_1 = (d_int + w.beta_1) - d_rd;
         w.alpha_0 = phi_int + w.beta_0 - w.alpha_1 * Mf2 - phi_rd;
 
@@ -389,27 +436,28 @@ GWSL_HD PhenomD phenomd_setup(float M_c, float q, float chi_1, float chi_2, floa
 
     // the amplitude: the intermediate polynomial between f3 and f4
     if (AMPLITUDE) {
-        float d1, d3;
-        float v1 = inspiral_amplitude(w, w.f3 * M_s, &d1);
-        float v3 = ringdown_amplitude(w, w.f4 * M_s, &d3);
+        R d1, d3;
+        R v1 = inspiral_amplitude(w, w.f3 * M_s, &d1);
+        R v3 = ringdown_amplitude(w, w.f4 * M_s, &d3);
         intermediate_amplitude_coefficients(w.f3 * M_s, w.f4 * M_s, v1, w.c[3], v3, d1, d3, w.delta);
     }
-    w.amp_0 = sqrtf(2.0f / 3.0f * eta) * powf(PI, -1.0f / 6.0f) * (2.0f * sqrtf(5.0f / (64.0f * PI))) * M_s * M_s / MPC_S;
-    w.f_cut = floorf(F_CUT / M_s / df) * df;
+    w.amp_0 = math::sqrt(R(2.0) / R(3.0) * eta) * math::pow(R(PI_DOUBLE), -R(1.0) / R(6.0)) * (R(2.0) * math::sqrt(R(5.0) / (R(64.0) * R(PI_DOUBLE)))) * M_s * M_s / (R(3.085677581491367e22) / R(299792458.0));
+    w.f_cut = math::floor(R(0.2) / M_s / df) * df;
     return w;
 }
 
 // The amplitude at 1 Mpc and the phase of the (2, 2) mode at the frequency f [Hz]: h = amplitude exp(i phase).
-GWSL_HD void phenomd_amplitude_phase(const PhenomD& w, float f, float* amplitude, float* phase) {
-    float Mf = f * w.M_s;
+template <class R>
+GWSL_HD void phenomd_amplitude_phase(const PhenomDT<R>& w, R f, R* amplitude, R* phase) {
+    R Mf = f * w.M_s;
     bool inside = f < w.f_cut;                     // ripple cuts the ringdown amplitude and the phase there
-    float a;
-    if (f < w.f3) a = inspiral_amplitude(w, Mf, nullptr);
+    R a;
+    if (f < w.f3) a = inspiral_amplitude(w, Mf, static_cast<R*>(nullptr));
     else if (f < w.f4) a = w.delta[0] + Mf * (w.delta[1] + Mf * (w.delta[2] + Mf * (w.delta[3] + Mf * w.delta[4])));
-    else a = inside ? ringdown_amplitude(w, Mf, nullptr) : 0.0f;
-    *amplitude = w.amp_0 * powf(Mf, -7.0f / 6.0f) * a;
-    float psi = raw_phase(w, f) - (w.t_0 * (Mf - w.Mf_ref) + w.psi_ref);
-    *phase = inside ? -psi : -2.0f * PI;
+    else a = inside ? ringdown_amplitude(w, Mf, static_cast<R*>(nullptr)) : R(0.0);
+    *amplitude = w.amp_0 * math::pow(Mf, -R(7.0) / R(6.0)) * a;
+    R psi = raw_phase(w, f) - (w.t_0 * (Mf - w.Mf_ref) + w.psi_ref);
+    *phase = inside ? -psi : -R(2.0) * R(PI_DOUBLE);
 }
 
 }  // namespace gwsl
