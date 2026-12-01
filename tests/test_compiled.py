@@ -1,0 +1,83 @@
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from test_calibrated import prior as calibration_prior
+from test_calibrated import with_signal
+from test_kernels import BNS, bns_data
+from test_prior import TRIGGER, prior
+from test_relbin import P, arrival_times
+
+from gwsl import kernels
+from gwsl.coordinates import SamplingCoordinates, linear_free_shift, network_weights
+from gwsl.de import Chart, de_nested_sampling
+from gwsl.detectors import sidereal_time
+from gwsl.prior import PUBLISHED, TidalPrior
+
+pytestmark = pytest.mark.skipif(not kernels.available("cpu"), reason="the CPU kernel is not built")
+
+
+def setup(tidal):
+    """The compiled likelihood, the sampling coordinates and their box for a simulated signal."""
+    gmst = sidereal_time(TRIGGER)
+    if tidal:
+        fd, about, f_ref, relbin, waveform = bns_data(), BNS, 40.0, {"epsilon": 0.3, "df_max": 4.0}, "IMRPhenomD_NRTidalv2"
+        p = PUBLISHED["GW170817"]
+        base = TidalPrior(p["bounds"], p["lambda_max"], about["ra"], about["dec"])
+        fiducial = {k: about[k] for k in ("M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2")}
+    else:
+        fd, about, f_ref, relbin, waveform = with_signal(), P, 20.0, {}, "IMRPhenomD"
+        base = prior()
+        fiducial = {k: about[k] for k in ("M_c", "q", "chi_1", "chi_2")}
+    likelihood = kernels.binned_likelihood(fd, ["H1", "L1"], TRIGGER, f_ref, fiducial, arrival_times(about, fd),
+                                           waveform=waveform, calibration=calibration_prior(0.05, mu=0.01), **relbin)
+    shift = linear_free_shift(**likelihood.linear_free, waveform=waveform, f_ref=f_ref)
+    coordinates = SamplingCoordinates(base, network_weights(fd, ["H1", "L1"]), gmst, shift)
+    return likelihood, coordinates, coordinates.box(4000.0 if tidal else 2000.0), about
+
+
+def jax_density(likelihood, coordinates, box):
+    chart = Chart(coordinates.sampled, box)
+
+    def body(u):
+        c = chart.to_coordinates(u)
+        ll, shift = likelihood.with_shift(coordinates.to_physical(c, shift=0.0))
+        lp = coordinates.log_prior(c, shift)
+        return jnp.where(jnp.isfinite(lp) & jnp.isfinite(ll), ll + lp + chart.log_volume, -jnp.inf).astype(jnp.float32)
+
+    return jax.jit(jax.vmap(body)), chart
+
+
+@pytest.mark.parametrize("tidal", [False, True])
+def test_the_compiled_density_is_that_of_the_sampling_coordinates(tidal):
+    likelihood, coordinates, box, _ = setup(tidal)
+    reference, _ = jax_density(likelihood, coordinates, box)
+    compiled = kernels.density(likelihood, coordinates, box)
+    rng = np.random.default_rng(0)
+    d = len(coordinates.sampled)
+    with jax.enable_x64(False):
+        # points spread over the box, and points about the best of them
+        spread = rng.random((20000, d)).astype(np.float32)
+        best = spread[np.argsort(np.nan_to_num(np.asarray(reference(spread)), nan=-np.inf))[-20:]]
+        near = np.clip(np.repeat(best, 25, axis=0) + 3e-3 * rng.normal(size=(500, d)), 1e-6, 1 - 1e-6)
+        u = np.concatenate([near, spread[:500]]).astype(np.float32)
+        a, b = np.asarray(reference(u)), np.asarray(compiled(u))
+    assert np.array_equal(np.isfinite(a), np.isfinite(b))
+    # the same support, and the same density up to the rounding of single precision, which grows with |ln L|
+    finite = np.isfinite(a)
+    assert finite.sum() > 100
+    tolerance = (0.2 if tidal else 0.05) + 1e-4 * np.abs(a[finite])
+    assert np.all(np.abs(a - b)[finite] < tolerance)
+
+
+@pytest.mark.parametrize("sampler", ["de", "latent"])
+def test_a_compiled_stage_gives_the_evidence_of_the_jax_sampler(sampler):
+    likelihood, coordinates, box, _ = setup(False)
+    settings = {"n_live": 512, "n_delete": 256, "seed": 3, "log": None}
+    reference = de_nested_sampling(likelihood, coordinates, box, n_steps=40, dtype=jnp.float32, **settings)
+    if sampler == "de":
+        run = kernels.de_nested_sampling(likelihood, coordinates, box, n_steps=40, **settings)
+    else:
+        run = kernels.latent_nested_sampling(likelihood, coordinates, box, n_blocks=2, mode_keys=["iota"], **settings)
+    error = np.hypot(run.log_evidence_error, reference.log_evidence_error)
+    assert abs(run.log_evidence - reference.log_evidence) < 4 * error
