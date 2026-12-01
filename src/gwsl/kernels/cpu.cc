@@ -574,3 +574,33 @@ extern "C" int gwsl_xphm_st_pieces(int n, const double* params, int n_f, const d
     }
     return 0;
 }
+
+// The exact likelihood of the refits of IMRPhenomXPHM (exact.h), called from Python with ctypes. candidates: (n,
+// XP_COUNT) m_1, m_2, chi_1, chi_2 (LAL's frame), iota, d_L, ra, dec, psi, t_c; settings: f_min, delta_f, f_top, tol of
+// the SpinTaylor angles
+extern "C" int gwsl_exact_precessing_log_likelihood(int n_frequencies, int n_detectors, int n_nodes, const double* f,
+                                                    const double* data, const double* weight, const double* basis,
+                                                    const double* detectors, const double* variances, double df,
+                                                    double f_ref, double t_trigger, double gmst, double shift_max,
+                                                    int spintaylor, const double* settings, int n_phase, double prune,
+                                                    int n, const double* candidates, double* out) {
+    if (n_nodes != gwsl::EXACT_NODES || n_detectors > gwsl::MAX_DETECTORS || n_phase < 1) return 1;
+    gwsl::ExactTables t = {};
+    t.n_frequencies = n_frequencies;
+    t.n_detectors = n_detectors;
+    t.n_nodes = n_nodes;
+    t.f = f;
+    t.data = data;
+    t.weight = weight;
+    t.basis = basis;
+    t.detectors = detectors;
+    t.df = df;
+    t.f_ref = f_ref;
+    t.t_trigger = t_trigger;
+    t.gmst = gmst;
+    t.calibration_shift_max = shift_max;
+    gwsl::finish_exact_tables(t, variances);
+    const gwsl::ExactPrecessing x = {spintaylor, {settings[0], settings[1], settings[2], settings[3]}, n_phase, prune};
+    gwsl::exact_precessing_log_likelihoods(t, x, n, candidates, out);
+    return 0;
+}

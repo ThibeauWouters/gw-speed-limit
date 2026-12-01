@@ -222,6 +222,65 @@ EXACT_KEYS = {"IMRPhenomD": ["M_c", "q", "chi_1", "chi_2", "d_L", "iota", "ra", 
                                        "dec", "psi", "t_c"]}
 
 
+EXACT_PRUNE = 50.0      # the calibration term of the exact likelihood at the phases within this of the largest ln L
+
+
+def exact_precessing_likelihood(fd, detectors, trigger_time, f_ref, calibration, waveform="IMRPhenomXPHM",
+                                prune=EXACT_PRUNE):
+    """The likelihood of ``gwsl.likelihood.precessing_likelihood`` with the calibration marginal (the same arguments)
+    on the CPU in double precision (``exact.h``), for the refits of the fiducial, as the reference design's CPU refit
+    computes it: with the SpinTaylor angles for ``IMRPhenomXPHM-SpinTaylor`` (or ``IMRPhenomXPHM_SpinTaylor``), the
+    calibration term at the phases within ``prune`` of the largest ln L. A function of a dict of arrays of the
+    parameters of ``gwsl.likelihood.precessing_likelihood`` that returns their log likelihoods (a NumPy array); None
+    where the kernel has not been built or the calibration splines do not have the number of nodes of the kernel."""
+    from ..calibration import calibrated, spline_basis, variances
+    from ..detectors import detector, sidereal_time
+    from ..likelihood import N_PHASE
+    from ..prior import component_masses, lal_frame_spins
+
+    if not available("cpu") or any(len(calibration[d]["f"]) != EXACT_NODES for d in detectors):
+        return None
+    f_lo, f_top = float(fd.f[0]), float(fd.f[-1])
+    fd = calibrated(fd, calibration)
+    f = np.ascontiguousarray(fd.f, float)
+    weight = np.stack([4 * fd.df / np.asarray(fd.psd[d], float) for d in detectors])
+    data = np.stack([np.conj(np.asarray(fd.data[d])) * w for d, w in zip(detectors, weight, strict=True)])
+    data = np.ascontiguousarray(np.stack([data.real, data.imag], axis=-1))
+    basis = np.ascontiguousarray(np.stack([spline_basis(fd.f, calibration[d]["f"]) for d in detectors]), float)
+    geometry = np.ascontiguousarray(np.stack([np.concatenate([detector(d).tensor.ravel(), detector(d).vertex])
+                                              for d in detectors]), float)
+    sigma2 = np.ascontiguousarray(variances(calibration, detectors), float)
+    settings = np.asarray([f_lo, fd.df, f_top, SPINTAYLOR_TOLERANCE], float)
+    lib = ctypes.cdll.LoadLibrary(str(library("cpu")))
+    entry = lib.gwsl_exact_precessing_log_likelihood
+    entry.restype = ctypes.c_int
+    pointer = lambda a: a.ctypes.data_as(ctypes.c_void_p)
+    fixed = (ctypes.c_int(len(f)), ctypes.c_int(len(detectors)), ctypes.c_int(EXACT_NODES), pointer(f), pointer(data),
+             pointer(weight), pointer(basis), pointer(geometry), pointer(sigma2), ctypes.c_double(fd.df),
+             ctypes.c_double(f_ref), ctypes.c_double(trigger_time - fd.t_start),
+             ctypes.c_double(sidereal_time(trigger_time)), ctypes.c_double(CALIBRATION_SHIFT_MAX),
+             ctypes.c_int(waveform != "IMRPhenomXPHM"), pointer(settings), ctypes.c_int(N_PHASE),
+             ctypes.c_double(prune))
+
+    @jax.jit
+    def source(p):          # m_1, m_2, the spins in LAL's frame and iota of each candidate
+        iota, chi_1, chi_2 = jax.vmap(lambda q: lal_frame_spins(q, f_ref))(p)
+        m_1, m_2 = component_masses(p["M_c"], p["q"])
+        return jnp.concatenate([m_1[:, None], m_2[:, None], chi_1, chi_2, iota[:, None]], axis=1)
+
+    def log_likelihood(p):
+        keys = ("M_c", "q", "a_1", "a_2", "tilt_1", "tilt_2", "phi_12", "phi_jl", "theta_jn")
+        frame = np.asarray(source({k: jnp.asarray(np.asarray(p[k], float)) for k in keys}), float)
+        extrinsic = np.stack([np.asarray(p[k], float) for k in ("d_L", "ra", "dec", "psi", "t_c")], axis=1)
+        candidates = np.ascontiguousarray(np.concatenate([frame, extrinsic], axis=1))
+        out = np.empty(len(candidates))
+        if entry(*fixed, ctypes.c_int(len(candidates)), pointer(candidates), pointer(out)) != 0:
+            raise RuntimeError("the exact likelihood kernel failed")
+        return out
+
+    return log_likelihood
+
+
 
 class CompiledPrecessingLikelihood:
     """The likelihood of ``gwsl.relbin.precessing_binned_likelihood`` (with ``single=True``) as a compiled kernel, for
@@ -282,7 +341,7 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, w
         raise NotImplementedError(f"no compiled likelihood for {waveform}")
     if waveform == "IMRPhenomXPHM_SpinTaylor" and "pieces" not in relbin:     # the summary data of the same waveform
         f_lo = float(fd.f[0] if f_min is None else f_min)
-        relbin["pieces"] = spintaylor_pieces(f_lo, float(fd.df), float(fd.f[-1])).fiducial
+        relbin["pieces"] = spintaylor_pieces(f_lo, float(fd.df), float(fd.f[-1]))
     jax_l = jax_likelihood(fd, detectors, trigger_time, f_ref, fiducial, single=True, calibration=calibration, **relbin)
     s = jax_l.summary
     f_e, dets = np.asarray(s["f_edges"], float), s["detectors"]
@@ -328,10 +387,9 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, w
 
 def spintaylor_pieces(f_min, delta_f, f_top, tolerance=SPINTAYLOR_TOLERANCE):
     """The modes of IMRPhenomXPHM with the SpinTaylor angles (and LAL's MSA fallback) from the compiled waveform on the
-    CPU (``xphm_st.h``), for the summary data of the fiducial and the exact likelihood of the refits. Returns a function
-    of the arguments of ``gwsl.xphm.mode_pieces`` (at zero phase) with its results, usable in JAX on any device (a
-    host callback), and its ``fiducial`` form, a function of physical parameters, frequencies and f_ref, as the
-    ``pieces`` of ``gwsl.relbin.precessing_binned_likelihood``."""
+    CPU (``xphm_st.h``), for the summary data of the fiducial: a function of the physical parameters, the frequencies and
+    f_ref that returns h, t_plus and t_cross as ``gwsl.xphm.mode_pieces`` (the ``pieces`` of
+    ``gwsl.relbin.precessing_binned_likelihood``)."""
     from ..prior import component_masses, lal_frame_spins
 
     if not available("cpu"):
@@ -342,36 +400,19 @@ def spintaylor_pieces(f_min, delta_f, f_top, tolerance=SPINTAYLOR_TOLERANCE):
     settings = np.asarray([f_min, delta_f, f_top, tolerance], float)
     pointer = lambda a: a.ctypes.data_as(ctypes.c_void_p)
 
-    def host(m_1, m_2, chi_1, chi_2, d_L, iota, f, f_ref):
-        batch = np.shape(m_1)
-        params = np.ascontiguousarray(np.concatenate(
-            [np.reshape(m_1, (-1, 1)), np.reshape(m_2, (-1, 1)), np.reshape(chi_1, (-1, 3)), np.reshape(chi_2, (-1, 3)),
-             np.reshape(d_L, (-1, 1)), np.reshape(iota, (-1, 1))], axis=1), float)
-        f = np.ascontiguousarray(np.reshape(f, (-1, np.shape(f)[-1]))[0], float)
-        n, n_f = len(params), len(f)
-        out = np.empty((n, 3, 5, n_f, 2))
-        ok = np.empty(n, np.int32)
-        if entry(ctypes.c_int(n), pointer(params), ctypes.c_int(n_f), pointer(f), ctypes.c_double(f_ref),
-                 pointer(settings), pointer(out), pointer(ok)) != 0:
-            raise RuntimeError("the SpinTaylor pieces kernel failed")
-        z = (out[..., 0] + 1j * out[..., 1]).reshape(batch + (3, 5, n_f))
-        return z[..., 0, :, :], z[..., 1, :, :], z[..., 2, :, :], ok.astype(bool).reshape(batch)
-
-    def pieces(m_1, m_2, chi_1, chi_2, distance, inclination, phi_ref, f, f_ref):
-        n_f = jnp.shape(f)[-1]
-        shape = jax.ShapeDtypeStruct((5, n_f), jnp.complex128)
-        result = (shape, shape, shape, jax.ShapeDtypeStruct((), jnp.bool_))
-        call = lambda *a: host(*a, f_ref)
-        return jax.pure_callback(call, result, m_1, m_2, chi_1, chi_2, distance, inclination, f,
-                                 vmap_method="broadcast_all")
-
-    def fiducial(p, f, f_ref):
+    def pieces(p, f, f_ref):
         iota, chi_1, chi_2 = (np.asarray(x, float) for x in lal_frame_spins(p, f_ref))
         m_1, m_2 = (float(x) for x in component_masses(p["M_c"], p["q"]))
-        h, t_plus, t_cross, _ = host(m_1, m_2, chi_1, chi_2, 1.0, iota, np.asarray(f, float), f_ref)
-        return h, t_plus, t_cross
+        params = np.ascontiguousarray(np.concatenate([[m_1, m_2], chi_1, chi_2, [1.0, float(iota)]]), float)
+        f = np.ascontiguousarray(np.asarray(f, float))
+        out = np.empty((3, 5, len(f), 2))
+        ok = np.empty(1, np.int32)
+        if entry(ctypes.c_int(1), pointer(params), ctypes.c_int(len(f)), pointer(f), ctypes.c_double(f_ref),
+                 pointer(settings), pointer(out), pointer(ok)) != 0:
+            raise RuntimeError("the SpinTaylor pieces kernel failed")
+        z = out[..., 0] + 1j * out[..., 1]
+        return z[0], z[1], z[2]
 
-    pieces.fiducial = fiducial
     return pieces
 
 
