@@ -52,12 +52,8 @@ GWSL_HD NRTidal nrtidal_setup(float M_c, float q, float chi_1, float chi_2, floa
     w.bbh = phenomd_setup<PARTS>(M_c, q, chi_1, chi_2, f_ref, df, qnm, quad_1 - 1.0f, quad_2 - 1.0f);
     float m_1 = w.bbh.m_1, m_2 = w.bbh.m_2, M = m_1 + m_2;
     float X1 = m_1 / M, X2 = m_2 / M;
-#ifdef __CUDA_ARCH__
-    const float X1_5 = X1 * X1 * X1 * X1 * X1, X2_5 = X2 * X2 * X2 * X2 * X2;
-#else
-    const float X1_5 = powf(X1, 5.0f), X2_5 = powf(X2, 5.0f);
-#endif
-    w.kappa = (3.0f / 13.0f) * ((1.0f + 12.0f * X2 / X1) * X1_5 * lambda_1 + (1.0f + 12.0f * X1 / X2) * X2_5 * lambda_2);
+    w.kappa = (3.0f / 13.0f) * ((1.0f + 12.0f * X2 / X1) * powf(X1, 5.0f) * lambda_1
+                                + (1.0f + 12.0f * X1 / X2) * powf(X2, 5.0f) * lambda_2);
     // the spin terms use the masses in seconds, as ripple does
     float m1_s = m_1 * MTSUN, m2_s = m_2 * MTSUN, M_s = m1_s + m2_s;
     w.X1 = m1_s / M_s;
@@ -65,11 +61,7 @@ GWSL_HD NRTidal nrtidal_setup(float M_c, float q, float chi_1, float chi_2, floa
     if (AMPLITUDE) {
         // the merger frequency (eq. 11 of 1804.02235)
         float k = w.kappa;
-#ifdef __CUDA_ARCH__
-        float Q_0 = 0.3586f / sqrtf(m1_s / m2_s);
-#else
         float Q_0 = 0.3586f * powf(m1_s / m2_s, -0.5f);
-#endif
         float m_omega = Q_0 * (1.0f + 3.35411203e-2f * k + 4.31460284e-5f * k * k)
                       / (1.0f + 7.54224145e-2f * k + 2.23626859e-4f * k * k);
         w.f_merger = m_omega / (M * MTSUN) / (2.0f * PI);

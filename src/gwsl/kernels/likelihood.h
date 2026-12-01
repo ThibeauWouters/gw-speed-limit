@@ -139,10 +139,8 @@ GWSL_HD Response response(const Tables& t, int d, float ra, float dec, float psi
     const float* tensor = t.detectors + 13 * d;
     const float* vertex = tensor + 9;
     float phi = ra - gmst, theta = PI / 2.0f - dec;
-    float sin_phi, cos_phi, sin_theta, cos_theta, sin_psi, cos_psi;
-    sin_cos_angle(phi, &sin_phi, &cos_phi);
-    sin_cos_angle(theta, &sin_theta, &cos_theta);
-    sin_cos_angle(psi, &sin_psi, &cos_psi);
+    float sin_phi = sinf(phi), cos_phi = cosf(phi), sin_theta = sinf(theta), cos_theta = cosf(theta);
+    float sin_psi = sinf(psi), cos_psi = cosf(psi);
     float u[3] = {cos_phi * cos_theta, cos_theta * sin_phi, -sin_theta};
     float v[3] = {-sin_phi, cos_phi, 0.0f};
     float m[3], n[3];
@@ -168,10 +166,8 @@ GWSL_HD Response response_rate(const Tables& t, int d, float ra, float dec, floa
     const float* tensor = t.detectors + 13 * d;
     const float* vertex = tensor + 9;
     float phi = ra - gmst, theta = PI / 2.0f - dec;
-    float sin_phi, cos_phi, sin_theta, cos_theta, sin_psi, cos_psi;
-    sin_cos_angle(phi, &sin_phi, &cos_phi);
-    sin_cos_angle(theta, &sin_theta, &cos_theta);
-    sin_cos_angle(psi, &sin_psi, &cos_psi);
+    float sin_phi = sinf(phi), cos_phi = cosf(phi), sin_theta = sinf(theta), cos_theta = cosf(theta);
+    float sin_psi = sinf(psi), cos_psi = cosf(psi);
     float u[3] = {cos_phi * cos_theta, cos_theta * sin_phi, -sin_theta};
     float v[3] = {-sin_phi, cos_phi, 0.0f};
     // the derivatives with respect to phi = ra - gmst, whose derivative with respect to gmst is -1
@@ -213,7 +209,7 @@ GWSL_HD float linear_free_shift(const Tables& t, float sum) {
 GWSL_HD Extrinsic extrinsic_scalars(const float* p, float shift) {
     Extrinsic x;
     x.t_c = p[T_C] + shift;
-    x.cos_iota = cos_angle(p[IOTA]);
+    x.cos_iota = cosf(p[IOTA]);
     x.plus = 0.5f * (1.0f + x.cos_iota * x.cos_iota);
     x.inv_distance = 1.0f / p[D_L];
     return x;

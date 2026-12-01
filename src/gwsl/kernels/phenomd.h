@@ -45,64 +45,6 @@ GWSL_HD void sin_cos(float x, float* s, float* c) {
     *c = ((q + 1) & 2) ? -cc : cc;
 }
 
-// The elementary functions of the set-ups and the chart, for the arguments that occur there: the library's on the CPU;
-// on the GPU, shorter forms of the same accuracy (a few units in the last place), as the library's carry long paths
-// for arguments that do not occur here (the reduction of large angles, the general power).
-GWSL_HD void sin_cos_angle(float x, float* s, float* c) {          // |x| up to a few hundred
-#ifdef __CUDA_ARCH__
-    sin_cos(x, s, c);
-#else
-    *s = sinf(x);
-    *c = cosf(x);
-#endif
-}
-
-GWSL_HD float sin_angle(float x) {
-    float s, c;
-    sin_cos_angle(x, &s, &c);
-    return s;
-}
-
-GWSL_HD float cos_angle(float x) {
-    float s, c;
-    sin_cos_angle(x, &s, &c);
-    return c;
-}
-
-GWSL_HD float pow_3_4(float x) {                                   // x^(3/4)
-#ifdef __CUDA_ARCH__
-    float r = sqrtf(x);
-    return r * sqrtf(r);
-#else
-    return powf(x, 0.75f);
-#endif
-}
-
-GWSL_HD float pow_m7_6(float x) {                                  // x^(-7/6)
-#ifdef __CUDA_ARCH__
-    return 1.0f / (x * cbrtf(sqrtf(x)));
-#else
-    return powf(x, -7.0f / 6.0f);
-#endif
-}
-
-GWSL_HD float pow_5_6(float x) {                                   // x^(5/6)
-#ifdef __CUDA_ARCH__
-    return x / cbrtf(sqrtf(x));
-#else
-    return powf(x, 5.0f / 6.0f);
-#endif
-}
-
-GWSL_HD float pow_3_5(float x) {                                   // x^(3/5)
-#ifdef __CUDA_ARCH__
-    return exp2f(0.6f * log2f(x));
-#else
-    return powf(x, 0.6f);
-#endif
-}
-
-
 // ripple's PhenomD_coeff_table: the 19 phenomenological coefficients, each a polynomial in eta and chi_PN - 1
 GWSL_TABLE float COEFFICIENTS[19][11] = {
     {3931.89794921875f, -17395.7578125f, 3132.37548828125f, 343965.875f, -1216256.625f, -70698.0078125f, 1383907.125f,
@@ -224,7 +166,7 @@ GWSL_HD float ringdown_phase(const PhenomD& w, float Mf, float* derivative) {
     const float* c = w.c;
     float Mf_rd = w.f_ringdown * w.M_s, Mf_damp = w.f_damping * w.M_s;
     float y = (Mf - c[18] * Mf_rd) / Mf_damp;
-    float q = pow_3_4(Mf);
+    float q = powf(Mf, 0.75f);
     if (derivative) *derivative = (c[14] + c[15] / (Mf * Mf) + c[16] * q / Mf + c[17] / (Mf_damp * (1.0f + y * y))) / w.eta;
     return (c[14] * Mf - c[15] / Mf + 4.0f * c[16] * q / 3.0f + c[17] * atanf(y)) / w.eta;
 }
@@ -299,7 +241,7 @@ GWSL_HD float raw_phase(const PhenomD& w, float f) {
 // The component masses for a chirp mass and mass ratio, as ripple's Mc_eta_to_ms
 GWSL_HD void component_masses(float M_c, float q, float* m_1, float* m_2) {
     float eta = q / ((1.0f + q) * (1.0f + q));
-    float M = M_c / pow_3_5(eta);
+    float M = M_c / powf(eta, 0.6f);
     *m_2 = 0.5f * (M - sqrtf(fmaxf(M * M - 4.0f * M * M * eta, 0.0f)));
     *m_1 = M - *m_2;
 }
@@ -504,8 +446,8 @@ GWSL_HD MassPowers mass_powers(const PhenomD& w) {
     m.log_pi_m = logf(PI * w.M_s);
     m.m13 = cbrtf(w.M_s);
     m.log_m = logf(w.M_s);
-    m.m34 = pow_3_4(w.M_s);
-    m.mm76 = pow_m7_6(w.M_s);
+    m.m34 = powf(w.M_s, 0.75f);
+    m.mm76 = powf(w.M_s, -7.0f / 6.0f);
     m.inv_m = 1.0f / w.M_s;
     m.inv_eta = 1.0f / w.eta;
     m.pref = 3.0f / (128.0f * w.eta);

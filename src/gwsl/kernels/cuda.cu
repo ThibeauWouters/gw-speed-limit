@@ -3,10 +3,7 @@
 // warp; the last step, the marginalisation, runs on the first thread of the warp. The workspace of the points is
 // scratch memory from XLA. The density and the DE stage run in the staged form of staged.cuh.
 //
-// Built with nvcc -O3 -arch=<the GPU's> -ftz=true -prec-div=false -prec-sqrt=false: division and the square root
-// to within 2 units in the last place rather than correctly rounded, which changes the density by less than the
-// rounding of its single precision does (the differences of the density at the peak of GW150914 are the same as those
-// between the CPU and the GPU) and shortens the set-up of the waveform by a factor of three.
+// Built as the reference design's kernels are, with nvcc -O3 -arch=<the GPU's> -use_fast_math.
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -303,7 +300,7 @@ static ffi::Error density_cuda(cudaStream_t stream, ffi::ScratchAllocator scratc
     bool staged = false;
     ffi::Error error = device_tables(stream, scratch, t, &stage, &staged);
     if (error.failure()) return error;
-    const int group = staged && !getenv("GWSL_WARP_STAGE") ? choose_group(stage) : -1;
+    const int group = staged && !getenv("GWSL_WARP_STAGE") ? choose_group(stage, t.n_detectors) : -1;
     std::vector<float> chart_host(CHART_SIZE);
     cudaMemcpyAsync(chart_host.data(), chart.typed_data(), sizeof(float) * CHART_SIZE, cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
@@ -343,7 +340,7 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
     bool staged = false;
     ffi::Error error = device_tables(stream, scratch, t, &stage, &staged);
     if (error.failure()) return error;
-    const int group = staged && !getenv("GWSL_WARP_STAGE") ? choose_group(stage, n_delete) : -1;
+    const int group = staged && !getenv("GWSL_WARP_STAGE") ? choose_group(stage, t.n_detectors, n_delete) : -1;
     const int N = (int)u0.dimensions()[0], d = (int)u0.dimensions()[1], K = n_delete, H = (N - K) / 2;
     // the inputs on the host
     std::vector<float> chart_host(CHART_SIZE), u(N * d), l(N), lx0(1);
