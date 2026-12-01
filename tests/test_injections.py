@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from scipy.signal.windows import tukey
 
 from gwsl.data import Event, frequency_domain
@@ -40,3 +41,10 @@ def test_the_signal_is_added_to_the_noise_and_has_its_optimal_snr():
     rho2 = sum(4 * with_signal.df * np.sum(np.abs(with_signal.data[det] - noise.data[det]) ** 2 / with_signal.psd[det])
                for det in with_signal.data)
     assert abs(np.sqrt(rho2) / optimal_snr(sim, SIGNAL) - 1) < 0.01
+
+
+def test_the_design_curves_cover_virgo_and_a_simulator_refuses_a_waveform_it_cannot_simulate():
+    f, psd = design_psd("V1")
+    assert f[0] == 10.0 and 3e-24 < np.sqrt(psd[np.searchsorted(f, 200.0)]) < 6e-24
+    with pytest.raises(NotImplementedError):
+        Simulator(Event("test", ["H1", "L1"], {}, {}, SETTINGS, {}, {}), "IMRPhenomXPHM")
