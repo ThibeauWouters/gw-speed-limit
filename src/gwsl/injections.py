@@ -5,14 +5,18 @@ the event plus Gaussian noise of a design sensitivity, and the PSD is that desig
 trigger time, the segment, the window, the band, the prior and the settings of the analysis) is that of the event, so
 that the injection is analysed exactly as the event is, by the same code.
 
-The signal is the model of the exact likelihood, i.e. IMRPhenomD projected onto each detector, at the parameters of the
-draw and with a phase drawn uniformly, which the likelihood marginalises over. It is built on the frequencies of the
+The signal is the model of the exact likelihood of the waveform (IMRPhenomD by default) projected onto each detector, at
+the parameters of the draw and with a phase drawn uniformly, which the likelihood marginalises over: for the
+aligned-spin models (``gwsl.waveforms.WAVEFORMS``) the phase multiplies the whole waveform, and for
+IMRPhenomXPHM-SpinTaylor (``gwsl.xphm_st``) each mode by exp(i m' phase), as in the likelihood. It is built on the frequencies of the
 segment from half a hertz below the band, where it is switched on with a half-cosine, up to the Nyquist frequency.
 The noise has independent real and imaginary parts in each frequency bin, with variance S / (4 df) each, wherever the
-design curve is defined. Both are transformed to a time series of the length, sampling rate and start of the segment.
+design curve is defined (aLIGO for the LIGO detectors, AdV for Virgo). Both are transformed to a time series of the length, sampling rate and start of the segment.
 
 A set of injections is selected as a search would select candidates: we keep the draws whose network signal-to-noise
-ratio, as found by the search of the pipeline (``gwsl.search``) on the simulated data, is at least ``SNR_MIN``.
+ratio, as found by the search of the pipeline (``gwsl.search``, with the bank and filter of the waveform in
+``gwsl.rungs.SETTINGS``) on the simulated data, is at least ``SNR_MIN``. The draws come from the prior of the waveform
+(``gwsl.run.prior_of``).
 """
 from dataclasses import replace
 from pathlib import Path
@@ -23,12 +27,12 @@ import numpy as np
 
 from .data import frequency_domain
 from .detectors import OMEGA_EARTH, detector, project, response, sidereal_time
-from .prior import Prior, lvk_bounds
 from .search import matched_filter, template_bank
-from .waveforms import phenomd
+from .waveforms import WAVEFORMS
 
 PSD = Path(__file__).parent / "psd"
-DESIGN = {"H1": "LIGO-T1800044-v5-aLIGO_DESIGN.txt", "L1": "LIGO-T1800044-v5-aLIGO_DESIGN.txt"}
+DESIGN = {"H1": "LIGO-T1800044-v5-aLIGO_DESIGN.txt", "L1": "LIGO-T1800044-v5-aLIGO_DESIGN.txt",
+          "V1": "LIGO-P1200087-v42-AdV_DESIGN.txt"}
 SNR_MIN = 12.0         # the smallest network signal-to-noise ratio of the search for a draw to be kept
 RAMP = 0.5             # the width of the half-cosine that switches the signal on below the band [Hz]
 SEED = 20261130        # the root of every random stream of a set
@@ -37,7 +41,8 @@ SEED = 20261130        # the root of every random stream of a set
 def design_psd(det):
     """The design sensitivity of a detector, as the frequencies [Hz] and the one-sided PSD [1 / Hz].
 
-    The aLIGO curve (LIGO-T1800044-v5) is used for both LIGO detectors. The files hold the amplitude spectral density.
+    The aLIGO curve (LIGO-T1800044-v5) is used for both LIGO detectors, and the AdV curve (LIGO-P1200087-v42, as
+    bilby has it) for Virgo. The files hold the amplitude spectral density.
     """
     f, asd = np.loadtxt(PSD / DESIGN[det], unpack=True)
     return f, asd ** 2
@@ -48,11 +53,13 @@ class Simulator:
 
     Args:
         event: the event (a ``gwsl.data.Event``) whose settings are kept.
+        waveform: the waveform model of the signal, one of ``gwsl.waveforms.WAVEFORMS`` or
+            "IMRPhenomXPHM-SpinTaylor".
     """
 
-    def __init__(self, event):
+    def __init__(self, event, waveform="IMRPhenomD"):
         s = event.settings
-        self.event = event
+        self.event, self.waveform = event, waveform
         start = s["trigger_time"] + s["post_trigger_duration"] - s["duration"]
         self.rate = s["sampling_frequency"]
         self.n = round(s["duration"] * self.rate)
@@ -72,22 +79,50 @@ class Simulator:
         self.gmst = sidereal_time(s["trigger_time"])
         self.dets = [detector(det) for det in event.detectors]
         self.t_trigger = s["trigger_time"] - start
+        if waveform == "IMRPhenomXPHM-SpinTaylor":
+            from .run import prior_of, spintaylor_settings
+
+            f_on = self.f[self.on]
+            self.static = spintaylor_settings(prior_of(event, waveform).bounds, float(f_on[0]), s["f_ref"], self.df,
+                                              float(f_on[-1]))
+        elif waveform not in WAVEFORMS:
+            raise NotImplementedError(f"injections of {waveform} are not simulated")
         self._signal = jax.jit(self._signal_fn)
+
+    def _polarisations(self, f, p, phase):
+        """h_+ and h_x at the frequencies f, for the reference phase ``phase``, and whether the waveform could be
+        computed."""
+        f_ref = self.event.settings["f_ref"]
+        if self.waveform in WAVEFORMS:
+            h_plus, h_cross = WAVEFORMS[self.waveform](f, p, f_ref)
+            return h_plus * jnp.exp(1j * phase), h_cross * jnp.exp(1j * phase), jnp.array(True)
+        from . import xphm_st
+        from .prior import component_masses, lal_frame_spins
+
+        iota, chi_1, chi_2 = lal_frame_spins(p, f_ref)
+        m_1, m_2 = component_masses(p["M_c"], p["q"])
+        h, t_plus, t_cross, ok = xphm_st.mode_pieces(m_1, m_2, chi_1, chi_2, p["d_L"], iota, 0.0, f, f_ref,
+                                                     float(self.f[self.on][0]), self.df,
+                                                     **self.static)
+        h = h * jnp.exp(1j * phase * jnp.asarray(xphm_st.M_PRIME))[:, None]
+        return jnp.sum(h * t_plus, axis=0), jnp.sum(h * t_cross, axis=0), ok
 
     def _signal_fn(self, p, phase):
         f = jnp.asarray(self.f[self.on])
-        h_plus, h_cross = phenomd(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"], p["d_L"], p["iota"],
-                                  self.event.settings["f_ref"])
-        h_plus, h_cross = (h * jnp.exp(1j * phase) * self.taper for h in (h_plus, h_cross))
+        h_plus, h_cross, ok = self._polarisations(f, p, phase)
+        h_plus, h_cross = (h * self.taper for h in (h_plus, h_cross))
         out = []
         for det in self.dets:
             f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], self.gmst + OMEGA_EARTH * p["t_c"])
             out.append(project(f, h_plus, h_cross, f_plus, f_cross, self.t_trigger + p["t_c"] + delay))
-        return jnp.stack(out)
+        return jnp.stack(out), ok
 
     def signal(self, parameters, phase):
         """The signal in each detector on the frequencies of the segment, in strain / Hz."""
-        h = np.asarray(self._signal({k: jnp.asarray(v) for k, v in parameters.items()}, phase))
+        h, ok = self._signal({k: jnp.asarray(v) for k, v in parameters.items()}, phase)
+        h = np.asarray(h)
+        if not bool(ok) or not np.all(np.isfinite(h)):
+            raise ValueError(f"the {self.waveform} signal could not be computed at {parameters}")
         out = {}
         for det, h_det in zip(self.event.detectors, h, strict=True):
             out[det] = np.zeros(len(self.f), complex)
@@ -128,27 +163,38 @@ def optimal_snr(simulator, parameters):
     return float(np.sqrt(rho2))
 
 
-def draw_set(event, n, snr_min=SNR_MIN, seed=SEED, log=print):
+def draw_set(event, n, snr_min=SNR_MIN, seed=SEED, log=print, waveform="IMRPhenomD", first=0, n_draws=None):
     """Draw a set of injections for an event.
 
-    Draws come from the prior of the event in order, each with its own phase and noise (seeded from ``seed`` and the
+    Draws come from the prior of the event for the waveform in order, each with its own phase and noise (seeded from ``seed`` and the
     number of the draw), and the first ``n`` whose search signal-to-noise ratio is at least ``snr_min`` are kept.
 
     Returns:
         The kept injections, and a record of every draw: its number, physical parameters, phase, optimal and search
         signal-to-noise ratios, and whether it was kept. An injection is rebuilt from its record with ``rebuild``.
+
+    The draws come in batches of 256, each seeded by its first draw, so that a long set can be drawn in pieces: with
+    ``first`` (a multiple of 256) and ``n_draws``, only the draws from ``first`` to ``first + n_draws`` are made, and
+    joining the pieces in order gives the draws of the whole set.
     """
-    s = event.settings
-    prior = Prior(lvk_bounds(event.priors, s["trigger_time"]), event.detectors, sidereal_time(s["trigger_time"]))
-    simulator = Simulator(event)
-    bank = template_bank(prior.bounds.M_c, prior.bounds.q_min)
+    from .rungs import SETTINGS
+    from .run import prior_of
+
+    prior = prior_of(event, waveform)
+    simulator = Simulator(event, waveform)
+    search = SETTINGS.get(waveform, SETTINGS["IMRPhenomD"])      # the precessing models start from IMRPhenomD's search
+    bank = template_bank(prior.bounds.M_c, prior.bounds.q_min, **search["bank"])
     to_physical = jax.jit(jax.vmap(prior.to_physical))
-    draws, kept, i = [], [], 0
-    while len(kept) < n:
+    if first % 256:
+        raise ValueError("a piece of a set starts at a multiple of 256 draws")
+    last = np.inf if n_draws is None else first + n_draws
+    draws, kept, i = [], [], first
+    while len(kept) < n and i < last:
         batch = prior.sample(np.random.default_rng([seed, 0, i]), 256)
         physical = {k: np.asarray(v) for k, v in to_physical({k: jnp.asarray(v) for k, v in batch.items()}).items()}
-        for j in range(256):
-            record = _draw(simulator, bank, {k: float(v[j]) for k, v in physical.items()}, seed, i + j, snr_min)
+        for j in range(min(256, last - i)):
+            record = _draw(simulator, bank, search["filter"], {k: float(v[j]) for k, v in physical.items()}, seed,
+                           i + j, snr_min)
             draws.append(record)
             if record["kept"]:
                 kept.append(record)
@@ -160,25 +206,28 @@ def draw_set(event, n, snr_min=SNR_MIN, seed=SEED, log=print):
     return kept, draws
 
 
-def _draw(simulator, bank, parameters, seed, i, snr_min):
+def _draw(simulator, bank, search, parameters, seed, i, snr_min):
     rng = np.random.default_rng([seed, 1, i])
     phase = 2 * np.pi * rng.random()
     event = simulator.event_with(parameters, phase, rng)
     s = event.settings
     fd = frequency_domain(event)
-    rho2, _ = matched_filter(fd, event.detectors, s["trigger_time"] - fd.t_start, s["f_ref"])(*bank)
+    rho2, _ = matched_filter(fd, event.detectors, s["trigger_time"] - fd.t_start, s["f_ref"], **search)(*bank)
     snr = float(np.sqrt(np.max(np.asarray(rho2).sum(axis=1))))
     return {"draw": i, "parameters": parameters, "phase": phase, "snr_optimal": optimal_snr(simulator, parameters),
             "snr_search": snr, "kept": snr >= snr_min}
 
 
-_SIMULATOR = []           # the simulator of the last event, reused by ``rebuild`` with its compiled signal
+_SIMULATOR = []           # the simulator of the last event and waveform, reused by ``rebuild`` with its compiled signal
 
 
-def rebuild(event, record, seed=SEED):
-    """The simulated event of a draw, from its record (see ``draw_set``)."""
-    if not _SIMULATOR or _SIMULATOR[0].event is not event:
-        _SIMULATOR[:] = [Simulator(event)]
+def rebuild(event, record, seed=SEED, waveform="IMRPhenomD", simulator=None):
+    """The simulated event of a draw, from its record (see ``draw_set``), for the waveform of its set; a
+    ``Simulator`` of that event and waveform can be passed, and otherwise that of the last call is reused."""
+    if simulator is None:
+        if not _SIMULATOR or _SIMULATOR[0].event is not event or _SIMULATOR[0].waveform != waveform:
+            _SIMULATOR[:] = [Simulator(event, waveform)]
+        simulator = _SIMULATOR[0]
     rng = np.random.default_rng([seed, 1, record["draw"]])
     rng.random()
-    return _SIMULATOR[0].event_with(record["parameters"], record["phase"], rng)
+    return simulator.event_with(record["parameters"], record["phase"], rng)
