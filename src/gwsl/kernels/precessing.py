@@ -2,6 +2,7 @@
 equations, as a compiled kernel (``likelihood/precessing.h`` and ``waveforms/xphm/``)."""
 import ctypes
 
+import jax.numpy as jnp
 import numpy as np
 
 from ..calibration import SHIFT_MAX as CALIBRATION_SHIFT_MAX
@@ -20,6 +21,7 @@ class CompiledPrecessingLikelihood:
     def __init__(self, arrays, stage_attributes, n_bins, linear_free):
         register()
         self.arrays, self.stage_attributes, self.n_bins, self.linear_free = arrays, stage_attributes, n_bins, linear_free
+        self.stage_arrays = [jnp.asarray(a) for a in arrays]          # on the device, passed to the compiled stages
 
 
 def _spline_tables(f_edges, f_nodes, basis):

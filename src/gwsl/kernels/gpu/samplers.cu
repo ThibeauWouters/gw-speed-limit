@@ -77,15 +77,15 @@ static void walkers(int group, cudaStream_t stream, const Chart& c, const Tables
     else launch_walkers<SmallGroup, 3, 1>(stream, c, t, s, a);
 }
 
-static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats u0, Floats l0,
-                                Floats log_x0, ffi::Buffer<ffi::U32> seed_words, Floats chart, Floats edges,
-                                Floats widths, Floats bins, Floats detectors, Floats basis, Floats variances,
-                                Floats qnm_ringdown, Floats qnm_damping, float f_ref, float df, float gmst,
-                                float inv_scale, float shift_max, float calibration_shift_max, int32_t waveform,
-                                int32_t n_delete, int32_t n_steps, int32_t max_iter, float dlogz,
-                                ffi::ResultBuffer<ffi::S32> iterations, ffi::ResultBuffer<ffi::F32> live_u,
-                                ffi::ResultBuffer<ffi::F32> live_l, ffi::ResultBuffer<ffi::F32> dead_u,
-                                ffi::ResultBuffer<ffi::F32> dead_l) {
+static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats u0, Floats l0, Floats log_x0,
+                                ffi::Buffer<ffi::U32> seed_words, Floats chart, Floats edges, Floats widths,
+                                Floats bins, Floats detectors, Floats basis, Floats variances, Floats qnm_ringdown,
+                                Floats qnm_damping, Floats inv_scale_buffer, float f_ref, float df, float gmst,
+                                float shift_max, float calibration_shift_max, int32_t waveform, int32_t n_delete,
+                                int32_t n_steps, int32_t max_iter, float dlogz, ffi::ResultBuffer<ffi::S32> iterations,
+                                ffi::ResultBuffer<ffi::F32> live_u, ffi::ResultBuffer<ffi::F32> live_l,
+                                ffi::ResultBuffer<ffi::F32> dead_u, ffi::ResultBuffer<ffi::F32> dead_l) {
+    const float inv_scale = host_float(stream, inv_scale_buffer);
     Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
                       inv_scale, shift_max, calibration_shift_max, waveform);
     StageTables stage;
@@ -287,9 +287,10 @@ static ffi::Error latent_stage_with(cudaStream_t stream, ffi::ScratchAllocator& 
 static ffi::Error latent_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats u0, Floats l0,
                                     Floats log_x0, ffi::Buffer<ffi::U32> seed_words, Floats chart, Floats mirrors,
                                     Floats edges, Floats widths, Floats bins, Floats detectors, Floats basis,
-                                    Floats variances, Floats qnm_ringdown, Floats qnm_damping, float f_ref, float df,
-                                    float gmst, float inv_scale, float shift_max, float calibration_shift_max,
+                                    Floats variances, Floats qnm_ringdown, Floats qnm_damping, Floats inv_scale_buffer,
+                                    float f_ref, float df, float gmst, float shift_max, float calibration_shift_max,
                                     int32_t waveform, GWSL_LATENT_SETTINGS) {
+    const float inv_scale = host_float(stream, inv_scale_buffer);
     Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
                       inv_scale, shift_max, calibration_shift_max, waveform);
     StageTables stage;
@@ -345,10 +346,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_de_stage_cuda, gwsl::de_stage_cuda,
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()  // 1 / the largest amplitude of the fiducial, (1,)
                                   .Attr<float>("f_ref")
                                   .Attr<float>("df")
                                   .Attr<float>("gmst")
-                                  .Attr<float>("inv_scale")
                                   .Attr<float>("shift_max")
                                   .Attr<float>("calibration_shift_max")
                                   .Attr<int32_t>("waveform")
@@ -380,10 +381,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_latent_stage_cuda, gwsl::latent_stage_cuda,
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()  // 1 / the largest amplitude of the fiducial, (1,)
                                   .Attr<float>("f_ref")
                                   .Attr<float>("df")
                                   .Attr<float>("gmst")
-                                  .Attr<float>("inv_scale")
                                   .Attr<float>("shift_max")
                                   .Attr<float>("calibration_shift_max")
                                   .Attr<int32_t>("waveform")

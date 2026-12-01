@@ -42,7 +42,11 @@ class CompiledLikelihood:
     def __init__(self, arrays, attributes, n_bins, linear_free):
         register()
         self.arrays, self.attributes, self.n_bins, self.linear_free = arrays, attributes, n_bins, linear_free
-        self.stage_attributes = {**attributes, "shift_max": np.float32(SHIFT_MAX)}
+        # the density and the stages take 1 / the scale of the fiducial as an argument rather than an attribute, and
+        # the tables on the device, so that their calls are compiled once for every fiducial with the same bins
+        self.stage_arrays = [jnp.asarray(a) for a in arrays] + [jnp.asarray([attributes["inv_scale"]], jnp.float32)]
+        self.stage_attributes = {**{k: v for k, v in attributes.items() if k != "inv_scale"},
+                                 "shift_max": np.float32(SHIFT_MAX)}
         self._plain = self._point(0.0)
         self._shifted = self._point(SHIFT_MAX)
 

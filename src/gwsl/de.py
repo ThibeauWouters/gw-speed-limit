@@ -139,9 +139,93 @@ class Chart:
         x = jnp.asarray(self.lo, u.dtype) + jnp.asarray(self.width, u.dtype) * u
         return dict(zip(self.keys, x, strict=True))
 
+    def to_coordinates_many(self, u):
+        """``to_coordinates`` of points (n, d) in double precision, on the host."""
+        x = self.lo + self.width * np.asarray(u, float)
+        return {k: np.ascontiguousarray(x[:, i]) for i, k in enumerate(self.keys)}
+
     def to_cube(self, c):
         x = jnp.stack([c[k] for k in self.keys])
         return (x - jnp.asarray(self.lo, x.dtype)) / jnp.asarray(self.width, x.dtype)
+
+
+CHUNK = 8192           # the points mapped to the physical parameters at once (see ``physical_and_prior``)
+
+
+@jax.jit
+def _to_physical(prior, c):
+    return jax.vmap(prior.to_physical)(c)
+
+
+@jax.jit
+def _log_prior(prior, c):
+    return jax.vmap(prior.log_prior)(c)
+
+
+def physical_and_prior(prior, coordinates):
+    """The physical parameters and the log prior density of points in the coordinates of a prior (a dict of arrays),
+    in double precision. A prior that is a pytree (those of ``gwsl.prior`` and ``gwsl.coordinates``) is an argument of
+    the compiled maps, which take the points in chunks of ``CHUNK`` (the last one padded with copies of its last
+    point), so that they are compiled once for all the runs of the same kind of prior, whatever their numbers of
+    points."""
+    if jax.tree_util.treedef_is_leaf(jax.tree_util.tree_structure(prior)):         # compiled for this prior
+        c = {k: jnp.asarray(v, jnp.float64) for k, v in coordinates.items()}
+        return ({k: np.asarray(v) for k, v in jax.jit(jax.vmap(prior.to_physical))(c).items()},
+                np.asarray(jax.jit(jax.vmap(prior.log_prior))(c)))
+    n = len(next(iter(coordinates.values())))
+    physical, log_prior = [], []
+    for start in range(0, n, CHUNK):
+        chunk = {k: np.asarray(v[start:start + CHUNK], float) for k, v in coordinates.items()}
+        m = len(next(iter(chunk.values())))
+        chunk = {k: jnp.asarray(np.pad(v, (0, CHUNK - m), mode="edge"), jnp.float64) for k, v in chunk.items()}
+        physical.append({k: np.asarray(v)[:m] for k, v in _to_physical(prior, chunk).items()})
+        log_prior.append(np.asarray(_log_prior(prior, chunk))[:m])
+    return {k: np.concatenate([p[k] for p in physical]) for k in physical[0]}, np.concatenate(log_prior)
+
+
+N_SIMULATIONS = 200    # the simulated runs of the error of the evidence
+
+
+@jax.jit
+def _simulate(state, u, log_l, n):
+    """One chunk of the deletions of ``simulated_log_evidence``: the shrinkage up to it and the running log-sum-exp
+    of the weighted likelihoods (its largest term and the sum of the terms over it) of each simulation."""
+    shrink, top, total = state
+    t = jnp.log(u) / n
+    log_x = shrink[:, None] + jnp.cumsum(t, axis=1)
+    x = log_l + log_x - t + jnp.log(-jnp.expm1(t))
+    new_top = jnp.maximum(top, jnp.max(x, axis=1))
+    total = total * jnp.exp(top - new_top) + jnp.sum(jnp.exp(x - new_top[:, None]), axis=1)
+    return log_x[:, -1], new_top, total
+
+
+def simulated_log_evidence(log_l, n, rng):
+    """ln Z of ``N_SIMULATIONS`` simulations of the shrinkage of the prior volume, whose spread is the error of ln Z
+    from the run's own randomness: the shrinkage of each deletion with n live points is t ~ ln Beta(n, 1), drawn as
+    ln(u) / n with u uniform from ``rng``, and ln Z = ln sum_i L_i X_(i-1) (1 - e^t_i). The draws are those of a
+    single (N_SIMULATIONS, len(n)) array; the sums run on the device in chunks of ``CHUNK`` deletions (the last padded
+    with u = 1, which adds nothing), so that they are compiled once whatever the length of the run."""
+    u = rng.random((N_SIMULATIONS, len(n)))
+    state = (jnp.zeros(N_SIMULATIONS), jnp.full(N_SIMULATIONS, -jnp.inf), jnp.zeros(N_SIMULATIONS))
+    for start in range(0, len(n), CHUNK):
+        m = min(CHUNK, len(n) - start)
+        pad = ((0, 0), (0, CHUNK - m))
+        state = _simulate(state, jnp.asarray(np.pad(u[:, start:start + m], pad, constant_values=1.0)),
+                          jnp.asarray(np.pad(log_l[start:start + m], pad[1], constant_values=-np.inf)),
+                          jnp.asarray(np.pad(n[start:start + m], pad[1], constant_values=1.0)))
+    _, top, total = state
+    return np.asarray(top + jnp.log(total))
+
+
+def _compile(f, *args):
+    """A function compiled ahead of time for arguments like ``args``: a jitted function, or (a jitted function, the
+    arguments that follow ``args``, its static arguments), as the compiled samplers of ``gwsl.kernels`` give them, which
+    is compiled once for all the calls with arguments of the same shapes."""
+    if isinstance(f, tuple):
+        f, bound, static = f
+        compiled = f.lower(*args, *bound, **static).compile()
+        return lambda *a: compiled(*a, *bound)
+    return f.lower(*args).compile()
 
 
 def nested_run(make_sampler, log_likelihood, prior, box, n_live, n_delete, seed, dlogz, max_iter, dtype,
@@ -150,8 +234,8 @@ def nested_run(make_sampler, log_likelihood, prior, box, n_live, n_delete, seed,
     compilation, the initial live points, and the result from the dead and live points. ``make_sampler(log_density,
     chart)`` returns the compiled loop of the sampler, a function of (key, live points, their densities, ln X_0) whose
     state ends with the iteration, the live points and their densities, and the dead points and their densities, and
-    the batched density; the other arguments are those of ``de_nested_sampling``, and ``settings`` is recorded in
-    the result."""
+    the batched density, each jitted or in the form that ``_compile`` takes; the other arguments are those of
+    ``de_nested_sampling``, and ``settings`` is recorded in the result."""
     chart = Chart(prior.sampled, box)
     d, log_volume = chart.ndim, chart.log_volume
 
@@ -176,8 +260,8 @@ def nested_run(make_sampler, log_likelihood, prior, box, n_live, n_delete, seed,
         key_init, key_run = random.split(random.key(seed))
         t0 = time.perf_counter()
         u = jnp.zeros((4 * n_live, d), dtype)
-        density = density.lower(u).compile()
-        run = run.lower(key_run, u[:n_live], jnp.zeros(n_live, dtype), jnp.zeros((), dtype)).compile()
+        density = _compile(density, u)
+        run = _compile(run, key_run, u[:n_live], jnp.zeros(n_live, dtype), jnp.zeros((), dtype))
         time_compile = time.perf_counter() - t0
 
     t0 = time.perf_counter()
@@ -204,23 +288,21 @@ def nested_run(make_sampler, log_likelihood, prior, box, n_live, n_delete, seed,
     if it >= max_iter:
         raise RuntimeError(f"the sampler reached its largest number of iterations, {max_iter}")
     order = np.argsort(np.asarray(logl, float))
-    U = np.concatenate([np.asarray(dead_u[:it * n_delete], float), np.asarray(u, float)[order]])
-    L = np.concatenate([np.asarray(dead_l[:it * n_delete], float), np.asarray(logl, float)[order]])
+    # the dead points are cut on the host, as a cut on the device would be compiled for each number of iterations
+    U = np.concatenate([np.asarray(dead_u)[:it * n_delete].astype(float), np.asarray(u, float)[order]])
+    L = np.concatenate([np.asarray(dead_l)[:it * n_delete].astype(float), np.asarray(logl, float)[order]])
     n = np.concatenate([np.tile(n_live - np.arange(n_delete), it), n_live - np.arange(n_live)]).astype(float)
     shrink = -1.0 / n
     log_w = L + np.cumsum(shrink) - shrink + np.log(-np.expm1(shrink)) + log_x0
     log_z = float(np.logaddexp.reduce(log_w))
-    rng = np.random.default_rng(seed + 1)
-    t = np.log(rng.random((200, len(n)))) / n                       # the shrinkage of each deletion, t ~ Beta(n, 1)
-    sims = np.logaddexp.reduce(L + np.cumsum(t, 1) - t + np.log(-np.expm1(t)), axis=1) + log_x0
+    sims = simulated_log_evidence(L, n, np.random.default_rng(seed + 1)) + log_x0
     weights = np.exp(log_w - log_z)
     if log is not None:
         log(f"{it} iterations, ln Z {log_z:.2f}, {time_sampling:.1f} s")
 
-    coordinates = jax.vmap(chart.to_coordinates)(jnp.asarray(U, jnp.float64))
-    physical = jax.jit(jax.vmap(prior.to_physical))(coordinates)
-    log_prior = np.asarray(jax.jit(jax.vmap(prior.log_prior))(coordinates))
-    samples = {k: np.asarray(v) for k, v in coordinates.items()}
+    coordinates = chart.to_coordinates_many(U)
+    physical, log_prior = physical_and_prior(prior, coordinates)
+    samples = dict(coordinates)
     samples.update({k: np.asarray(v) for k, v in physical.items() if k not in samples})
     settings = {**settings, "n_live": n_live, "n_delete": n_delete, "seed": seed, "dlogz": dlogz, "log_x0": log_x0,
                 "precision": "single" if single else "double"}

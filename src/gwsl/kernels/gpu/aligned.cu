@@ -71,9 +71,10 @@ __global__ void density_kernel(Chart c, Tables t, const float* u, int n, int d, 
 
 static ffi::Error density_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats points, Floats chart,
                                Floats edges, Floats widths, Floats bins, Floats detectors, Floats basis,
-                               Floats variances, Floats qnm_ringdown, Floats qnm_damping, float f_ref, float df,
-                               float gmst, float inv_scale, float shift_max, float calibration_shift_max,
+                               Floats variances, Floats qnm_ringdown, Floats qnm_damping, Floats inv_scale_buffer,
+                               float f_ref, float df, float gmst, float shift_max, float calibration_shift_max,
                                int32_t waveform, ffi::ResultBuffer<ffi::F32> out) {
+    const float inv_scale = host_float(stream, inv_scale_buffer);
     Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
                       inv_scale, shift_max, calibration_shift_max, waveform);
     StageTables stage;
@@ -126,10 +127,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_density_cuda, gwsl::density_cuda,
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()  // 1 / the largest amplitude of the fiducial, (1,)
                                   .Attr<float>("f_ref")
                                   .Attr<float>("df")
                                   .Attr<float>("gmst")
-                                  .Attr<float>("inv_scale")
                                   .Attr<float>("shift_max")
                                   .Attr<float>("calibration_shift_max")
                                   .Attr<int32_t>("waveform")
