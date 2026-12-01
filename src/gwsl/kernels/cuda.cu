@@ -240,7 +240,7 @@ static ffi::Error device_tables(cudaStream_t stream, ffi::ScratchAllocator& scra
 template <int NW, int C>
 static void launch_walkers(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s,
                            const WalkerArgs& a) {
-    const size_t bytes = group_bytes<NW, C>(s);
+    const size_t bytes = group_bytes<Group<NW, C>>(s);
     cudaFuncSetAttribute(staged_walkers<NW, C>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
     staged_walkers<NW, C><<<(a.K + NW - 1) / NW, 32 * (NW * C + 1), bytes, stream>>>(c, t, s, a);
 }
@@ -255,7 +255,7 @@ static void walkers(int group, cudaStream_t stream, const Chart& c, const Tables
 template <int NW, int C>
 static void launch_density(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s, const float* u,
                            int n, int d, float* out) {
-    const size_t bytes = group_bytes<NW, C>(s);
+    const size_t bytes = group_bytes<Group<NW, C>>(s);
     constexpr int SLOTS = NW * C;
     cudaFuncSetAttribute(staged_density<NW, C>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
     staged_density<NW, C><<<(n + SLOTS - 1) / SLOTS, 32 * (SLOTS + 1), bytes, stream>>>(c, t, s, u, n, d, out);
