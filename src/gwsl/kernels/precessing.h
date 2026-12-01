@@ -78,6 +78,7 @@ struct PrecessingTables {
     const float* variances;         // (n_detectors, 2 n_nodes): of the amplitude and of the phase at the nodes
     const float* phasors;           // (n_phase, 4, 2): exp(i m phi) at each phase of the grid
     const double* powers;           // (n_edges, xphm::EDGE_POWERS): the powers of f of each edge
+    const float* pre;               // (n_detectors, 2, PRE): the prior's terms of each block of the calibration (the GPU)
     float prune, calibration_shift_max;
     xphm::SpinTaylorSettings spintaylor;
     LinearFree linear_free;
@@ -166,6 +167,17 @@ struct PrecessingExtrinsic {
     double f_plus[MAX_DETECTORS], f_cross[MAX_DETECTORS], dt[MAX_DETECTORS], inv_d;
 };
 
+// The extrinsic part of a point
+GWSL_HD void precessing_extrinsic(const PrecessingTables& t, const PrecessingPoint& p, PrecessingExtrinsic* x) {
+    const double gmst = t.gmst + (double)OMEGA_EARTH * p.t_c;
+    for (int d = 0; d < t.n_detectors; d++) {
+        double delay;
+        response_double(t.geometry + 13 * d, p.ra, p.dec, p.psi, gmst, &x->f_plus[d], &x->f_cross[d], &delay);
+        x->dt[d] = p.t_c + delay - t.geometry[13 * d + 12];
+    }
+    x->inv_d = 1.0 / p.d_L;
+}
+
 // The waveform of a point (the MSA angles in w.w with w.msa set, or the SpinTaylor angles), and its extrinsic part;
 // xphm::VALID, or the status of a solve that gave no waveform (FULL: a side filled the slots; with larger slots the
 // solve gives the same nodes)
@@ -179,13 +191,7 @@ GWSL_HD int precessing_setup(const PrecessingTables& t, const PrecessingPoint& p
         xphm::xphm_setup(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &w->w);
         w->msa = true;
     }
-    const double gmst = t.gmst + (double)OMEGA_EARTH * p.t_c;
-    for (int d = 0; d < t.n_detectors; d++) {
-        double delay;
-        response_double(t.geometry + 13 * d, p.ra, p.dec, p.psi, gmst, &x->f_plus[d], &x->f_cross[d], &delay);
-        x->dt[d] = p.t_c + delay - t.geometry[13 * d + 12];
-    }
-    x->inv_d = 1.0 / p.d_L;
+    precessing_extrinsic(t, p, x);
     return xphm::VALID;
 }
 
@@ -464,6 +470,128 @@ GWSL_HD float calibration_term(const PrecessingTables& t, const float* sums, int
         }
     }
     return good && term == term && fabsf(term) < INFINITY ? term : 0.0f;
+}
+
+// The prior's terms of the two blocks (amplitude, phase) of the calibration of each detector, for calibration_blocks:
+// 1 / sigma^2 and 1 / sigma of each node, and the sum of log sigma^2
+constexpr int PRE = 2 * MAX_NODES + 1;
+
+inline void precessing_pre(const PrecessingTables& t, const float* variances, float* pre) {
+    for (int b = 0; b < 2 * t.n_detectors; b++) {
+        const float* s2 = variances + (size_t)b * t.n_nodes;
+        float* o = pre + (size_t)b * PRE;
+        float ls = 0.0f;
+        for (int r = 0; r < MAX_NODES; r++) {
+            o[r] = r < t.n_nodes ? 1.0f / s2[r] : 0.0f;
+            o[MAX_NODES + r] = r < t.n_nodes ? 1.0f / sqrtf(s2[r]) : 0.0f;
+            if (r < t.n_nodes) ls += logf(s2[r]);
+        }
+        o[2 * MAX_NODES] = ls;
+    }
+}
+
+// calibration_term in the form of the reference design's phase items: the two blocks of detector d apart (out[0], out[1]:
+// each NaN where its expansion is not valid), the loops unrolled to MAX_NODES so that the matrices stay in registers,
+// and the factorisation by reciprocal square roots, with the log-determinant from log2 of the pivots (the rounding of
+// the term changes by a few 1e-7 relative)
+GWSL_HD void calibration_blocks(const PrecessingTables& t, const float* sums, int d, const float* e, float* out) {
+    constexpr int N = MAX_NODES, NP = N * (N + 1) / 2;
+    const int n = t.n_nodes;
+    const float* Y = sums + N_HARMONICS;
+    const float* T = Y + 8 * n;
+    const float* Q = T + 7 * n;
+    float z_re[N], z_im[N], hh[N], H[NP];
+#pragma unroll
+    for (int j = 0; j < N; j++) {
+        float re = 0.0f, im = 0.0f, v = 0.0f;
+        if (j < n) {
+#pragma unroll
+            for (int a = 0; a < 4; a++) {
+                const float yr = Y[j * 8 + 2 * a], yi = Y[j * 8 + 2 * a + 1];
+                re += yr * e[2 * a] - yi * e[2 * a + 1];
+                im += yr * e[2 * a + 1] + yi * e[2 * a];
+            }
+            v = T[j * 7];
+#pragma unroll
+            for (int k = 1; k < 4; k++) v += T[j * 7 + 2 * k - 1] * e[2 * (k - 1)] - T[j * 7 + 2 * k] * e[2 * (k - 1) + 1];
+        }
+        z_re[j] = re;
+        z_im[j] = im;
+        hh[j] = v;
+    }
+    {
+        int q = 0;
+#pragma unroll
+        for (int j = 0; j < N; j++)
+#pragma unroll
+            for (int k = j; k < N; k++) {
+                float v = 0.0f;
+                if (k < n) {
+                    v = Q[q * 7];
+#pragma unroll
+                    for (int m = 1; m < 4; m++) v += Q[q * 7 + 2 * m - 1] * e[2 * (m - 1)] - Q[q * 7 + 2 * m] * e[2 * (m - 1) + 1];
+                    q++;
+                }
+                H[k * (k + 1) / 2 + j] = v;
+            }
+    }
+#pragma unroll
+    for (int block = 0; block < 2; block++) {
+        const float* pre = t.pre + (size_t)(d * 2 + block) * PRE;
+        float L[NP], x[N], shift[N], ir[N];
+#pragma unroll
+        for (int i = 0; i < NP; i++) L[i] = H[i];
+#pragma unroll
+        for (int j = 0; j < N; j++) {
+            L[j * (j + 1) / 2 + j] += j < n ? pre[j] : 1.0f;
+            x[j] = j < n ? (block == 0 ? z_re[j] - hh[j] : -z_im[j]) : 0.0f;
+        }
+        bool good = true;
+        float lg = 0.0f;            // the sum of log2 L_jj^2
+#pragma unroll
+        for (int j = 0; j < N; j++) {
+            float s = L[j * (j + 1) / 2 + j];
+#pragma unroll
+            for (int k = 0; k < j; k++) s -= L[j * (j + 1) / 2 + k] * L[j * (j + 1) / 2 + k];
+            good = good && s > 0.0f;
+            const float sp = fmaxf(s, 1e-30f);
+#ifdef __CUDA_ARCH__
+            const float rs = rsqrtf(sp);
+            if (j < n) lg += __log2f(sp);
+#else
+            const float rs = 1.0f / sqrtf(sp);
+            if (j < n) lg += log2f(sp);
+#endif
+            L[j * (j + 1) / 2 + j] = sp * rs;
+            ir[j] = rs;
+#pragma unroll
+            for (int r = j + 1; r < N; r++) {
+                float v = L[r * (r + 1) / 2 + j];
+#pragma unroll
+                for (int k = 0; k < j; k++) v -= L[r * (r + 1) / 2 + k] * L[j * (j + 1) / 2 + k];
+                L[r * (r + 1) / 2 + j] = v * rs;
+            }
+        }
+        float quad = 0.0f;
+#pragma unroll
+        for (int r = 0; r < N; r++) {       // x = L^-1 g
+            float v = x[r];
+#pragma unroll
+            for (int k = 0; k < r; k++) v -= L[r * (r + 1) / 2 + k] * x[k];
+            x[r] = v * ir[r];
+            quad += x[r] * x[r];
+        }
+        const float term = 0.5f * quad - (0.5f * 0.69314718056f) * lg - 0.5f * pre[2 * MAX_NODES];
+#pragma unroll
+        for (int r = N - 1; r >= 0; r--) {  // the shift L^-T x, against the bound of the expansion
+            float v = x[r];
+#pragma unroll
+            for (int k = r + 1; k < N; k++) v -= L[k * (k + 1) / 2 + r] * shift[k];
+            shift[r] = v * ir[r];
+            if (r < n && !(fabsf(shift[r]) * pre[MAX_NODES + r] < t.calibration_shift_max)) good = false;
+        }
+        out[block] = good ? term : NAN;
+    }
 }
 
 // ln L on the grid of phases and its log mean, from the sums of every detector (sums, n_detectors x

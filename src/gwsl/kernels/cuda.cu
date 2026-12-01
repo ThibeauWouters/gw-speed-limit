@@ -3,7 +3,8 @@
 // warp; the last step, the marginalisation, runs on the first thread of the warp. The workspace of the points is
 // scratch memory from XLA. The density and the DE stage run in the staged form of staged.cuh.
 //
-// Built as the reference design's kernels are, with nvcc -O3 -arch=<the GPU's> -use_fast_math.
+// Built as the reference design's kernels are, with nvcc -O3 -arch=<the GPU's> -use_fast_math, from the CUDA toolkit of the
+// runtime that JAX uses (12.9 here).
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -642,14 +643,23 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
     cudaStreamSynchronize(stream);
     for (int e = 0; e < t.n_edges; e++) xphm::edge_powers(f_edges[e], powers.data() + xphm::EDGE_POWERS * e);
     precessing_phasors(t.n_phase, phasors.data());
+    std::vector<float> variances((size_t)2 * t.n_detectors * t.n_nodes), pre((size_t)2 * t.n_detectors * PRE);
+    if (t.n_nodes > 0) {
+        cudaMemcpyAsync(variances.data(), t.variances, sizeof(float) * variances.size(), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        precessing_pre(t, variances.data(), pre.data());
+    }
     double* p = static_cast<double*>(take(sizeof(double) * powers.size()));
     float* q = static_cast<float*>(take(sizeof(float) * phasors.size()));
-    if (!p || !q) return false;
+    float* v = static_cast<float*>(take(sizeof(float) * pre.size()));
+    if (!p || !q || !v) return false;
     cudaMemcpyAsync(p, powers.data(), sizeof(double) * powers.size(), cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(q, phasors.data(), sizeof(float) * phasors.size(), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(v, pre.data(), sizeof(float) * pre.size(), cudaMemcpyHostToDevice, stream);
     cudaStreamSynchronize(stream);     // the host copies go out of scope
     t.powers = p;
     t.phasors = q;
+    t.pre = v;
     return true;
 }
 
@@ -664,12 +674,23 @@ static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, P
     cudaMemsetAsync(r.tally, 0, 2 * sizeof(unsigned long long), stream);
     if (rows_out) *rows_out = r;
     const size_t acc_bytes = sizeof(float) * ((size_t)t.n_bins * N_HARMONICS + (size_t)(t.n_nodes > 0 ? t.n_nodes - 1 : 0) * N_MOMENTS);
-    if (cudaFuncSetAttribute(precessing_acc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)acc_bytes) != cudaSuccess
-        || cudaFuncSetAttribute(precessing_phase, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int)(sizeof(float) * t.n_phase)) != cudaSuccess)
+    if (cudaFuncSetAttribute(precessing_acc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)acc_bytes) != cudaSuccess)
         return {};
+    int device = 0, sms = 0;
+    cudaGetDevice(&device);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+    const int item_blocks = (sms > 0 ? sms : 60) * ITEM_GRID;
+    // The modes beside the solve on a side stream only with GWSL_SIDE_STREAM: a fork to another stream inside the if
+    // nodes of the adaptive blocks of the latent stage (latent.cuh) ends the process (CUDA 12.9 and 13, driver 610),
+    // while it works in the body of the while node
+    static PrecessingStreams streams;
+    PrecessingStreams ps;
+    if (getenv("GWSL_SIDE_STREAM")) {
+        if (!streams.make()) return {};
+        ps = streams;
+    }
     return [=](cudaStream_t s, const float* rows, const int* count, const int* index, int n, float* out) {
-        precessing_batch_density(s, c, t, r, rows, count, index, n, d, out);
+        precessing_batch_density(s, ps, c, t, r, rows, count, index, n, d, out, item_blocks);
     };
 }
 

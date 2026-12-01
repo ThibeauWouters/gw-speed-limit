@@ -36,19 +36,40 @@ struct XPHMST {
     Nodes nodes;
 };
 
-// The source (the arguments of xphm_setup) with the settings of the data. Returns VALID, FULL (the slots are too small)
-// or FAILED (a step of the solve became too small; the source has no waveform).
-GWSL_HD int xphm_st_setup(double m1, double m2, const double* chi1, const double* chi2, double distance,
-                          double inclination, double phi_ref, double f_ref, const SpinTaylorSettings& s,
-                          const NodeSlots& slots, XPHMST* w) {
-    SpinTaylorRow& row = w->row;
+// The set-up of a source in four parts, which a GPU runs as separate kernels (the solve a thread a side, the modes
+// beside it): xphm_st_row, solve_side for each side, xphm_st_modes and xphm_st_finish. xphm_st_setup runs them in turn.
+
+// The row of the solve; true where the solve is to be made (false: LAL's fallback to the MSA angles)
+GWSL_HD bool xphm_st_row(double m1, double m2, const double* chi1, const double* chi2, double inclination,
+                         double phi_ref, double f_ref, const SpinTaylorSettings& s, XPHMST* w) {
+    spintaylor_row(m1, m2, chi1, chi2, phi_ref, inclination, f_ref, s.f_min, s.delta_f, s.f_top, &w->row);
+    return !w->row.msa;
+}
+
+// The modes and the observer of the SpinTaylor angles, which do not depend on the solve
+GWSL_HD void xphm_st_modes(double m1, double m2, const double* chi1, const double* chi2, double distance,
+                           double inclination, double phi_ref, double f_ref, XPHMST* w) {
+    const double total = m1 + m2;
+    w->w.m_sec = lal_m_sec(m1, m2);
+    w->w.amp0 = total * MRSUN * total * MTSUN / (distance * MPC);
+    w->w.mf_cut = twist_cut(m1 * m2 / (total * total), chi1[2], chi2[2], w->w.m_sec);
+    const JFrame frame = j_frame(m1, m2, chi1, chi2, phi_ref, inclination, f_ref, false);
+    harmonics(frame.theta_jn, w->w.observer.y);
+    w->w.observer.cos_2zeta = cos(2.0 * frame.zeta);
+    w->w.observer.sin_2zeta = sin(2.0 * frame.zeta);
+    modes_setup(m1, m2, chi1[2], chi2[2], f_ref, FinalSpin{w->row.final_spin, w->row.final_spin}, &w->w.modes);
+}
+
+// After the solve of both sides (r; ignored where the row has no solve): the status, and the end of the inspiral angles,
+// the MRD continuation and the table of gamma, or the set-up of the MSA angles (which replaces the modes). Returns
+// VALID, FULL (the slots are too small) or FAILED (a step of the solve became too small; no waveform).
+GWSL_HD int xphm_st_finish(double m1, double m2, const double* chi1, const double* chi2, double distance,
+                           double inclination, double phi_ref, double f_ref, const SideResult* r,
+                           const NodeSlots& slots, XPHMST* w) {
     SpinTaylorHead& h = w->head;
-    spintaylor_row(m1, m2, chi1, chi2, phi_ref, inclination, f_ref, s.f_min, s.delta_f, s.f_top, &row);
     h = SpinTaylorHead{};
     h.status = NO_SOLVE;
-    if (!row.msa) {
-        SideResult r[2];
-        for (int side = 0; side < 2; ++side) r[side] = solve_side(row, side, s.tol, slots);
+    if (!w->row.msa) {
         h.status = r[0].status > r[1].status ? r[0].status : r[1].status;
         if (h.status == FULL || h.status == FAILED) return h.status;
         h.count[0] = r[0].count;
@@ -62,18 +83,22 @@ GWSL_HD int xphm_st_setup(double m1, double m2, const double* chi1, const double
         xphm_setup(m1, m2, chi1, chi2, distance, inclination, phi_ref, f_ref, &w->w, 2);
         return VALID;
     }
-    spintaylor_table(row, slots, &h);
+    spintaylor_table(w->row, slots, &h);
     w->nodes = nodes_of(slots, h.count[0], h.count[1], h.u_ref);
-    const double total = m1 + m2;
-    w->w.m_sec = lal_m_sec(m1, m2);
-    w->w.amp0 = total * MRSUN * total * MTSUN / (distance * MPC);
-    w->w.mf_cut = twist_cut(m1 * m2 / (total * total), chi1[2], chi2[2], w->w.m_sec);
-    const JFrame frame = j_frame(m1, m2, chi1, chi2, phi_ref, inclination, f_ref, false);
-    harmonics(frame.theta_jn, w->w.observer.y);
-    w->w.observer.cos_2zeta = cos(2.0 * frame.zeta);
-    w->w.observer.sin_2zeta = sin(2.0 * frame.zeta);
-    modes_setup(m1, m2, chi1[2], chi2[2], f_ref, FinalSpin{row.final_spin, row.final_spin}, &w->w.modes);
     return VALID;
+}
+
+// The source (the arguments of xphm_setup) with the settings of the data, in turn. Returns VALID, FULL (the slots are
+// too small) or FAILED (a step of the solve became too small; the source has no waveform).
+GWSL_HD int xphm_st_setup(double m1, double m2, const double* chi1, const double* chi2, double distance,
+                          double inclination, double phi_ref, double f_ref, const SpinTaylorSettings& s,
+                          const NodeSlots& slots, XPHMST* w) {
+    SideResult r[2];
+    if (xphm_st_row(m1, m2, chi1, chi2, inclination, phi_ref, f_ref, s, w))
+        for (int side = 0; side < 2; ++side) r[side] = solve_side(w->row, side, s.tol, slots);
+    const int status = xphm_st_finish(m1, m2, chi1, chi2, distance, inclination, phi_ref, f_ref, r, slots, w);
+    if (status == VALID && !w->msa) xphm_st_modes(m1, m2, chi1, chi2, distance, inclination, phi_ref, f_ref, w);
+    return status;
 }
 
 // The pieces at the frequency f [Hz]: h, t_plus, t_cross, each N_MODES values (see xphm.h)
