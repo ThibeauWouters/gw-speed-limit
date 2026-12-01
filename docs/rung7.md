@@ -50,3 +50,16 @@ marginalised in the same way on every frequency (`gwsl.likelihood.calibrated_lik
 gwsl run GW150914 --rung 7 --seeds 1 2 3 --out results
 gwsl run GW170817 --rung 7 --seeds 1 2 3 --out results
 ```
+
+## Results
+
+We ran three seeds of each on an NVIDIA RTX 4500 Ada. The marginalisation over the calibration costs about a factor
+of five in a stage of GW150914 and of four in one of GW170817, which brings the analyses to 6 s and 12 s:
+
+| | $\ln Z$, rung 6 | $\ln Z$, rung 7 | Total, rung 6 [s] | Total, rung 7 [s] |
+|---|---|---|---|---|
+| GW150914, IMRPhenomD | 261.51, 261.73, 261.74 | 261.37, 261.55, 261.31 | 1 | 6 |
+| GW170817, IMRPhenomD_NRTidalv2 | 503.22, 503.33, 503.72 | 503.63, 503.32, 503.32 | 5 | 12 |
+
+The evidence is not expected to be that of the sixth rung, since the likelihood now includes the uncertainty of the
+calibration. The times are those of the whole analysis, excluding compilation.
