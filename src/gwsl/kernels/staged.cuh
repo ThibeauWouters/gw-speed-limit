@@ -871,6 +871,56 @@ __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
     if (loads && j < n) out[j] = g.has[lane] ? g.out[lane] : -INFINITY;
 }
 
+// The density of a batch of rows whose number is on the device (count), a row to a slot: row j is the point rows[j],
+// and its value goes to out[index[j]]. Blocks past the count leave at once, so that the launch can be made for the
+// largest batch (a node of a graph whose batches are made on the device).
+template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES, bool WINDOW_FORM = false, int EPL = 0>
+__global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
+    staged_batch(Chart c, Tables t, StageTables global_tables, const float* rows, const int* count, const int* index,
+                 int d, float* out) {
+    using G = Group<NW, CANDIDATES, EDGE_WARPS>;
+    const int n = *count;
+    if ((int)blockIdx.x * G::SLOTS >= n) return;       // the whole block
+    extern __shared__ float4 shared_memory[];
+    G& g = *reinterpret_cast<G*>(shared_memory);
+    float* scratch = reinterpret_cast<float*>(shared_memory + (sizeof(G) + 15) / 16);
+    const StageTables& s = global_tables;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, j = blockIdx.x * G::SLOTS + lane;
+    const SolveLayout l = solve_layout<CANDIDATES>(s, t, G::SLOTS);
+    const bool loads = warp == 0 && lane < G::SLOTS;
+    if (loads) {
+        bool inside = j < n;
+        for (int i = 0; i < d; i++) {
+            const float v = j < n ? rows[(size_t)j * d + i] : 0.5f;
+            g.candidate[lane][i] = v;
+            inside = inside && v > 0.0f && v < 1.0f;
+        }
+        g.has[lane] = inside;
+    }
+    __syncthreads();
+    evaluate<WINDOW_FORM, EPL>(c, t, s, g, scratch, l, warp, lane);
+    if (loads && j < n) out[index[j]] = g.has[lane] ? g.out[lane] : -INFINITY;
+}
+
+// The launch of staged_batch for a group (choose_group) on rows of up to max_rows points
+template <class G, int NW, int C>
+inline void launch_batch(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s, const float* rows,
+                         const int* count, const int* index, int max_rows, int d, float* out) {
+    const size_t bytes = group_bytes<G>(s);
+    auto kernel = s.window ? staged_batch<NW, C, NW * C, true>
+                           : s.epl == 2 ? staged_batch<NW, C, NW * C, false, 2> : staged_batch<NW, C, NW * C, false>;
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+    kernel<<<(max_rows + G::SLOTS - 1) / G::SLOTS, 32 * G::WARPS, bytes, stream>>>(c, t, s, rows, count, index, d, out);
+}
+
+inline void staged_batch_density(int group, cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s,
+                                 const float* rows, const int* count, const int* index, int max_rows, int d,
+                                 float* out) {
+    if (group == GROUP_TREE) launch_batch<TreeGroup, 5, 3>(stream, c, t, s, rows, count, index, max_rows, d, out);
+    else if (group == GROUP_SINGLE) launch_batch<SingleGroup, 5, 1>(stream, c, t, s, rows, count, index, max_rows, d, out);
+    else launch_batch<SmallGroup, 3, 1>(stream, c, t, s, rows, count, index, max_rows, d, out);
+}
+
 // ------------------------------------------------------------------------------------- the iterations on the device
 // stage.h's loop on the device: the live set sorted, the bookkeeping of an iteration (the stopping rule, the dead points,
 // the evidence, the pairs of survivors and the starts of the walkers) and the walkers, as a CUDA graph whose while node

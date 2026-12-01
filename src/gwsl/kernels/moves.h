@@ -181,44 +181,80 @@ GWSL_HD bool independence_candidate(uint64_t seed, int tick, int it, int k, int 
     return ok;
 }
 
-// The candidates of walker k in a latent slice move (tick): a ball of random size (width sqrt(chi^2_{d+2}) in the
-// metric of the half's ellipsoid) placed so that the walker is at a uniform place in it, and shrunk towards the walker:
-// candidate j is the j-th point of the shrinkage, as if every candidate before it were rejected
-GWSL_HD void slice_candidates(uint64_t seed, int tick, int it, int k, int n_candidates, const Ellipsoid& e,
-                              const float* x, int d, double width, float* out, bool* valid) {
-    const uint64_t key = 2000 + tick;
+// A latent slice move (tick) of walker k: a ball of random size (width sqrt(chi^2_{d+2}) in the metric of the half's
+// ellipsoid) placed so that the walker is at a uniform place in it, and shrunk towards the walker: candidate j is the
+// j-th point of the shrinkage, as if every candidate before it were rejected. The move of each candidate in the
+// metric of the ellipsoid depends only on the walker's random numbers (slice_draw: the size at 0 .. d + 1, the
+// walker's place at 16 .., the points of the shrinkage at 32 + 16 j ..), so the GPU makes the moves of an iteration
+// ahead of its ticks; a candidate is then the walker's point plus its move through the Cholesky factor.
+GWSL_HD int slice_draw_count(int n_candidates) { return 32 + 16 * n_candidates; }
+
+GWSL_HD double slice_draw(uint64_t seed, int tick, int it, int k, int i) { return u01(seed, 2000 + tick, it, k, i); }
+
+// The size of the ball, and the place of the walker in it (the size times the ball's point of the place)
+struct SliceBall {
+    double size;
+    double offset[MAX_DIMENSIONS];
+};
+
+GWSL_HD SliceBall slice_ball(const double* draws, int d, double width) {
+    SliceBall b;
     double z2 = 0.0;
     for (int a = 0; a < d + 2; a += 2) {
-        const double r2 = -2.0 * log(u01(seed, key, it, k, a));
-        const double angle = 2.0 * PI_D * u01(seed, key, it, k, a + 1);
+        const double r2 = -2.0 * log(draws[a]);
+        const double angle = 2.0 * PI_D * draws[a + 1];
         z2 += a + 1 < d + 2 ? r2 : r2 * cos(angle) * cos(angle);
     }
-    const double size = sqrt(z2) * width;
-    double anchor[MAX_DIMENSIONS], ball[MAX_DIMENSIONS], lo[MAX_DIMENSIONS], hi[MAX_DIMENSIONS];
-    double offset[MAX_DIMENSIONS], cube[MAX_DIMENSIONS];
+    b.size = sqrt(z2) * width;
+    double ball[MAX_DIMENSIONS];
+    cube_to_ball(draws + 16, d, ball);
+    for (int a = 0; a < d; a++) b.offset[a] = b.size * ball[a];
+    return b;
+}
+
+// The move of candidate j in the metric of the ellipsoid: its point of the ball less the walker's
+GWSL_HD void slice_move(const SliceBall& b, const double* draws, int j, int d, double* move) {
+    const double* anchor = draws + 16;
+    double lo[MAX_DIMENSIONS], hi[MAX_DIMENSIONS], cube[MAX_DIMENSIONS], ball[MAX_DIMENSIONS];
     for (int a = 0; a < d; a++) {
-        anchor[a] = u01(seed, key, it, k, 16 + a);
         lo[a] = 0.0;
         hi[a] = 1.0;
     }
-    cube_to_ball(anchor, d, ball);
-    for (int a = 0; a < d; a++) offset[a] = size * ball[a];
-    for (int j = 0; j < n_candidates; j++) {
-        for (int a = 0; a < d; a++) cube[a] = lo[a] + u01(seed, key, it, k, 32 + 16 * j + a) * (hi[a] - lo[a]);
-        cube_to_ball(cube, d, ball);
-        float* c = out + (size_t)j * d;
-        bool ok = e.ok;
-        for (int a = 0; a < d; a++) {
-            double v = 0.0;
-            for (int b = 0; b <= a; b++) v += e.chol[a * d + b] * (size * ball[b] - offset[b]);
-            c[a] = (float)(x[a] + v);
-            ok = ok && c[a] > 0.0f && c[a] < 1.0f;
-        }
-        valid[j] = ok;
+    for (int m = 0;; m++) {                     // the shrinkage after the candidates before j
+        for (int a = 0; a < d; a++) cube[a] = lo[a] + draws[32 + 16 * m + a] * (hi[a] - lo[a]);
+        if (m == j) break;
         for (int a = 0; a < d; a++) {
             if (cube[a] < anchor[a]) lo[a] = cube[a];
             else hi[a] = cube[a];
         }
+    }
+    cube_to_ball(cube, d, ball);
+    for (int a = 0; a < d; a++) move[a] = b.size * ball[a] - b.offset[a];
+}
+
+// The candidate from the walker's point x and a move (chol: the ellipsoid's factor); valid if the ellipsoid is and the
+// point is inside the cube
+GWSL_HD bool slice_candidate(const double* chol, bool ellipsoid_ok, const float* x, const double* move, int d,
+                             float* out) {
+    bool ok = ellipsoid_ok;
+    for (int a = 0; a < d; a++) {
+        double v = 0.0;
+        for (int b = 0; b <= a; b++) v += chol[a * d + b] * move[b];
+        out[a] = (float)(x[a] + v);
+        ok = ok && out[a] > 0.0f && out[a] < 1.0f;
+    }
+    return ok;
+}
+
+// The candidates of walker k in a latent slice move, all in turn (the CPU's form)
+GWSL_HD void slice_candidates(uint64_t seed, int tick, int it, int k, int n_candidates, const Ellipsoid& e,
+                              const float* x, int d, double width, float* out, bool* valid) {
+    double draws[32 + 16 * MAX_CANDIDATES], move[MAX_DIMENSIONS];
+    for (int i = 0; i < slice_draw_count(n_candidates); i++) draws[i] = slice_draw(seed, tick, it, k, i);
+    const SliceBall b = slice_ball(draws, d, width);
+    for (int j = 0; j < n_candidates; j++) {
+        slice_move(b, draws, j, d, move);
+        valid[j] = slice_candidate(e.chol, e.ok, x, move, d, out + (size_t)j * d);
     }
 }
 
