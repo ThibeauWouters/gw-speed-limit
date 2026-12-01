@@ -152,7 +152,7 @@ struct CpuMover {
     const int* other = nullptr;
     std::vector<float> x, lx, cand, lc;
     std::vector<char> valid;
-    std::vector<int> n_inside;
+    std::vector<int> n_inside, inside;
 
     CpuMover(const LatentSettings& s_, const Chart& c, const std::vector<double>& m, int d_, uint64_t seed_, Density f)
         : s(s_), chart(c), mirrors(m), d(d_), seed(seed_), density(f) {
@@ -163,6 +163,7 @@ struct CpuMover {
         lc.resize((size_t)K * S);
         valid.resize((size_t)K * S);
         n_inside.resize((size_t)K * S);
+        inside.resize(K);
     }
 
     void start(const HalfFits* f, const int* o, const float* x0, const float* l0) {
@@ -183,16 +184,20 @@ struct CpuMover {
             for (int k = 0; k < K; k++)
                 if (valid[(size_t)k * S] && lc[(size_t)k * S] > lstar) take(k, (size_t)k * S);
         } else if (kind == 'I') {
+            // a walker outside every ellipsoid takes no candidate (below), so its candidates are not evaluated
 #pragma omp parallel for schedule(static)
-            for (int k = 0; k < K; k++)
+            for (int k = 0; k < K; k++) {
+                inside[k] = inside_count(fits[other[k]].modes, s.n_modes, &x[(size_t)k * d], d, radius);
                 for (int j = 0; j < S; j++)
                     valid[(size_t)k * S + j] = independence_candidate(seed, tick, it, k, j, fits[other[k]], s.n_modes, d,
                                                                       radius, &cand[((size_t)k * S + j) * d],
-                                                                      &n_inside[(size_t)k * S + j]);
+                                                                      &n_inside[(size_t)k * S + j])
+                                               && inside[k] > 0;
+            }
             density(cand.data(), K, S, valid.data(), lc.data(), S, lstar, false);
             for (int k = 0; k < K; k++) {
                 // Metropolis in turn: the proposal's density is that of the number of ellipsoids that hold a point
-                int current = inside_count(fits[other[k]].modes, s.n_modes, &x[(size_t)k * d], d, radius);
+                int current = inside[k];
                 for (int j = 0; j < S; j++) {
                     const size_t i = (size_t)k * S + j;
                     const int nj = n_inside[i];
