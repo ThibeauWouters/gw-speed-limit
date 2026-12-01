@@ -561,6 +561,8 @@ static ffi::Error latent_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator s
     a.dead_u = dead_u->typed_data();
     a.dead_l = dead_l->typed_data();
     const std::string schedule = latent_schedule(std::string(head), std::string(block), n_blocks, a.n_mirrors);
+    if (schedule.find_first_not_of("MIG") != std::string::npos)
+        return ffi::Error::InvalidArgument("the moves are M, I and G");
     const int n_slice = (int)std::count(schedule.begin(), schedule.end(), 'G');
     const int n_independence = (int)std::count(schedule.begin(), schedule.end(), 'I');
     auto take = [&](size_t bytes) -> void* {
