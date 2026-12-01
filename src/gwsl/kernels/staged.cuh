@@ -3,7 +3,7 @@
 // the steps:
 //
 //   scalar  a thread is a candidate point (a slot): the phase part of the waveform's set-up (warp 0), its amplitude
-//           part (warp 1), the chart and the prior (warp 2)
+//           part (warp 1), the chart and the prior (warp 2), the detectors' responses (warp 3)
 //   edges   a warp is a slot, and its threads hold consecutive edges of the bins: the waveform at the edges, the
 //           linear-free shift, the phasors and the bins of each detector, and the sums of the calibration's local basis
 //   solve   a thread is a block (detector, amplitude or phase) of a slot's calibration marginal (likelihood.h:
@@ -150,11 +150,13 @@ inline void stage_pointers(StageTablesHost& h, const float4* base) {
 template <int NW, int CANDIDATES>
 struct Group {
     static constexpr int WALKERS = NW, SLOTS = NW * CANDIDATES;
-    static_assert(SLOTS >= 3 && SLOTS <= 32, "the scalar stage needs three warps of slots");
-    // the scalar stage's results, by slot
+    static_assert(SLOTS >= 3 && SLOTS <= 32, "the scalar stage needs four warps");
+    // the scalar stage's results, by slot: the parts of the set-up, the chart, and the responses at the time before
+    // the linear-free shift with their derivatives in the sidereal time
     Waveform phase[SLOTS], amplitude[SLOTS];
     MassPowers powers[SLOTS];
     ChartPoint point[SLOTS];
+    Response response[SLOTS][MAX_DETECTORS][2];
     // the edge stage's: z (Re, Im), <h | h>, and 1 if the point is inside the prior; the sums of the local basis
     float4 sums[SLOTS];
     float4 local[SLOTS][MAX_DETECTORS][LOCAL_NODES][2];
@@ -176,7 +178,7 @@ struct Group {
 GWSL_HD size_t slot_scratch_bytes(const StageTables& s) { return (size_t)s.places * (sizeof(float2) + sizeof(float4)); }
 
 template <int NW, int CANDIDATES>
-inline size_t group_bytes(const StageTables& s) {
+GWSL_HD size_t group_bytes(const StageTables& s) {
     return (sizeof(Group<NW, CANDIDATES>) + 15) / 16 * 16 + (size_t)NW * CANDIDATES * slot_scratch_bytes(s);
 }
 
@@ -203,16 +205,41 @@ __device__ unsigned long long stage_cycles[4], part_cycles[16];
 #define PART_MARK(k)
 #endif
 
+// The sizes of the groups (walkers, candidates of a walker), in the order of preference; the first whose shared memory
+// the GPU has (-1 if none)
+enum { GROUP_TREE, GROUP_SINGLE, GROUP_SMALL };
+
+inline int choose_group(const StageTables& s) {
+    int device = 0, limit = 0;
+    cudaGetDevice(&device);
+    cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (group_bytes<5, 3>(s) <= (size_t)limit) return GROUP_TREE;
+    if (group_bytes<5, 1>(s) <= (size_t)limit) return GROUP_SINGLE;
+    if (group_bytes<3, 1>(s) <= (size_t)limit) return GROUP_SMALL;
+    return -1;
+}
+
 // ------------------------------------------------------------------------------------------------- the stages
-// Scalar stage: a thread is a slot; the waveform's set-up in two parts, and the chart
+// Scalar stage: a thread is a slot; the waveform's set-up in two parts, the chart, and the responses
 template <class G>
 __device__ __forceinline__ void scalar_stage(const Chart& c, const Tables& t, G& g, int warp, int lane) {
-    if (warp > 2 || lane >= G::SLOTS || !g.has[lane]) return;
+    if (warp > 3 || lane >= G::SLOTS || !g.has[lane]) return;
     PART_START
     const float* u = g.candidate[lane];
     if (warp == 2) {
         g.point[lane] = chart_point(c, t, u);
         PART_MARK(2)
+        return;
+    }
+    if (warp == 3) {
+        float p[N_PARAMETERS];
+        chart_sky(c, u, p);
+        const float gmst = response_gmst(t, extrinsic_scalars(p, 0.0f));
+        for (int d = 0; d < t.n_detectors; d++) {
+            g.response[lane][d][0] = response(t, d, p[RA], p[DEC], p[PSI], gmst);
+            g.response[lane][d][1] = response_rate(t, d, p[RA], p[DEC], p[PSI], gmst);
+        }
+        PART_MARK(11)
         return;
     }
     float p[N_PARAMETERS];
@@ -236,32 +263,30 @@ __device__ __forceinline__ void edge_phasor(float2 value, float two_pi_f, float 
     *im = value.x * s;
 }
 
-// The sums of the local basis of a detector from its bins (in the slot's scratch): the threads (j, k), k < 3, share
+// The sums of the local basis of detector d from its bins (in the slot's scratch): the threads (j, k), k < 3, share
 // the bins of B-spline j, and the first of them stores the sums
 __device__ __forceinline__ void local_basis_sums(const StageTables& s, int d, const float4* bins, float4 (*out)[2],
                                                  int lane) {
     __syncwarp();
     const int j = lane / SUM_THREADS, k = lane - j * SUM_THREADS;
-    float a[3] = {0.0f, 0.0f, 0.0f}, q[BAND] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float v[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (j < LOCAL_NODES) {
         const int4 r = s.ranges[d * LOCAL_NODES + j];
         const int n = r.y - r.x, b0 = r.x + n * k / SUM_THREADS, b1 = r.x + n * (k + 1) / SUM_THREADS;
         const float4* w = s.weights + (size_t)(d * LOCAL_NODES + j) * s.bins_padded;
         for (int b = b0; b < b1; b++) {
-            const float4 wb = w[b], v = bins[b];
-            const float hs = wb.x * v.z;
-            a[0] += wb.x * v.x;
-            a[1] += wb.x * v.y;
-            a[2] += hs;
-            q[0] += hs * wb.x;
-            q[1] += hs * wb.y;
-            q[2] += hs * wb.z;
-            q[3] += hs * wb.w;
+            const float4 wb = w[b], y = bins[b];
+            const float hs = wb.x * y.z;
+            v[0] += wb.x * y.x;
+            v[1] += wb.x * y.y;
+            v[2] += hs;
+            v[3] += hs * wb.x;
+            v[4] += hs * wb.y;
+            v[5] += hs * wb.z;
+            v[6] += hs * wb.w;
         }
     }
-    float v[7] = {a[0], a[1], a[2], q[0], q[1], q[2], q[3]};
-    for (int i = 0; i < 7; i++)
-        v[i] = v[i] + __shfl_down_sync(FULL_WARP, v[i], 1) + __shfl_down_sync(FULL_WARP, v[i], 2);
+    for (int i = 0; i < 7; i++) v[i] = v[i] + __shfl_down_sync(FULL_WARP, v[i], 1) + __shfl_down_sync(FULL_WARP, v[i], 2);
     if (j < LOCAL_NODES && k == 0) {
         out[j][0] = make_float4(v[0], v[1], v[2], 0.0f);
         out[j][1] = make_float4(v[3], v[4], v[5], v[6]);
@@ -307,20 +332,14 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         if (lane == 0) g.sums[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
-    Extrinsic ex = extrinsic_scalars(x.p, shift);
-    {   // the response of detector d on thread d
-        const Response r = response(t, lane < t.n_detectors ? lane : 0, x.p[RA], x.p[DEC], x.p[PSI], response_gmst(t, ex));
-        for (int d = 0; d < t.n_detectors; d++) {
-            ex.response[d].f_plus = __shfl_sync(FULL_WARP, r.f_plus, d);
-            ex.response[d].f_cross = __shfl_sync(FULL_WARP, r.f_cross, d);
-            ex.response[d].delay = __shfl_sync(FULL_WARP, r.delay, d);
-        }
-    }
-    __syncwarp();
+    const Extrinsic ex = extrinsic_scalars(x.p, shift);
+    const float gmst_shift = OMEGA_EARTH * shift;     // the change of the sidereal time of the responses
     PART_MARK(4)
     float z_re = 0.0f, z_im = 0.0f, h = 0.0f;
     for (int d = 0; d < t.n_detectors; d++) {
-        const Response& r = ex.response[d];
+        const Response r0 = g.response[slot][d][0], rate = g.response[slot][d][1];
+        const Response r = {r0.f_plus + gmst_shift * rate.f_plus, r0.f_cross + gmst_shift * rate.f_cross,
+                            r0.delay + gmst_shift * rate.delay};
         const float dt = (ex.t_c + r.delay) - t.detectors[13 * d + 12];
         const float f_re = r.f_plus * ex.plus * ex.inv_distance, f_im = -r.f_cross * ex.cos_iota * ex.inv_distance;
         const float f2 = f_re * f_re + f_im * f_im;

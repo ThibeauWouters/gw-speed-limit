@@ -237,20 +237,6 @@ static ffi::Error device_tables(cudaStream_t stream, ffi::ScratchAllocator& scra
     return ffi::Error::Success();
 }
 
-// The sizes of the groups of the staged form (walkers, candidates of a walker), in the order of preference: the first
-// whose shared memory the GPU has
-enum { GROUP_TREE, GROUP_SINGLE, GROUP_SMALL, N_GROUPS };
-
-static int choose_group(const StageTables& s) {
-    int device = 0, limit = 0;
-    cudaGetDevice(&device);
-    cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-    if (group_bytes<5, 3>(s) <= (size_t)limit) return GROUP_TREE;
-    if (group_bytes<5, 1>(s) <= (size_t)limit) return GROUP_SINGLE;
-    if (group_bytes<3, 1>(s) <= (size_t)limit) return GROUP_SMALL;
-    return -1;
-}
-
 template <int NW, int C>
 static void launch_walkers(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s,
                            const WalkerArgs& a) {
@@ -307,8 +293,10 @@ static ffi::Error density_cuda(cudaStream_t stream, ffi::ScratchAllocator scratc
     if (n == 0) return ffi::Error::Success();
     if (group == GROUP_TREE) {
         launch_density<5, 3>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
-    } else if (group >= 0) {
+    } else if (group == GROUP_SINGLE) {
         launch_density<5, 1>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
+    } else if (group == GROUP_SMALL) {
+        launch_density<3, 1>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
     } else {
         auto memory = scratch.Allocate(sizeof(float) * (size_t)n * workspace_size(t), sizeof(float));
         if (!memory.has_value()) return ffi::Error::Internal("could not allocate the workspace");
@@ -414,8 +402,8 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
             cycles[0], cycles[1], cycles[2], cycles[3]);
     unsigned long long parts[16];
     cudaMemcpyFromSymbol(parts, part_cycles, sizeof(parts));
-    fprintf(stderr, "parts (summed over the warps of the first group, per round): phase set-up %.0f, amplitude set-up %.0f, chart %.0f | edges %.0f, shift and response %.0f, bins %.0f, local sums %.0f | band solve %.0f, marginal %.0f, out %.0f, moves %.0f\n",
-            parts[0] / (double)cycles[3], parts[1] / (double)cycles[3], parts[2] / (double)cycles[3], parts[3] / (double)cycles[3], parts[4] / (double)cycles[3], parts[5] / (double)cycles[3], parts[6] / (double)cycles[3], parts[7] / (double)cycles[3], parts[8] / (double)cycles[3], parts[9] / (double)cycles[3], parts[10] / (double)cycles[3]);
+    fprintf(stderr, "parts (summed over the warps of the first group, per round): phase set-up %.0f, amplitude set-up %.0f, chart %.0f | edges %.0f, shift and response %.0f, bins %.0f, local sums %.0f | band solve %.0f, marginal %.0f, out %.0f, moves %.0f | responses %.0f\n",
+            parts[0] / (double)cycles[3], parts[1] / (double)cycles[3], parts[2] / (double)cycles[3], parts[3] / (double)cycles[3], parts[4] / (double)cycles[3], parts[5] / (double)cycles[3], parts[6] / (double)cycles[3], parts[7] / (double)cycles[3], parts[8] / (double)cycles[3], parts[9] / (double)cycles[3], parts[10] / (double)cycles[3], parts[11] / (double)cycles[3]);
     fprintf(stderr, "stage: %d iterations, %.1f ms in the walkers' kernels, %.1f ms in all\n", n_it, kernel_ms,
             1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - host_start).count());
 #endif

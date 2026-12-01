@@ -161,6 +161,40 @@ GWSL_HD Response response(const Tables& t, int d, float ra, float dec, float psi
     return r;
 }
 
+// The derivative of the response of detector d with respect to the sidereal time. The GPU moves the response by the
+// linear-free shift of the time to first order: the shift moves the sidereal time by less than 4e-6 rad, so that the
+// second order is below 1e-11 of the response.
+GWSL_HD Response response_rate(const Tables& t, int d, float ra, float dec, float psi, float gmst) {
+    const float* tensor = t.detectors + 13 * d;
+    const float* vertex = tensor + 9;
+    float phi = ra - gmst, theta = PI / 2.0f - dec;
+    float sin_phi, cos_phi, sin_theta, cos_theta, sin_psi, cos_psi;
+    sin_cos_angle(phi, &sin_phi, &cos_phi);
+    sin_cos_angle(theta, &sin_theta, &cos_theta);
+    sin_cos_angle(psi, &sin_psi, &cos_psi);
+    float u[3] = {cos_phi * cos_theta, cos_theta * sin_phi, -sin_theta};
+    float v[3] = {-sin_phi, cos_phi, 0.0f};
+    // the derivatives with respect to phi = ra - gmst, whose derivative with respect to gmst is -1
+    float du[3] = {-sin_phi * cos_theta, cos_theta * cos_phi, 0.0f};
+    float dv[3] = {-cos_phi, -sin_phi, 0.0f};
+    float m[3], n[3], dm[3], dn[3];
+    for (int i = 0; i < 3; i++) {
+        m[i] = -u[i] * sin_psi - v[i] * cos_psi;
+        n[i] = -u[i] * cos_psi + v[i] * sin_psi;
+        dm[i] = -du[i] * sin_psi - dv[i] * cos_psi;
+        dn[i] = -du[i] * cos_psi + dv[i] * sin_psi;
+    }
+    Response r = {0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) {
+            r.f_plus -= tensor[3 * i + j] * (dm[i] * m[j] + m[i] * dm[j] - dn[i] * n[j] - n[i] * dn[j]);
+            r.f_cross -= tensor[3 * i + j] * (dm[i] * n[j] + m[i] * dn[j] + dn[i] * m[j] + n[i] * dm[j]);
+        }
+    float direction[3] = {-sin_theta * sin_phi, sin_theta * cos_phi, 0.0f};
+    r.delay = (direction[0] * vertex[0] + direction[1] * vertex[1] + direction[2] * vertex[2]) / SPEED_OF_LIGHT;
+    return r;
+}
+
 // What the bins of a point need besides the edges: the time of arrival with the linear-free shift, and the detector
 // response
 struct Extrinsic {
@@ -899,18 +933,22 @@ template <int N>
 GWSL_HD BlockSums band_solve(const float* sums, const float* precision, int part, float r, float u_re, float u_im,
                              float* xg, float* xv, float* xw) {
     float g[N], v[N], w[N], L[N][BAND], inv[N];    // L[j][k]: the element (j + k, j) of the factor
+    GWSL_UNROLL
     for (int k = 0; k < N; k++) {
         const float* m = sums + LOCAL_SUMS * k;
         float a_re = u_re * m[0] + u_im * m[1], a_im = u_re * m[1] - u_im * m[0];
         w[k] = part == 0 ? a_re : a_im;
         v[k] = part == 0 ? a_im : -a_re;
         g[k] = part == 0 ? r * a_re - m[2] : r * a_im;
+        GWSL_UNROLL
         for (int i = 0; i < BAND; i++) L[k][i] = m[4 + i] + precision[BAND * k + i];
     }
     BlockSums s = {0, 0, 0, 0, 0, 0, 0, 0, true};
     float prod = 1.0f;
+    GWSL_UNROLL
     for (int j = 0; j < N; j++) {
         float a = L[j][0];
+        GWSL_UNROLL
         for (int k = (j > 3 ? j - 3 : 0); k < j; k++) a -= L[k][j - k] * L[k][j - k];
         if (!(a > 0.0f)) {
             s.positive = false;
@@ -920,15 +958,19 @@ GWSL_HD BlockSums band_solve(const float* sums, const float* precision, int part
         L[j][0] = l;
         inv[j] = 1.0f / l;
         prod *= l;
+        GWSL_UNROLL
         for (int i = j + 1; i < N && i < j + BAND; i++) {
             float b = L[j][i - j];
+            GWSL_UNROLL
             for (int k = (i > 3 ? i - 3 : 0); k < j; k++) b -= L[k][i - k] * L[k][j - k];
             L[j][i - j] = b * inv[j];
         }
     }
     s.log_diag = logf(prod);
+    GWSL_UNROLL
     for (int i = 0; i < N; i++) {
         float a1 = g[i], a2 = v[i], a3 = w[i];
+        GWSL_UNROLL
         for (int k = (i > 3 ? i - 3 : 0); k < i; k++) {
             float lk = L[k][i - k];
             a1 -= lk * xg[k];
@@ -939,8 +981,10 @@ GWSL_HD BlockSums band_solve(const float* sums, const float* precision, int part
         xv[i] = a2 * inv[i];
         xw[i] = a3 * inv[i];
     }
+    GWSL_UNROLL
     for (int i = N - 1; i >= 0; i--) {
         float a1 = xg[i], a2 = xv[i], a3 = xw[i];
+        GWSL_UNROLL
         for (int k = i + 1; k < N && k < i + BAND; k++) {
             float lk = L[i][k - i];
             a1 -= lk * xg[k];
@@ -951,6 +995,7 @@ GWSL_HD BlockSums band_solve(const float* sums, const float* precision, int part
         xv[i] = a2 * inv[i];
         xw[i] = a3 * inv[i];
     }
+    GWSL_UNROLL
     for (int k = 0; k < N; k++) {
         s.uvv += v[k] * xv[k];
         s.uvw += v[k] * xw[k];
@@ -967,9 +1012,12 @@ GWSL_HD BlockSums band_solve(const float* sums, const float* precision, int part
 template <int N>
 GWSL_HD float band_worst(const float* node_map, const float* xg, const float* xv, const float* xw, float y0, float y1) {
     float c[N], worst = 0.0f;
+    GWSL_UNROLL
     for (int j = 0; j < N; j++) c[j] = xg[j] + xv[j] * y0 + xw[j] * y1;
+    GWSL_UNROLL
     for (int k = 0; k < N; k++) {
         float x = 0.0f;
+        GWSL_UNROLL
         for (int i = 0; i < 5; i++) {
             int j = k - 2 + i;
             if (j >= 0 && j < N) x += node_map[5 * k + i] * c[j];

@@ -78,6 +78,35 @@ GWSL_HD void chart_intrinsic(const Chart& c, const float* u, float* p) {
     p[LAMBDA_2] = c.tidal ? x[5] : 0.0f;
 }
 
+// The sky of a sampled point: the unit vector n towards the source in the Earth's frame, and its right ascension and
+// declination
+GWSL_HD void sky_of(const Chart& c, float zenith, float azimuth, float* n, float* ra, float* dec) {
+    float sz = sin_angle(zenith), k3[3] = {sz * cos_angle(azimuth), sz * sin_angle(azimuth), cos_angle(zenith)};
+    for (int i = 0; i < 3; i++) n[i] = c.basis[3 * i] * k3[0] + c.basis[3 * i + 1] * k3[1] + c.basis[3 * i + 2] * k3[2];
+    *ra = fmodf(atan2f(n[1], n[0]) + c.gmst, 2.0f * PI);
+    if (*ra < 0.0f) *ra += 2.0f * PI;
+    *dec = asinf(fminf(fmaxf(n[2], -1.0f), 1.0f));
+}
+
+// t_c from the time coordinate: the arrival at the first detector less its delay (sampled sky), or itself
+GWSL_HD float arrival_t_c(const Chart& c, float tau, const float* n) {
+    return c.tidal ? tau : tau + (n[0] * c.vertex[0] + n[1] * c.vertex[1] + n[2] * c.vertex[2]) / SPEED_OF_LIGHT;
+}
+
+// The parameters of a cube point that the detectors' responses read (ra, dec, psi, and t_c before the shift), as
+// chart_point computes them
+GWSL_HD void chart_sky(const Chart& c, const float* u, float* p) {
+    const int k = c.n_dimensions - 4;                  // zenith, azimuth (sampled sky), psi, tau
+    float x[4];
+    for (int i = 0; i < 4; i++) x[i] = c.lo[k + i] + c.width[k + i] * u[k + i];
+    float n[3] = {0.0f, 0.0f, 0.0f};
+    p[RA] = c.ra;
+    p[DEC] = c.dec;
+    if (!c.tidal) sky_of(c, x[0], x[1], n, &p[RA], &p[DEC]);
+    p[PSI] = x[2];
+    p[T_C] = arrival_t_c(c, x[3], n);
+}
+
 GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) {
     ChartPoint out;
     float x[MAX_DIMENSIONS];
@@ -103,13 +132,7 @@ GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) 
     // the sky
     float ra = c.ra, dec = c.dec;
     float n[3] = {0.0f, 0.0f, 0.0f};
-    if (!c.tidal) {
-        float sz = sin_angle(zenith), k3[3] = {sz * cos_angle(azimuth), sz * sin_angle(azimuth), cos_angle(zenith)};
-        for (int i = 0; i < 3; i++) n[i] = c.basis[3 * i] * k3[0] + c.basis[3 * i + 1] * k3[1] + c.basis[3 * i + 2] * k3[2];
-        ra = fmodf(atan2f(n[1], n[0]) + c.gmst, 2.0f * PI);
-        if (ra < 0.0f) ra += 2.0f * PI;
-        dec = asinf(fminf(fmaxf(n[2], -1.0f), 1.0f));
-    }
+    if (!c.tidal) sky_of(c, zenith, azimuth, n, &ra, &dec);
     float scale = pow_5_6(M_c) * network_response(c, t, ra, dec, psi, iota);
     float d_L = d_hat * scale;
 
@@ -125,8 +148,7 @@ GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) 
     out.p[DEC] = dec;
     out.p[PSI] = psi;
     out.tau = tau;
-    // t_c from the time coordinate: the arrival at the first detector less its delay (sampled sky), or itself
-    out.p[T_C] = c.tidal ? tau : tau + (n[0] * c.vertex[0] + n[1] * c.vertex[1] + n[2] * c.vertex[2]) / SPEED_OF_LIGHT;
+    out.p[T_C] = arrival_t_c(c, tau, n);
 
     bool inside = (lnq < 0.0f) & (d_hat > 0.0f) & (cum > 0.0f) & (cum < 1.0f);
     inside &= (M_c > c.M_c[0]) & (M_c < c.M_c[1]) & (q > c.q_min) & (q < 1.0f) & (fabsf(chi_1) < a) & (fabsf(chi_2) < a);

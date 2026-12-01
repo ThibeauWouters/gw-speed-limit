@@ -15,9 +15,11 @@
 #ifdef __CUDACC__
 #define GWSL_HD __host__ __device__ __forceinline__
 #define GWSL_TABLE __constant__ const      // a table that the GPU reads from its constant memory
+#define GWSL_UNROLL _Pragma("unroll")      // a loop of a fixed length that the GPU unrolls, so that its arrays are registers
 #else
 #define GWSL_HD inline __attribute__((always_inline))
 #define GWSL_TABLE inline const
+#define GWSL_UNROLL
 #endif
 
 namespace gwsl {
