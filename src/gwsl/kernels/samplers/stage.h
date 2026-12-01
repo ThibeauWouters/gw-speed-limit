@@ -1,7 +1,7 @@
 // One stage of nested sampling with differential-evolution moves, as gwsl.de's loop: the bookkeeping of each
 // iteration on the host (the sort, the deaths, the evidence for the stopping rule, the pairs of survivors and the
 // starts of the walkers), and the walkers' moves by a function of the device (de.h: the CPU with OpenMP in cpu.cc,
-// the GPU in cuda.cu). The dead points and the final live set are returned, from which gwsl.de.nested_run computes
+// the GPU in gpu/samplers.cu). The dead points and the final live set are returned, from which gwsl.de.nested_run computes
 // the evidence and the posterior.
 #pragma once
 

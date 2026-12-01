@@ -1,7 +1,7 @@
 // The binned likelihood of the seventh rung, for one set of parameters, in single precision.
 //
 // The computation for a set of parameters is split into four steps, each a loop over independent items, such that
-// the CPU (cpu.cc) runs the loops in turn and the GPU (cuda.cu) spreads each over the 32 threads of a warp:
+// the CPU (cpu.cc) runs the loops in turn and the GPU (gpu/aligned.cu) spreads each over the 32 threads of a warp:
 //
 //   1. the edges of the bins: the waveform's amplitude ratio to the fiducial and phase difference to it, and their
 //      contribution to the linear-free time shift;

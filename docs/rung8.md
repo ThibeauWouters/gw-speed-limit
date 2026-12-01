@@ -18,11 +18,11 @@ with ripple run in single precision to the rounding of single precision. Since t
 at the edges of the bins, it also returns the linear-free time shift of the fourth rung, which the coordinates otherwise
 compute with a second evaluation of the waveform.
 
-The computation of a point is split into four steps, each a loop over independent items (`likelihood.h`): the edges
-of the bins, the bins of each detector, the sums over the bins that the marginalisation over the calibration needs,
-and the marginalisation itself. On the CPU (`cpu.cc`), the points are spread over threads, each of which runs the
-steps in turn. On the GPU (`cuda.cu`), each point has a warp of 32 threads, which share the items of each step. The
-two use the same source for every step, such that the CPU and the GPU compute the same thing.
+The computation of a point is split into four steps, each a loop over independent items (`likelihood/aligned.h`): the
+edges of the bins, the bins of each detector, the sums over the bins that the marginalisation over the calibration
+needs, and the marginalisation itself. On the CPU (`cpu.cc`), the points are spread over threads, each of which runs
+the steps in turn. On the GPU (`gpu/aligned.cu`), each point has a warp of 32 threads, which share the items of each
+step. The two use the same source for every step, such that the CPU and the GPU compute the same thing.
 
 ## Check
 

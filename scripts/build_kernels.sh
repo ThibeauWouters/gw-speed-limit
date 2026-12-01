@@ -21,7 +21,7 @@ arch=${CUDA_ARCH:-sm_89}
     "$kernels/cpu.cc" -o "$out/libgwsl_cpu.so" &
 if command -v "$nvcc" > /dev/null; then
     "$nvcc" -O3 -arch="$arch" -use_fast_math -std=c++17 -diag-suppress 940,2473 -shared -Xcompiler -fPIC,-w,-fopenmp \
-        -lgomp -I"$jaxlib" -I"$kernels" "$kernels/cuda.cu" -o "$out/libgwsl_cuda.so" &
+        -lgomp -I"$jaxlib" -I"$kernels" "$kernels"/gpu/{aligned,precessing,samplers}.cu -o "$out/libgwsl_cuda.so" &
 else
     echo "nvcc not found: the GPU library is not built" >&2
 fi

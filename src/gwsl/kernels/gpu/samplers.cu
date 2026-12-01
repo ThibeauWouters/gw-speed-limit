@@ -1,164 +1,17 @@
-// The binned likelihood as an XLA custom call on the GPU: one warp of 32 threads for each point, which share the
-// items of each step of aligned.h (the edges, the bins, the moments), with the sums over them reduced across the
-// warp; the last step, the marginalisation, runs on the first thread of the warp. The workspace of the points is
-// scratch memory from XLA. The density and the DE stage run in the staged form of aligned_gpu.cuh.
-//
-// Built as the reference design's kernels are, with nvcc -O3 -arch=<the GPU's> -use_fast_math, from the CUDA toolkit of the
-// runtime that JAX uses (12.9 here).
-#include <cuda_runtime.h>
-
+// The stages of the samplers as XLA custom calls on the GPU: the DE stage of the aligned-spin likelihood (de_gpu.cuh),
+// and the latent stage (latent_gpu.cuh) of the aligned-spin and the precessing likelihoods, each a whole stage in one
+// call.
 #include <algorithm>
-#include <cstdio>
 #include <chrono>
-#include <cstdlib>
-#include <functional>
-#include <vector>
+#include <string>
 
-#include "bindings.h"
-#include "density/density.h"
+#include "gpu/common.cuh"
+#include "samplers/de_gpu.cuh"
 #include "samplers/latent_gpu.cuh"
-#include "likelihood/precessing_gpu.cuh"
-#include "samplers/stage.h"
-#include "likelihood/aligned_gpu.cuh"
 
 namespace gwsl {
 
-constexpr int WARPS = 4;    // the points of a block
-
-__device__ float warp_sum(float x) {
-    for (int o = 16; o > 0; o /= 2) x += __shfl_xor_sync(0xffffffffu, x, o);
-    return x;
-}
-
-__global__ void likelihood_kernel(Tables t, const float* params, int n, float* memory, float* out, float* out_shift) {
-    const int lane = threadIdx.x % 32;
-    const int j = blockIdx.x * WARPS + threadIdx.x / 32;
-    if (j >= n) return;                                   // the whole warp leaves together
-    const float* p = params + N_PARAMETERS * j;
-    Workspace ws = workspace(t, memory + (size_t)j * workspace_size(t));
-    Waveform w = setup_waveform(t, p);
-    float sum = 0.0f;
-    for (int e = lane; e < t.n_edges; e += 32) sum += edge(t, w, e, ws.edges + 2 * e);
-    float s = linear_free_shift(t, warp_sum(sum));
-    __syncwarp();
-    Extrinsic x = extrinsic(t, p, s);
-    for (int i = lane; i < t.n_detectors * t.n_bins; i += 32) bin(t, x, ws.edges, i, ws.bins + 3 * i);
-    __syncwarp();
-    for (int m = lane; m < n_moments(t); m += 32) ws.moments[m] = moment(t, ws.bins, m);
-    __syncwarp();
-    if (lane == 0) {
-        out[j] = marginalise(t, ws.moments);
-        out_shift[j] = s;
-    }
-}
-
-static ffi::Error likelihood_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats params, Floats edges,
-                                  Floats widths, Floats bins, Floats detectors, Floats basis, Floats variances,
-                                  Floats qnm_ringdown, Floats qnm_damping, float f_ref, float df, float gmst,
-                                  float inv_scale, float shift_max, float calibration_shift_max, int32_t waveform,
-                                  ffi::ResultBuffer<ffi::F32> log_likelihood, ffi::ResultBuffer<ffi::F32> shift) {
-    Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
-                      inv_scale, shift_max, calibration_shift_max, waveform);
-    ffi::Error error = check(t, params);
-    if (error.failure()) return error;
-    const int n = (int)params.dimensions()[0];
-    if (n == 0) return ffi::Error::Success();
-    auto memory = scratch.Allocate(sizeof(float) * (size_t)n * workspace_size(t), sizeof(float));
-    if (!memory.has_value()) return ffi::Error::Internal("could not allocate the workspace");
-    likelihood_kernel<<<(n + WARPS - 1) / WARPS, 32 * WARPS, 0, stream>>>(
-        t, params.typed_data(), n, static_cast<float*>(*memory), log_likelihood->typed_data(), shift->typed_data());
-    cudaError_t status = cudaGetLastError();
-    if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
-    return ffi::Error::Success();
-}
-
-
 // ------------------------------------------------------------------------------------------------ the DE stage
-// The density of a point on the 32 threads of a warp: every thread computes the chart and the set-up of the
-// waveform, the threads share the edges, the bins and the moments, and the first thread marginalises. All threads
-// return the same value.
-// The calibration marginal with a block (detector, amplitude or phase) on each of the first threads of the warp; every
-// thread returns the same value
-__device__ float warp_marginalise(const Tables& t, const float* moments, int lane) {
-    const float z_re = moments[0], z_im = moments[1], h = moments[2];
-    const float az = sqrtf(z_re * z_re + z_im * z_im);
-    const float log_l0 = log_i0(az) - 0.5f * h;
-    if (t.n_nodes != 10) {                      // the general form, on the first thread
-        float out = lane == 0 ? marginalise(t, moments) : 0.0f;
-        return __shfl_sync(0xffffffffu, out, 0);
-    }
-    constexpr int N = 10;
-    const float r = i1_over_i0(az), r_prime = 1.0f - r / az - r * r;
-    const int n_blocks = 2 * t.n_detectors;
-    float xg[N], xv[N], xw[N];
-    BlockSums s = {0, 0, 0, 0, 0, 0, 0, 0, true};
-    if (lane < n_blocks) s = block_solve<N>(t, moments, lane, r, z_re / az, z_im / az, xg, xv, xw);
-    float sums[8] = {s.uvv, s.uvw, s.uwv, s.uww, s.uvg, s.uwg, s.gg, s.log_diag};
-    for (int i = 0; i < 8; i++) sums[i] = warp_sum(sums[i]);
-    const bool positive = __all_sync(0xffffffffu, s.positive);
-    if (!positive) return log_l0;
-    const float C0 = r / az, C1 = r_prime;
-    const float K00 = 1.0f - C0 * sums[0], K01 = -C0 * sums[1], K10 = -C1 * sums[2], K11 = 1.0f - C1 * sums[3];
-    const float det_k = K00 * K11 - K01 * K10;
-    const float r0 = C0 * sums[4], r1 = C1 * sums[5];
-    const float y0 = (K11 * r0 - K01 * r1) / det_k, y1 = (K00 * r1 - K10 * r0) / det_k;
-    float worst = lane < n_blocks ? block_worst<N>(t, lane, xg, xv, xw, y0, y1) : 0.0f;
-    for (int o = 16; o > 0; o /= 2) worst = fmaxf(worst, __shfl_xor_sync(0xffffffffu, worst, o));
-    const float log_det = t.log_variance_sum + 2.0f * sums[7] + logf(fmaxf(det_k, 1e-30f));
-    const float out = log_l0 + 0.5f * (sums[6] + sums[4] * y0 + sums[5] * y1) - 0.5f * log_det;
-    const bool ok = det_k > 0.0f && worst < t.calibration_shift_max && isfinite(out);
-    return ok ? out : log_l0;
-}
-
-#ifdef GWSL_PROFILE
-// clock cycles of each phase of warp_density (the first thread of each warp), for a development build
-__device__ unsigned long long profile_cycles[8];
-#define PROFILE_MARK(k) if (lane == 0) { long long now_ = clock64(); atomicAdd(&profile_cycles[k], (unsigned long long)(now_ - mark_)); mark_ = now_; }
-#else
-#define PROFILE_MARK(k)
-#endif
-
-__device__ float warp_density(const Chart& c, const Tables& t, const float* u, const Workspace& ws, int lane) {
-#ifdef GWSL_PROFILE
-    long long mark_ = clock64();
-#endif
-    for (int i = 0; i < c.n_dimensions; i++)
-        if (!(u[i] > 0.0f && u[i] < 1.0f)) return -INFINITY;
-    ChartPoint x = chart_point(c, t, u);
-    if (!x.inside) return -INFINITY;
-    PROFILE_MARK(0)
-    Waveform w = setup_waveform(t, x.p);
-    const MassPowers m = mass_powers(w.model.bbh);
-    PROFILE_MARK(1)
-    float sum = 0.0f;
-    for (int e = lane; e < t.n_active; e += 32) {
-        float amplitude, phase;
-        if (w.tidal) nrtidal_fast(w.model, m, t.powers + N_POWERS * e, &amplitude, &phase);
-        else phenomd_fast(w.model.bbh, m, t.powers + N_POWERS * e, &amplitude, &phase);
-        ws.edges[2 * e] = amplitude * t.inv_scale * t.edges[4 * e + 1];
-        ws.edges[2 * e + 1] = phase - t.edges[4 * e + 2];
-        sum += t.edges[4 * e + 3] * ws.edges[2 * e + 1];
-    }
-    float shift = linear_free_shift(t, warp_sum(sum));
-    PROFILE_MARK(2)
-    if (!time_inside(c, x, shift)) return -INFINITY;
-    __syncwarp();
-    Extrinsic e = extrinsic(t, x.p, shift);
-    const int nb = t.n_active - 1;
-    for (int i = lane; i < t.n_detectors * nb; i += 32) {
-        int d = i / nb, b = i - d * nb;
-        bin(t, e, ws.edges, d * t.n_bins + b, ws.bins + 3 * (d * t.n_bins + b));
-    }
-    __syncwarp();
-    PROFILE_MARK(3)
-    for (int k = lane; k < n_moments(t); k += 32) ws.moments[k] = moment(t, ws.bins, k);
-    __syncwarp();
-    PROFILE_MARK(4)
-    float out = warp_marginalise(t, ws.moments, lane) + x.log_prior + c.log_volume;
-    PROFILE_MARK(5)
-    return out == out ? out : -INFINITY;
-}
-
 // The walkers of an iteration: a warp each, which takes its n_steps moves; every thread of the warp draws the same
 // random numbers, so they agree on every move without exchanging them
 __global__ void evolve_kernel(Chart c, Tables t, int K, int d, int n_steps, int n_pairs, float lstar, uint64_t seed,
@@ -185,58 +38,6 @@ __global__ void evolve_kernel(Chart c, Tables t, int K, int d, int n_steps, int 
         for (int i = 0; i < d; i++) out_u[(size_t)w * d + i] = x[i];
         out_l[w] = lx;
     }
-}
-
-
-// The tables of the device: the values that finish_tables computes, from host copies, and the powers of f on the
-// device (in memory from XLA's scratch); with stage, also the tables of the staged form (aligned_gpu.cuh), if they can
-// be made (*staged)
-static ffi::Error device_tables(cudaStream_t stream, ffi::ScratchAllocator& scratch, Tables& t,
-                                StageTables* stage = nullptr, bool* staged = nullptr) {
-    std::vector<float> edges(4 * t.n_edges), widths(t.n_bins), variances(2 * t.n_detectors * t.n_nodes);
-    std::vector<float> bins, basis;
-    cudaMemcpyAsync(edges.data(), t.edges, sizeof(float) * edges.size(), cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(widths.data(), t.widths, sizeof(float) * widths.size(), cudaMemcpyDeviceToHost, stream);
-    if (!variances.empty())
-        cudaMemcpyAsync(variances.data(), t.variances, sizeof(float) * variances.size(), cudaMemcpyDeviceToHost, stream);
-    if (stage) {
-        bins.resize((size_t)7 * t.n_detectors * t.n_bins);
-        basis.resize((size_t)t.n_detectors * t.n_bins * t.n_nodes);
-        cudaMemcpyAsync(bins.data(), t.bins, sizeof(float) * bins.size(), cudaMemcpyDeviceToHost, stream);
-        if (!basis.empty())
-            cudaMemcpyAsync(basis.data(), t.basis, sizeof(float) * basis.size(), cudaMemcpyDeviceToHost, stream);
-    }
-    cudaStreamSynchronize(stream);
-    Tables host = t;
-    host.edges = edges.data();
-    host.widths = widths.data();
-    host.variances = variances.data();
-    host.bins = bins.data();
-    host.basis = basis.data();
-    finish_tables(host);
-    std::vector<float> powers((size_t)t.n_edges * N_POWERS);
-    fill_powers(host, powers.data());
-    StageTablesHost stage_host;
-    const bool made = stage && stage_tables(host, stage_host);
-    const size_t n_powers = (powers.size() + 3) / 4, n_stage = made ? stage_host.data.size() : 0;
-    auto memory = scratch.Allocate(sizeof(float4) * (n_powers + n_stage), sizeof(float4));
-    if (!memory.has_value()) return ffi::Error::Internal("could not allocate the tables");
-    float4* base = static_cast<float4*>(*memory);
-    cudaMemcpyAsync(base, powers.data(), sizeof(float) * powers.size(), cudaMemcpyHostToDevice, stream);
-    if (made) {
-        cudaMemcpyAsync(base + n_powers, stage_host.data.data(), sizeof(float4) * n_stage, cudaMemcpyHostToDevice, stream);
-        stage_pointers(stage_host, base + n_powers);
-        *stage = stage_host.t;
-    }
-    if (staged) *staged = made;
-    host.edges = t.edges;
-    host.widths = t.widths;
-    host.variances = t.variances;
-    host.bins = t.bins;
-    host.basis = t.basis;
-    host.powers = reinterpret_cast<float*>(base);
-    t = host;
-    return ffi::Error::Success();
 }
 
 template <class G, int NW, int C, int E>
@@ -275,63 +76,6 @@ static void walkers(int group, cudaStream_t stream, const Chart& c, const Tables
     if (group == GROUP_TREE) launch_walkers<TreeGroup, 5, 3, 15>(stream, c, t, s, a);
     else if (group == GROUP_SINGLE) launch_walkers<SingleGroup, 5, 1, 5>(stream, c, t, s, a);
     else launch_walkers<SmallGroup, 3, 1, 3>(stream, c, t, s, a);
-}
-
-template <class G, int NW, int C>
-static void launch_density(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s, const float* u,
-                           int n, int d, float* out) {
-    const size_t bytes = group_bytes<G>(s);
-    auto kernel = s.window ? staged_density<NW, C, NW * C, true>
-                           : s.epl == 2 ? staged_density<NW, C, NW * C, false, 2> : staged_density<NW, C, NW * C, false>;
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
-    kernel<<<(n + G::SLOTS - 1) / G::SLOTS, 32 * G::WARPS, bytes, stream>>>(c, t, s, u, n, d, out);
-}
-
-__global__ void density_kernel(Chart c, Tables t, const float* u, int n, int d, float* memory, float* out) {
-    const int lane = threadIdx.x % 32;
-    const int j = blockIdx.x * WARPS + threadIdx.x / 32;
-    if (j >= n) return;
-    Workspace ws = workspace(t, memory + (size_t)j * workspace_size(t));
-    float x[MAX_DIMENSIONS];
-    for (int i = 0; i < d; i++) x[i] = u[(size_t)j * d + i];
-    float value = warp_density(c, t, x, ws, lane);
-    if (lane == 0) out[j] = value;
-}
-
-static ffi::Error density_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats points, Floats chart,
-                               Floats edges, Floats widths, Floats bins, Floats detectors, Floats basis,
-                               Floats variances, Floats qnm_ringdown, Floats qnm_damping, float f_ref, float df,
-                               float gmst, float inv_scale, float shift_max, float calibration_shift_max,
-                               int32_t waveform, ffi::ResultBuffer<ffi::F32> out) {
-    Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
-                      inv_scale, shift_max, calibration_shift_max, waveform);
-    StageTables stage;
-    bool staged = false;
-    ffi::Error error = device_tables(stream, scratch, t, &stage, &staged);
-    if (error.failure()) return error;
-    const int group = staged ? choose_group(stage, t.n_detectors) : -1;
-    std::vector<float> chart_host(CHART_SIZE);
-    cudaMemcpyAsync(chart_host.data(), chart.typed_data(), sizeof(float) * CHART_SIZE, cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
-    Chart c = chart_from(chart_host.data());
-    const int n = (int)points.dimensions()[0], d = (int)points.dimensions()[1];
-    if (n == 0) return ffi::Error::Success();
-    if (group == GROUP_TREE) {
-        launch_density<TreeGroup, 5, 3>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
-    } else if (group == GROUP_SINGLE) {
-        launch_density<SingleGroup, 5, 1>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
-    } else if (group == GROUP_SMALL) {
-        launch_density<SmallGroup, 3, 1>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
-    } else {
-        auto memory = scratch.Allocate(sizeof(float) * (size_t)n * workspace_size(t), sizeof(float));
-        if (!memory.has_value()) return ffi::Error::Internal("could not allocate the workspace");
-        density_kernel<<<(n + WARPS - 1) / WARPS, 32 * WARPS, 0, stream>>>(c, t, points.typed_data(), n, d,
-                                                                          static_cast<float*>(*memory),
-                                                                          out->typed_data());
-    }
-    cudaError_t status = cudaGetLastError();
-    if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
-    return ffi::Error::Success();
 }
 
 static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats u0, Floats l0,
@@ -488,9 +232,26 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
     return ffi::Error::Success();
 }
 
-
-
 // ------------------------------------------------------------------------------------------------ the latent sampler
+// The launch of staged_batch for a group (choose_group) on rows of up to max_rows points
+template <class G, int NW, int C>
+inline void launch_batch(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s, const float* rows,
+                         const int* count, const int* index, int max_rows, int d, float* out) {
+    const size_t bytes = group_bytes<G>(s);
+    auto kernel = s.window ? staged_batch<NW, C, NW * C, true>
+                           : s.epl == 2 ? staged_batch<NW, C, NW * C, false, 2> : staged_batch<NW, C, NW * C, false>;
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+    kernel<<<(max_rows + G::SLOTS - 1) / G::SLOTS, 32 * G::WARPS, bytes, stream>>>(c, t, s, rows, count, index, d, out);
+}
+
+inline void staged_batch_density(int group, cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s,
+                                 const float* rows, const int* count, const int* index, int max_rows, int d,
+                                 float* out) {
+    if (group == GROUP_TREE) launch_batch<TreeGroup, 5, 3>(stream, c, t, s, rows, count, index, max_rows, d, out);
+    else if (group == GROUP_SINGLE) launch_batch<SingleGroup, 5, 1>(stream, c, t, s, rows, count, index, max_rows, d, out);
+    else launch_batch<SmallGroup, 3, 1>(stream, c, t, s, rows, count, index, max_rows, d, out);
+}
+
 // The density of a batch of rows in the warp form (when the tables of the staged form cannot be made): a warp a row,
 // rows past the count on the device leave at once
 __global__ void warp_batch(Chart c, Tables t, const float* rows, const int* count, const int* index, int d,
@@ -515,8 +276,6 @@ __global__ void warp_batch(Chart c, Tables t, const float* rows, const int* coun
 #define GWSL_LATENT_SETTING_NAMES                                                                                    \
     n_delete, n_candidates, n_modes, n_blocks, max_iter, mode_mask, adapt, width, rscale, dlogz, initial_blocks,     \
         min_blocks, target, smooth, factor, head, block, iterations, live_u, live_l, dead_u, dead_l
-
-using BatchDensity = std::function<void(cudaStream_t, const float*, const int*, const int*, int, float*)>;
 
 // One stage of the sampler of gwsl.latent on the GPU (latent_gpu.cuh): the whole loop in one graph. make(c, d,
 // max_rows, take) gives the density of a batch of rows (empty if it could not take its memory)
@@ -623,199 +382,24 @@ static ffi::Error latent_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator s
                              make);
 }
 
-// ---------------------------------------------------------------------------------------- the precessing handlers
-#define GWSL_PRECESSING_ARGUMENTS                                                                                    \
-    Words doubles, Floats floats, Floats qnm_ringdown, Floats qnm_damping, int32_t n_detectors, int32_t n_edges,  \
-        int32_t n_nodes, int32_t n_phase, int32_t waveform, double f_ref, double gmst, double f_min, double delta_f, \
-        double f_top, double tol, float df, float prune, float calibration_shift_max, float shift_max
-#define GWSL_PRECESSING_TABLES                                                                                       \
-    precessing_tables(doubles, floats, qnm_ringdown, qnm_damping, n_detectors, n_edges, n_nodes, n_phase, waveform,  \
-                      f_ref, gmst, f_min, delta_f, f_top, tol, df, prune, calibration_shift_max, shift_max)
-
-// The phasors of the phase grid and the powers of f of the edges on the device (in memory from take)
-template <class Take>
-static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, Take take, AcctTables* at) {
-    std::vector<double> f_edges(t.n_edges), powers((size_t)xphm::EDGE_POWERS * t.n_edges);
-    std::vector<float> phasors((size_t)8 * t.n_phase);
-    cudaMemcpyAsync(f_edges.data(), t.f_edges, sizeof(double) * t.n_edges, cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
-    for (int e = 0; e < t.n_edges; e++) xphm::edge_powers(f_edges[e], powers.data() + xphm::EDGE_POWERS * e);
-    precessing_phasors(t.n_phase, phasors.data());
-    std::vector<float> variances((size_t)2 * t.n_detectors * t.n_nodes), pre((size_t)2 * t.n_detectors * PRE);
-    std::vector<double> weights((size_t)t.n_detectors * 5 * t.n_edges * 2);
-    std::vector<float> weights32((size_t)t.n_detectors * t.n_edges * COPR_STRIDE * 2, 0.0f);
-    cudaMemcpyAsync(weights.data(), t.weights, sizeof(double) * weights.size(), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
-    for (int d = 0; d < t.n_detectors; d++)         // a record of the five modes and a pad for each (detector, edge)
-        for (int k = 0; k < 5; k++)
-            for (int e = 0; e < t.n_edges; e++)
-                for (int c = 0; c < 2; c++)
-                    weights32[(((size_t)d * t.n_edges + e) * COPR_STRIDE + k) * 2 + c] =
-                        (float)weights[(((size_t)d * 5 + k) * t.n_edges + e) * 2 + c];
-    if (t.n_nodes > 0) {
-        cudaMemcpyAsync(variances.data(), t.variances, sizeof(float) * variances.size(), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
-        precessing_pre(t, variances.data(), pre.data());
-    }
-    double* p = static_cast<double*>(take(sizeof(double) * powers.size()));
-    float* q = static_cast<float*>(take(sizeof(float) * phasors.size()));
-    float* v = static_cast<float*>(take(sizeof(float) * pre.size()));
-    float* w32 = static_cast<float*>(take(sizeof(float) * weights32.size()));
-    if (!p || !q || !v || !w32) return false;
-    cudaMemcpyAsync(w32, weights32.data(), sizeof(float) * weights32.size(), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(p, powers.data(), sizeof(double) * powers.size(), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(q, phasors.data(), sizeof(float) * phasors.size(), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(v, pre.data(), sizeof(float) * pre.size(), cudaMemcpyHostToDevice, stream);
-    cudaStreamSynchronize(stream);     // the host copies go out of scope
-    t.powers = p;
-    t.phasors = q;
-    t.pre = v;
-    t.weights32 = w32;
-    // the constants of acct_kernel, where phi is the spline basis that its Chebyshev moments assume
-    *at = AcctTables{};
-    if (t.n_nodes > 1) {
-        const size_t D = t.n_detectors, B = t.n_bins;
-        std::vector<float> widths(B), a0(D * 5 * B * 2), a1(a0.size()), b0(D * 25 * B * 2), b1(b0.size()), b2(b0.size()),
-            phi(D * B * N_PHI), range(D * t.n_nodes), k1((size_t)(t.n_nodes - 1) * N_PHI * t.n_nodes),
-            kk((size_t)(t.n_nodes - 1) * N_PHI_PAIRS * (t.n_nodes * (t.n_nodes + 1) / 2));
-        auto get = [&](std::vector<float>& h, const float* dev) {
-            cudaMemcpyAsync(h.data(), dev, sizeof(float) * h.size(), cudaMemcpyDeviceToHost, stream);
-        };
-        get(widths, t.widths);
-        get(a0, t.a0);
-        get(a1, t.a1);
-        get(b0, t.b0);
-        get(b1, t.b1);
-        get(b2, t.b2);
-        get(phi, t.phi);
-        get(range, t.range);
-        get(k1, t.k1);
-        get(kk, t.kk);
-        cudaStreamSynchronize(stream);
-        std::vector<float> constants;
-        std::vector<int> order;
-        int longest = 0;
-        const double worst = acct_constants(t, widths.data(), a0.data(), a1.data(), b0.data(), b1.data(), b2.data(),
-                                            phi.data(), range.data(), constants, order, &longest);
-        if (worst < 1e-6) {
-            std::vector<int2> k1_list, kq_list;
-            std::vector<int> k1_n, kq_n;
-            acct_lists(t, k1.data(), kk.data(), k1_list, k1_n, kq_list, kq_n);
-            float4* c = static_cast<float4*>(take(sizeof(float) * constants.size()));
-            int* o = static_cast<int*>(take(sizeof(int) * order.size()));
-            int2* l1 = static_cast<int2*>(take(sizeof(int2) * k1_list.size()));
-            int2* lq = static_cast<int2*>(take(sizeof(int2) * kq_list.size()));
-            int* n1 = static_cast<int*>(take(sizeof(int) * k1_n.size()));
-            int* nq = static_cast<int*>(take(sizeof(int) * kq_n.size()));
-            if (!c || !o || !l1 || !lq || !n1 || !nq) return false;
-            cudaMemcpyAsync(c, constants.data(), sizeof(float) * constants.size(), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(o, order.data(), sizeof(int) * order.size(), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(l1, k1_list.data(), sizeof(int2) * k1_list.size(), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(lq, kq_list.data(), sizeof(int2) * kq_list.size(), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(n1, k1_n.data(), sizeof(int) * k1_n.size(), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(nq, kq_n.data(), sizeof(int) * kq_n.size(), cudaMemcpyHostToDevice, stream);
-            cudaStreamSynchronize(stream);
-            *at = AcctTables{c, o, longest, l1, n1, lq, nq};
-        } else {
-            fprintf(stderr, "precessing: phi is not the spline basis of acct_kernel (difference %g)\n", worst);
-        }
-    }
-    return true;
-}
-
-// The density of a batch of rows of the precessing likelihood (precessing_gpu.cuh), with the memory of max_rows rows
-template <class Take>
-static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, PrecessingTables t, int d, int max_rows,
-                                          Take take, PrecessingRows* rows_out = nullptr) {
-    AcctTables at;
-    if (!precessing_device_tables(stream, t, take, &at)) return {};
-    void* base = take(precessing_rows_bytes(t, max_rows));
-    if (!base) return {};
-    const PrecessingRows r = precessing_rows(t, max_rows, base);
-    cudaMemsetAsync(r.tally, 0, 4 * sizeof(unsigned long long), stream);
-    if (rows_out) *rows_out = r;
-    const size_t acc_bytes = sizeof(float) * ((size_t)t.n_bins * N_HARMONICS + (size_t)(t.n_nodes > 0 ? t.n_nodes - 1 : 0) * N_MOMENTS);
-    if (cudaFuncSetAttribute(precessing_acc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)acc_bytes) != cudaSuccess)
-        return {};
-    if (cudaFuncSetAttribute(precessing_solve, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SOLVE_SHARED)
-        != cudaSuccess)
-        return {};
-    int device = 0, sms = 0;
-    cudaGetDevice(&device);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
-    const int item_blocks = (sms > 0 ? sms : 60) * ITEM_GRID;
-    // the modes beside the solve on a side stream
-    static PrecessingStreams streams;
-    if (!streams.make()) return {};
-    const PrecessingStreams ps = streams;
-    return [=](cudaStream_t s, const float* rows, const int* count, const int* index, int n, float* out) {
-        precessing_batch_density(s, ps, c, t, r, rows, count, index, n, d, out, item_blocks, at);
-    };
-}
-
-__global__ void identity_rows(int n, int* count, int* index) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j == 0) *count = n;
-    if (j < n) index[j] = j;
-}
-
-static ffi::Error precessing_density_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats points,
-                                          Floats chart, GWSL_PRECESSING_ARGUMENTS,
-                                          ffi::ResultBuffer<ffi::F32> log_density_out) {
-    PrecessingTables t = GWSL_PRECESSING_TABLES;
-    ffi::Error error = check(t, doubles, floats);
-    if (error.failure()) return error;
-    if (chart.element_count() != CHART_SIZE) return ffi::Error::InvalidArgument("the chart has the wrong size");
-    std::vector<float> chart_host(CHART_SIZE);
-    cudaMemcpyAsync(chart_host.data(), chart.typed_data(), sizeof(float) * CHART_SIZE, cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
-    const Chart c = chart_from(chart_host.data());
-    const int n = (int)points.dimensions()[0], d = (int)points.dimensions()[1];
-    if (d != c.n_dimensions || !c.precessing) return ffi::Error::InvalidArgument("the points do not fit the chart");
-    if (n == 0) return ffi::Error::Success();
-    auto take = [&](size_t bytes) -> void* {
-        auto memory = scratch.Allocate(bytes, 16);
-        return memory.has_value() ? *memory : nullptr;
-    };
-    int* rows = static_cast<int*>(take(sizeof(int) * (n + 1)));
-    BatchDensity density = precessing_density_of(stream, c, t, d, n, take);
-    if (!rows || !density) return ffi::Error::Internal("could not allocate the memory of the density");
-    identity_rows<<<(n + 127) / 128, 128, 0, stream>>>(n, rows, rows + 1);
-    density(stream, points.typed_data(), rows, rows + 1, n, log_density_out->typed_data());
-    cudaError_t status = cudaGetLastError();
-    if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
-    return ffi::Error::Success();
-}
-
 static ffi::Error precessing_latent_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats u0, Floats l0,
                                                Floats log_x0, ffi::Buffer<ffi::U32> seed_words, Floats chart,
                                                Floats mirrors, GWSL_PRECESSING_ARGUMENTS, GWSL_LATENT_SETTINGS) {
     PrecessingTables t = GWSL_PRECESSING_TABLES;
     ffi::Error error = check(t, doubles, floats);
     if (error.failure()) return error;
-    PrecessingRows r = {};
+    unsigned long long* tally = nullptr;
     auto make = [&](const Chart& c, int d, int max_rows, auto take) -> BatchDensity {
         if (!c.precessing) return {};
-        return precessing_density_of(stream, c, t, d, max_rows, take, &r);
+        return precessing_stage_density(stream, c, t, d, max_rows, take, &tally);
     };
     error = latent_stage_with(stream, scratch, u0, l0, log_x0, seed_words, chart, mirrors, GWSL_LATENT_SETTING_NAMES,
                               make);
-    if (r.tally && t.waveform == XPHM_SPINTAYLOR) {    // how often a solve filled the slots of a row
-        unsigned long long tally[4] = {0, 0, 0, 0};
-        cudaMemcpyAsync(tally, r.tally, sizeof(tally), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
-        if (tally[0]) fprintf(stderr, "precessing stage: %llu rows filled %d nodes and were solved again; %llu of them "
-                              "found no place in the pool\n", tally[0], PRECESSING_CAPACITY, tally[1]);
-    }
+    if (tally && t.waveform == XPHM_SPINTAYLOR) report_resolves(stream, tally);
     return error;
 }
 
 }  // namespace gwsl
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_likelihood_cuda, gwsl::likelihood_cuda,
-                              GWSL_BIND_LIKELIHOOD(xla::ffi::Ffi::Bind()
-                                                       .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
-                                                       .Ctx<xla::ffi::ScratchAllocator>()));
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_de_stage_cuda, gwsl::de_stage_cuda,
                               xla::ffi::Ffi::Bind()
@@ -849,29 +433,6 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_de_stage_cuda, gwsl::de_stage_cuda,
                                   .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>()
-                                  .Ret<gwsl::Floats>());
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_density_cuda, gwsl::density_cuda,
-                              xla::ffi::Ffi::Bind()
-                                  .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
-                                  .Ctx<xla::ffi::ScratchAllocator>()
-                                  .Arg<gwsl::Floats>()
-                                  .Arg<gwsl::Floats>()
-                                  .Arg<gwsl::Floats>()
-                                  .Arg<gwsl::Floats>()
-                                  .Arg<gwsl::Floats>()
-                                  .Arg<gwsl::Floats>()
-                                  .Arg<gwsl::Floats>()
-                                  .Arg<gwsl::Floats>()
-                                  .Arg<gwsl::Floats>()
-                                  .Arg<gwsl::Floats>()
-                                  .Attr<float>("f_ref")
-                                  .Attr<float>("df")
-                                  .Attr<float>("gmst")
-                                  .Attr<float>("inv_scale")
-                                  .Attr<float>("shift_max")
-                                  .Attr<float>("calibration_shift_max")
-                                  .Attr<int32_t>("waveform")
                                   .Ret<gwsl::Floats>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_latent_stage_cuda, gwsl::latent_stage_cuda,
@@ -920,14 +481,6 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_latent_stage_cuda, gwsl::latent_stage_cuda,
                                   .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>()
-                                  .Ret<gwsl::Floats>());
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_precessing_density_cuda, gwsl::precessing_density_cuda,
-                              GWSL_BIND_PRECESSING(xla::ffi::Ffi::Bind()
-                                                       .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
-                                                       .Ctx<xla::ffi::ScratchAllocator>()
-                                                       .Arg<gwsl::Floats>()     // points
-                                                       .Arg<gwsl::Floats>())    // chart
                                   .Ret<gwsl::Floats>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_precessing_latent_stage_cuda, gwsl::precessing_latent_stage_cuda,

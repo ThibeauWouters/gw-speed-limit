@@ -1,6 +1,7 @@
 // The moves of the latent sampler (gwsl.latent) for one walker or one candidate, shared by the loop on the CPU
-// (latent.h) and the kernels on the GPU (cuda.cu): counter-based random numbers, ellipsoids, and the candidates of the
-// independence, latent slice and mirror moves. Everything here is double precision; the points are single precision.
+// (latent.h) and the kernels on the GPU (latent_gpu.cuh): normal numbers from the counter-based random numbers
+// (core/random.h), ellipsoids, and the candidates of the independence, latent slice and mirror moves. Everything here
+// is double precision; the points are single precision.
 #pragma once
 
 #include "density/chart.h"
