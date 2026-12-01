@@ -186,8 +186,9 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
                                                   t_detectors, waveform=waveform, **w["relbin"], **extra_relbin)
     keys = INTRINSIC[waveform] + EXTRINSIC
 
+    padded = _padded_bank(bank)
     t0 = time.perf_counter()
-    jax.block_until_ready(search(*bank))                                     # compile
+    jax.block_until_ready(search(*padded))                                   # compile
     guess = {"M_c": float(bank[0][0]), "q": float(bank[1][0]), "chi_1": 0.0, "chi_2": 0.0, **w["fiducial"]}
     binned(guess, dict.fromkeys(event.detectors, t_trigger))
     response(dets[event.detectors[0]], 1.0, 0.0, 0.0, gmst)
@@ -196,7 +197,7 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     time_compile = time.perf_counter() - t0
 
     t0 = time.perf_counter()
-    rho2, arrival = (np.asarray(x) for x in search(*bank))
+    rho2, arrival = (np.asarray(x) for x in search(*padded))
     j = int(np.argmax(rho2.sum(axis=1)))
     fiducial = {"M_c": float(bank[0][j]), "q": float(bank[1][j]), "chi_1": float(bank[2][j]),
                 "chi_2": float(bank[2][j]), **w["fiducial"]}
@@ -247,6 +248,18 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     extra = {"time_total": time_search + sum(times_fiducial) + time_stages, "time_search": time_search,
              "time_fiducial": times_fiducial, "trigger": trigger, "stages": stages, "n_bins": likelihood.n_bins}
     return result, extra, (p if refit_last else None)
+
+
+BANK_BLOCK = 256       # the bank is filtered in a multiple of this many templates (see ``_padded_bank``)
+
+
+def _padded_bank(bank):
+    """The bank padded to a multiple of ``BANK_BLOCK`` templates with copies of its last one, so that the filter is
+    compiled once for banks of similar sizes (for the events of a catalogue, whose priors differ). Each template is
+    filtered on its own, and the copies come after the template they copy, so the loudest template is unchanged."""
+    n = len(bank[0])
+    pad = -n % BANK_BLOCK
+    return tuple(np.concatenate([b, np.full(pad, b[-1])]) for b in bank)
 
 
 def _sample(likelihood, prior, seed, log, settings, de, single_loop=False, double_density=False):

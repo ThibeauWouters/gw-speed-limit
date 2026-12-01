@@ -12,6 +12,7 @@ from .library import register
 WAVEFORMS = {"IMRPhenomD": 0, "IMRPhenomD_NRTidalv2": 1}    # the waveform attribute of the kernel
 PARAMETERS = ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "ra", "dec", "psi", "t_c"]
 TARGET = "gwsl_likelihood"
+SCALARS = ["inv_scale", "f_ref", "df", "gmst"]   # the attributes that the density and the stages take as an array
 
 
 def _edge_weights(linear_free):
@@ -42,10 +43,12 @@ class CompiledLikelihood:
     def __init__(self, arrays, attributes, n_bins, linear_free):
         register()
         self.arrays, self.attributes, self.n_bins, self.linear_free = arrays, attributes, n_bins, linear_free
-        # the density and the stages take 1 / the scale of the fiducial as an argument rather than an attribute, and
-        # the tables on the device, so that their calls are compiled once for every fiducial with the same bins
-        self.stage_arrays = [jnp.asarray(a) for a in arrays] + [jnp.asarray([attributes["inv_scale"]], jnp.float32)]
-        self.stage_attributes = {**{k: v for k, v in attributes.items() if k != "inv_scale"},
+        # the density and the stages take the numbers of the fiducial and of the event (1 / the scale of the fiducial,
+        # f_ref, df and gmst) as an argument rather than attributes, and the tables on the device, so that their calls
+        # are compiled once for all the stages and events with the same shapes
+        scalars = [attributes[k] for k in SCALARS]
+        self.stage_arrays = [jnp.asarray(a) for a in arrays] + [jnp.asarray(np.array(scalars, np.float32))]
+        self.stage_attributes = {**{k: v for k, v in attributes.items() if k not in SCALARS},
                                  "shift_max": np.float32(SHIFT_MAX)}
         self._plain = self._point(0.0)
         self._shifted = self._point(SHIFT_MAX)

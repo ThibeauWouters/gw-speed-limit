@@ -19,13 +19,12 @@ namespace gwsl {
 // The density of a batch of rows whose number is on the device: (stream, rows, count, index, max_rows, out)
 using BatchDensity = std::function<void(cudaStream_t, const float*, const int*, const int*, int, float*)>;
 
-// A single float of an argument on the device, copied to the host (the values of a fiducial that change between the
-// stages of a run are arguments rather than attributes, so that the call is compiled once)
-static float host_float(cudaStream_t stream, const Floats& x) {
-    float value;
-    cudaMemcpyAsync(&value, x.typed_data(), sizeof(float), cudaMemcpyDeviceToHost, stream);
+// The first n floats of an argument on the device, copied to the host (the values of a fiducial and of an event that
+// change between the stages and events of a run are arguments rather than attributes, so that the call is compiled
+// once)
+static void host_floats(cudaStream_t stream, const Floats& x, float* out, int n) {
+    cudaMemcpyAsync(out, x.typed_data(), sizeof(float) * n, cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
-    return value;
 }
 
 // Memory from XLA's scratch (nullptr if there is none)
