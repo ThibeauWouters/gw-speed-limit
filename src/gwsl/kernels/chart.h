@@ -311,20 +311,20 @@ struct PrecessingChartPoint {
 };
 
 // The direction (zenith, azimuth) about the line between the first two detectors in the Earth frame, as Prior.sky
-inline void sky_direction(const Chart& c, double zenith, double azimuth, double* n) {
-    const double k[3] = {std::sin(zenith) * std::cos(azimuth), std::sin(zenith) * std::sin(azimuth), std::cos(zenith)};
+GWSL_HD void sky_direction(const Chart& c, double zenith, double azimuth, double* n) {
+    const double k[3] = {sin(zenith) * cos(azimuth), sin(zenith) * sin(azimuth), cos(zenith)};
     for (int i = 0; i < 3; i++)
         n[i] = (double)c.basis[3 * i] * k[0] + (double)c.basis[3 * i + 1] * k[1] + (double)c.basis[3 * i + 2] * k[2];
 }
 
-inline PrecessingChartPoint precessing_chart_point(const Chart& c, const PrecessingTables& t, const float* u) {
+GWSL_HD PrecessingChartPoint precessing_chart_point(const Chart& c, const PrecessingTables& t, const float* u) {
     PrecessingChartPoint out;
     double x[MAX_DIMENSIONS];
     for (int i = 0; i < c.n_dimensions; i++) x[i] = (double)c.lo[i] + (double)c.width[i] * (double)u[i];
     const double M_c = x[0], lnq = x[1], cos_t[2] = {x[4], x[5]}, cos_jn = x[8], d_hat = x[9];
     const double zenith = x[10], azimuth = x[11], psi = x[12];
     out.M_c = M_c;
-    out.q = std::exp(lnq);
+    out.q = exp(lnq);
     out.a[0] = x[2];
     out.a[1] = x[3];
     out.phi_12 = x[6];
@@ -333,18 +333,18 @@ inline PrecessingChartPoint precessing_chart_point(const Chart& c, const Precess
     out.tau = x[13];
     double log_jacobian = lnq;
     for (int i = 0; i < 2; i++) {
-        out.tilt[i] = std::acos(cos_t[i]);
-        log_jacobian -= 0.5 * std::log1p(-cos_t[i] * cos_t[i]);
+        out.tilt[i] = acos(cos_t[i]);
+        log_jacobian -= 0.5 * log1p(-cos_t[i] * cos_t[i]);
     }
-    out.theta_jn = std::acos(cos_jn);
-    log_jacobian -= 0.5 * std::log1p(-cos_jn * cos_jn);
+    out.theta_jn = acos(cos_jn);
+    log_jacobian -= 0.5 * log1p(-cos_jn * cos_jn);
     // the sky, and d_L from d_hat with the response of the network at theta_jn
     double n[3];
     sky_direction(c, zenith, azimuth, n);
-    out.ra = std::fmod(std::atan2(n[1], n[0]) + t.gmst, 2.0 * M_PI);
-    if (out.ra < 0.0) out.ra += 2.0 * M_PI;
-    out.dec = std::asin(std::min(std::max(n[2], -1.0), 1.0));
-    const double ci = std::cos(out.theta_jn), plus = 0.5 * (1.0 + ci * ci);
+    out.ra = fmod(atan2(n[1], n[0]) + t.gmst, 2.0 * PI_D);
+    if (out.ra < 0.0) out.ra += 2.0 * PI_D;
+    out.dec = asin(fmin(fmax(n[2], -1.0), 1.0));
+    const double ci = cos(out.theta_jn), plus = 0.5 * (1.0 + ci * ci);
     double r2 = 0.0, delay_first = 0.0;
     for (int d = 0; d < t.n_detectors; d++) {
         double f_plus, f_cross, delay;
@@ -352,49 +352,49 @@ inline PrecessingChartPoint precessing_chart_point(const Chart& c, const Precess
         r2 += (double)c.weights[d] * ((f_plus * plus) * (f_plus * plus) + (f_cross * ci) * (f_cross * ci));
         if (d == 0) delay_first = delay;
     }
-    const double scale = std::pow(M_c, 5.0 / 6.0) * std::sqrt(r2);
+    const double scale = pow(M_c, 5.0 / 6.0) * sqrt(r2);
     out.d_L = d_hat * scale;
     out.t_c = out.tau - delay_first;
-    log_jacobian += std::log(scale);
+    log_jacobian += log(scale);
 
     const double a_max = c.a_max;
-    bool inside = (lnq < 0.0) & (d_hat > 0.0) & (std::fabs(cos_t[0]) < 1.0) & (std::fabs(cos_t[1]) < 1.0)
-                & (std::fabs(cos_jn) < 1.0);
+    bool inside = (lnq < 0.0) & (d_hat > 0.0) & (fabs(cos_t[0]) < 1.0) & (fabs(cos_t[1]) < 1.0)
+                & (fabs(cos_jn) < 1.0);
     inside &= (M_c > c.M_c[0]) & (M_c < c.M_c[1]) & (out.q > c.q_min) & (out.q < 1.0);
     inside &= (out.a[0] > 0.0) & (out.a[0] < a_max) & (out.a[1] > 0.0) & (out.a[1] < a_max);
-    inside &= (out.tilt[0] > 0.0) & (out.tilt[0] < M_PI) & (out.tilt[1] > 0.0) & (out.tilt[1] < M_PI);
-    inside &= (out.phi_12 > 0.0) & (out.phi_12 < 2.0 * M_PI) & (out.phi_jl > 0.0) & (out.phi_jl < 2.0 * M_PI);
-    inside &= (out.theta_jn > 0.0) & (out.theta_jn < M_PI) & (out.d_L > c.d_L[0]) & (out.d_L < c.d_L[1]);
-    inside &= (zenith > 0.0) & (zenith < M_PI) & (azimuth > 0.0) & (azimuth < 2.0 * M_PI) & (psi > 0.0) & (psi < M_PI);
+    inside &= (out.tilt[0] > 0.0) & (out.tilt[0] < PI_D) & (out.tilt[1] > 0.0) & (out.tilt[1] < PI_D);
+    inside &= (out.phi_12 > 0.0) & (out.phi_12 < 2.0 * PI_D) & (out.phi_jl > 0.0) & (out.phi_jl < 2.0 * PI_D);
+    inside &= (out.theta_jn > 0.0) & (out.theta_jn < PI_D) & (out.d_L > c.d_L[0]) & (out.d_L < c.d_L[1]);
+    inside &= (zenith > 0.0) & (zenith < PI_D) & (azimuth > 0.0) & (azimuth < 2.0 * PI_D) & (psi > 0.0) & (psi < PI_D);
     out.inside = inside;
-    auto sine = [](double v) { return std::log(std::sin(v) / 2.0); };
-    out.log_prior = std::log(M_c) + 0.4 * std::log1p(out.q) - 1.2 * lnq + sine(out.tilt[0]) + sine(out.tilt[1])
-                  + sine(out.theta_jn) + 2.0 * std::log(out.d_L) + sine(zenith) + (double)c.log_constant + log_jacobian;
+    auto sine = [](double v) { return log(sin(v) / 2.0); };
+    out.log_prior = log(M_c) + 0.4 * log1p(out.q) - 1.2 * lnq + sine(out.tilt[0]) + sine(out.tilt[1])
+                  + sine(out.theta_jn) + 2.0 * log(out.d_L) + sine(zenith) + (double)c.log_constant + log_jacobian;
     return out;
 }
 
 // Whether the time is inside the prior, once the shift is known: t_det in its box and t_c in its bounds
-inline bool precessing_time_inside(const Chart& c, const PrecessingChartPoint& x, double shift) {
+GWSL_HD bool precessing_time_inside(const Chart& c, const PrecessingChartPoint& x, double shift) {
     const double t_det = x.tau + shift, t_c = x.t_c + shift;
     return (t_det > c.t[0]) & (t_det < c.t[1]) & (t_c > c.t_c[0]) & (t_c < c.t_c[1]);
 }
 
 // The inclination and the spins in LAL's frame at f_ref (L along z, the line of sight in the x-z plane), from the
 // spin angles at f_ref, as gwsl.prior.lal_frame_spins: |L| to second post-Newtonian order, and a reference phase of 0
-inline void lal_frame_spins(const PrecessingChartPoint& x, double f_ref, double m_1, double m_2, double* iota,
+GWSL_HD void lal_frame_spins(const PrecessingChartPoint& x, double f_ref, double m_1, double m_2, double* iota,
                             double* chi_1, double* chi_2) {
     struct V {
         double x, y, z;
     };
-    auto rz = [](double a, V v) { return V{std::cos(a) * v.x - std::sin(a) * v.y, std::sin(a) * v.x + std::cos(a) * v.y, v.z}; };
-    auto ry = [](double a, V v) { return V{std::cos(a) * v.x + std::sin(a) * v.z, v.y, -std::sin(a) * v.x + std::cos(a) * v.z}; };
+    auto rz = [](double a, V v) { return V{cos(a) * v.x - sin(a) * v.y, sin(a) * v.x + cos(a) * v.y, v.z}; };
+    auto ry = [](double a, V v) { return V{cos(a) * v.x + sin(a) * v.z, v.y, -sin(a) * v.x + cos(a) * v.z}; };
     auto polar = [](V v, double* theta, double* phi) {
-        *theta = std::acos(v.z / std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z));
-        *phi = std::atan2(v.y, v.x);
+        *theta = acos(v.z / sqrt(v.x * v.x + v.y * v.y + v.z * v.z));
+        *phi = atan2(v.y, v.x);
     };
-    V s_1 = {std::sin(x.tilt[0]), 0.0, std::cos(x.tilt[0])};
-    V s_2 = {std::sin(x.tilt[1]) * std::cos(x.phi_12), std::sin(x.tilt[1]) * std::sin(x.phi_12), std::cos(x.tilt[1])};
-    const double v_0 = std::cbrt((m_1 + m_2) * 4.925490947641267e-06 * M_PI * f_ref);
+    V s_1 = {sin(x.tilt[0]), 0.0, cos(x.tilt[0])};
+    V s_2 = {sin(x.tilt[1]) * cos(x.phi_12), sin(x.tilt[1]) * sin(x.phi_12), cos(x.tilt[1])};
+    const double v_0 = cbrt((m_1 + m_2) * 4.925490947641267e-06 * PI_D * f_ref);
     const double eta = m_1 * m_2 / ((m_1 + m_2) * (m_1 + m_2));
     const double L = (m_1 + m_2) * (m_1 + m_2) * eta / v_0 * (1.0 + v_0 * v_0 * (1.5 + eta / 6.0));
     const V j = {m_1 * m_1 * x.a[0] * s_1.x + m_2 * m_2 * x.a[1] * s_2.x, m_1 * m_1 * x.a[0] * s_1.y + m_2 * m_2 * x.a[1] * s_2.y,
@@ -403,19 +403,19 @@ inline void lal_frame_spins(const PrecessingChartPoint& x, double f_ref, double 
     polar(j, &th_j, &ph_j);
     s_1 = ry(-th_j, rz(-ph_j, s_1));
     s_2 = ry(-th_j, rz(-ph_j, s_2));
-    const V l_hat = rz(x.phi_jl - M_PI, ry(-th_j, V{0.0, 0.0, 1.0}));
-    s_1 = rz(x.phi_jl - M_PI, s_1);
-    s_2 = rz(x.phi_jl - M_PI, s_2);
-    V n_hat = {0.0, std::sin(x.theta_jn), std::cos(x.theta_jn)};
-    *iota = std::acos(n_hat.x * l_hat.x + n_hat.y * l_hat.y + n_hat.z * l_hat.z);
+    const V l_hat = rz(x.phi_jl - PI_D, ry(-th_j, V{0.0, 0.0, 1.0}));
+    s_1 = rz(x.phi_jl - PI_D, s_1);
+    s_2 = rz(x.phi_jl - PI_D, s_2);
+    V n_hat = {0.0, sin(x.theta_jn), cos(x.theta_jn)};
+    *iota = acos(n_hat.x * l_hat.x + n_hat.y * l_hat.y + n_hat.z * l_hat.z);
     double th_l, ph_l;
     polar(l_hat, &th_l, &ph_l);
     s_1 = ry(-th_l, rz(-ph_l, s_1));
     s_2 = ry(-th_l, rz(-ph_l, s_2));
     n_hat = ry(-th_l, rz(-ph_l, n_hat));
-    const double ph_n = std::atan2(n_hat.y, n_hat.x);
-    s_1 = rz(M_PI / 2.0 - ph_n, s_1);
-    s_2 = rz(M_PI / 2.0 - ph_n, s_2);
+    const double ph_n = atan2(n_hat.y, n_hat.x);
+    s_1 = rz(PI_D / 2.0 - ph_n, s_1);
+    s_2 = rz(PI_D / 2.0 - ph_n, s_2);
     const double c_1[3] = {x.a[0] * s_1.x, x.a[0] * s_1.y, x.a[0] * s_1.z};
     const double c_2[3] = {x.a[1] * s_2.x, x.a[1] * s_2.y, x.a[1] * s_2.z};
     for (int i = 0; i < 3; i++) {

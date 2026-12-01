@@ -140,7 +140,7 @@ GWSL_HD void response_double(const double* geometry, double ra, double dec, doub
                              double* f_cross, double* delay) {
     const double* tensor = geometry;
     const double* vertex = geometry + 9;
-    const double phi = ra - gmst, theta = M_PI / 2.0 - dec;
+    const double phi = ra - gmst, theta = xphm::PI / 2.0 - dec;
     const double u[3] = {cos(phi) * cos(theta), cos(theta) * sin(phi), -sin(theta)};
     const double v[3] = {-sin(phi), cos(phi), 0.0};
     double m[3], n[3];
@@ -159,52 +159,67 @@ GWSL_HD void response_double(const double* geometry, double ra, double dec, doub
 }
 
 // --------------------------------------------------------------------------------------------- step 1: the edges
-// The ratios u of the modes at the edges, in every detector; false where the point has no waveform
-GWSL_HD bool precessing_edges(const PrecessingTables& t, const PrecessingPoint& p, const PrecessingWorkspace& ws) {
-    xphm::XPHM msa;
-    xphm::XPHMST st;
+// What the edges of a point need besides its waveform: the detectors' response, and the arrival times against the
+// fiducial's
+struct PrecessingExtrinsic {
+    double f_plus[MAX_DETECTORS], f_cross[MAX_DETECTORS], dt[MAX_DETECTORS], inv_d;
+};
+
+// The waveform of a point (the MSA angles in w.w with w.msa set, or the SpinTaylor angles), and its extrinsic part;
+// false where the point has no waveform
+GWSL_HD bool precessing_setup(const PrecessingTables& t, const PrecessingPoint& p, const xphm::NodeSlots& slots,
+                              xphm::XPHMST* w, PrecessingExtrinsic* x) {
     if (t.waveform == XPHM_SPINTAYLOR) {
-        int status;
-        status = xphm::xphm_st_setup(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, t.spintaylor, ws.slots, &st);
-        if (status != xphm::VALID) return false;
+        if (xphm::xphm_st_setup(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, t.spintaylor, slots, w)
+            != xphm::VALID)
+            return false;
     } else {
-        xphm::xphm_setup(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &msa);
+        xphm::xphm_setup(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &w->w);
+        w->msa = true;
     }
-    double f_plus[MAX_DETECTORS], f_cross[MAX_DETECTORS], dt[MAX_DETECTORS];
     const double gmst = t.gmst + (double)OMEGA_EARTH * p.t_c;
     for (int d = 0; d < t.n_detectors; d++) {
         double delay;
-        response_double(t.geometry + 13 * d, p.ra, p.dec, p.psi, gmst, &f_plus[d], &f_cross[d], &delay);
-        dt[d] = p.t_c + delay - t.geometry[13 * d + 12];
+        response_double(t.geometry + 13 * d, p.ra, p.dec, p.psi, gmst, &x->f_plus[d], &x->f_cross[d], &delay);
+        x->dt[d] = p.t_c + delay - t.geometry[13 * d + 12];
     }
-    const double inv_d = 1.0 / p.d_L;
-    const xphm::MassPowers mass = xphm::mass_powers(t.waveform == XPHM_SPINTAYLOR ? st.w.m_sec : msa.m_sec);
-    xphm::EdgeState state;
-    if (t.waveform == XPHM_SPINTAYLOR) state = xphm::xphm_st_edges(st);
-    for (int e = 0; e < t.n_edges; e++) {
-        const double f = t.f_edges[e];
-        const double* powers = t.powers + xphm::EDGE_POWERS * e;
-        xphm::Complex h[xphm::N_MODES], tp[xphm::N_MODES], tx[xphm::N_MODES];
-        const bool below = t.waveform == XPHM_SPINTAYLOR ? xphm::xphm_st_edge(st, &state, powers, h, tp, tx)
-                                                         : xphm::xphm_edge(msa, mass, powers, h, tp, tx);
-        for (int d = 0; d < t.n_detectors; d++) {
-            const xphm::Complex rotation = xphm::phasor(-2.0 * M_PI * f * dt[d]);
-            for (int k = 0; k < xphm::N_MODES; k++) {
-                float* out = ws.u + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e);
-                if (!below) {
-                    out[0] = out[1] = 0.0f;
-                    continue;
-                }
-                const double* w = t.weights + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e);
-                const xphm::Complex c = {f_plus[d] * tp[k].re + f_cross[d] * tx[k].re,
-                                         f_plus[d] * tp[k].im + f_cross[d] * tx[k].im};
-                const xphm::Complex v = xphm::cmul(xphm::cmul(xphm::cmul(h[k], c), xphm::Complex{w[0] * inv_d, w[1] * inv_d}),
-                                                   rotation);
-                out[0] = (float)v.re;
-                out[1] = (float)v.im;
+    x->inv_d = 1.0 / p.d_L;
+    return true;
+}
+
+// The ratios u of the five modes at edge e in every detector, to u (laid out as PrecessingWorkspace.u)
+GWSL_HD void precessing_edge(const PrecessingTables& t, const xphm::XPHMST& w, const PrecessingExtrinsic& x,
+                             xphm::EdgeState* state, int e, float* u) {
+    const double f = t.f_edges[e];
+    const double* powers = t.powers + xphm::EDGE_POWERS * e;
+    xphm::Complex h[xphm::N_MODES], tp[xphm::N_MODES], tx[xphm::N_MODES];
+    const bool below = xphm::xphm_st_edge(w, state, powers, h, tp, tx);
+    for (int d = 0; d < t.n_detectors; d++) {
+        const xphm::Complex rotation = xphm::phasor(-2.0 * xphm::PI * f * x.dt[d]);
+        for (int k = 0; k < xphm::N_MODES; k++) {
+            float* out = u + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e);
+            if (!below) {
+                out[0] = out[1] = 0.0f;
+                continue;
             }
+            const double* wc = t.weights + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e);
+            const xphm::Complex c = {x.f_plus[d] * tp[k].re + x.f_cross[d] * tx[k].re,
+                                     x.f_plus[d] * tp[k].im + x.f_cross[d] * tx[k].im};
+            const xphm::Complex v = xphm::cmul(xphm::cmul(xphm::cmul(h[k], c), xphm::Complex{wc[0] * x.inv_d, wc[1] * x.inv_d}),
+                                               rotation);
+            out[0] = (float)v.re;
+            out[1] = (float)v.im;
         }
     }
+}
+
+// The edges of a point in turn (the CPU); false where it has no waveform
+GWSL_HD bool precessing_edges(const PrecessingTables& t, const PrecessingPoint& p, const PrecessingWorkspace& ws) {
+    xphm::XPHMST w;
+    PrecessingExtrinsic x;
+    if (!precessing_setup(t, p, ws.slots, &w, &x)) return false;
+    xphm::EdgeState state = xphm::xphm_st_edges(w);
+    for (int e = 0; e < t.n_edges; e++) precessing_edge(t, w, x, &state, e, ws.u);
     return true;
 }
 
@@ -215,12 +230,12 @@ GWSL_HD int mode_group(int k) {
 }
 
 // The harmonics of bin b of detector d: Re z_a, Im z_a (a = 0..3), G_0, then Re 2 G_k, Im 2 G_k (k = 1..3)
-GWSL_HD void precessing_bin(const PrecessingTables& t, const PrecessingWorkspace& ws, int d, int b, float* out) {
+GWSL_HD void precessing_bin(const PrecessingTables& t, const float* u_all, int d, int b, float* out) {
     const int E = t.n_edges, B = t.n_bins;
     const float inv_width = 1.0f / t.widths[b];
     float u0[5][2], u1[5][2];
     for (int k = 0; k < 5; k++) {
-        const float* lo = ws.u + 2 * ((size_t)(d * 5 + k) * E + b);
+        const float* lo = u_all + 2 * ((size_t)(d * 5 + k) * E + b);
         const float* hi = lo + 2;
         u0[k][0] = 0.5f * (hi[0] + lo[0]);
         u0[k][1] = 0.5f * (hi[1] + lo[1]);
@@ -267,62 +282,60 @@ GWSL_HD void precessing_bin(const PrecessingTables& t, const PrecessingWorkspace
 }
 
 // ------------------------------------------------------------------------------------------- step 3: the sums
-// The sums of detector d (precessing_sums_size), through the moments of each interval of the spline
-GWSL_HD void precessing_sums(const PrecessingTables& t, const PrecessingWorkspace& ws, int d, float* out) {
-    const int B = t.n_bins, n = t.n_nodes, n_int = n - 1;
-    float* hb = ws.bins;
-    for (int b = 0; b < B; b++) precessing_bin(t, ws, d, b, hb + (size_t)b * N_HARMONICS);
+// Moment r of interval iv of detector d from the harmonics hb of its bins: of a harmonic with one of the four phi,
+// or of a harmonic of G with a product of two phi
+GWSL_HD float precessing_moment(const PrecessingTables& t, int d, const float* hb, int iv, int r) {
+    const float* phi = t.phi + (size_t)d * t.n_bins * N_PHI;
+    const float* range = t.range + (size_t)d * t.n_nodes;
+    const int b0 = (int)range[iv], b1 = (int)range[iv + 1];
+    float s = 0.0f;
+    if (r < N_PHI * N_HARMONICS) {
+        const int f = r / N_HARMONICS, c = r % N_HARMONICS;
+        for (int b = b0; b < b1; b++) s += phi[b * N_PHI + f] * hb[(size_t)b * N_HARMONICS + c];
+    } else {
+        const int c = 8 + (r - N_PHI * N_HARMONICS) % 7;
+        int f = 0, rest = (r - N_PHI * N_HARMONICS) / 7;
+        while (rest >= N_PHI - f) rest -= N_PHI - f++;
+        const int f2 = f + rest;
+        for (int b = b0; b < b1; b++) s += phi[b * N_PHI + f] * phi[b * N_PHI + f2] * hb[(size_t)b * N_HARMONICS + c];
+    }
+    return s;
+}
+
+// Sum i of a detector (precessing_sums_size) from the moments of its intervals (with calibration), or from the
+// harmonics of its bins (without): phi_0 + phi_1 = 1 gives the plain sums, K1 the projections on the nodes, KK those on
+// the pairs of nodes
+GWSL_HD float precessing_sum(const PrecessingTables& t, const float* hb, const float* mom, int i) {
+    const int n = t.n_nodes, n_int = n - 1;
+    float s = 0.0f;
     if (n == 0) {
-        for (int c = 0; c < N_HARMONICS; c++) {
-            float s = 0.0f;
-            for (int b = 0; b < B; b++) s += hb[(size_t)b * N_HARMONICS + c];
-            out[c] = s;
-        }
-        return;
+        for (int b = 0; b < t.n_bins; b++) s += hb[(size_t)b * N_HARMONICS + i];
+        return s;
     }
-    // the moments of each interval: of the harmonics with each phi, and of the G_k with each product of two phi
-    const float* phi = t.phi + (size_t)d * B * N_PHI;
-    const float* range = t.range + (size_t)d * n;
-    float* mom = ws.moments;
-    for (int iv = 0; iv < n_int; iv++) {
-        const int b0 = (int)range[iv], b1 = (int)range[iv + 1];
-        float* m = mom + (size_t)iv * N_MOMENTS;
-        for (int r = 0; r < N_MOMENTS; r++) {
-            float s = 0.0f;
-            if (r < N_PHI * N_HARMONICS) {
-                const int f = r / N_HARMONICS, c = r % N_HARMONICS;
-                for (int b = b0; b < b1; b++) s += phi[b * N_PHI + f] * hb[(size_t)b * N_HARMONICS + c];
-            } else {
-                const int c = 8 + (r - N_PHI * N_HARMONICS) % 7;
-                int f = 0, rest = (r - N_PHI * N_HARMONICS) / 7;
-                while (rest >= N_PHI - f) rest -= N_PHI - f++;
-                const int f2 = f + rest;
-                for (int b = b0; b < b1; b++) s += phi[b * N_PHI + f] * phi[b * N_PHI + f2] * hb[(size_t)b * N_HARMONICS + c];
-            }
-            m[r] = s;
-        }
+    const int y = N_HARMONICS, tt = y + 8 * n, qq = tt + 7 * n;
+    if (i < y) {
+        for (int iv = 0; iv < n_int; iv++) s += mom[iv * N_MOMENTS + i] + mom[iv * N_MOMENTS + N_HARMONICS + i];
+    } else if (i < qq) {
+        const bool z = i < tt;
+        const int q = z ? i - y : i - tt, per = z ? 8 : 7, j = q / per, c = (z ? 0 : 8) + q % per;
+        for (int iv = 0; iv < n_int; iv++)
+            for (int f = 0; f < N_PHI; f++) s += t.k1[(iv * N_PHI + f) * n + j] * mom[iv * N_MOMENTS + f * N_HARMONICS + c];
+    } else {
+        const int q = (i - qq) / 7, c = (i - qq) % 7;
+        for (int iv = 0; iv < n_int; iv++)
+            for (int p = 0; p < N_PHI_PAIRS; p++)
+                s += t.kk[(iv * N_PHI_PAIRS + p) * n_pairs(t) + q] * mom[iv * N_MOMENTS + N_PHI * N_HARMONICS + p * 7 + c];
     }
-    // the sums from the moments: phi_0 + phi_1 = 1 gives the plain sums; K1 the projections on the nodes; KK those on
-    // the pairs of nodes
-    const int y = N_HARMONICS, tt = y + 8 * n, qq = tt + 7 * n, size = precessing_sums_size(t);
-    for (int i = 0; i < size; i++) {
-        float s = 0.0f;
-        if (i < y) {
-            for (int iv = 0; iv < n_int; iv++) s += mom[iv * N_MOMENTS + i] + mom[iv * N_MOMENTS + N_HARMONICS + i];
-        } else if (i < qq) {
-            const bool z = i < tt;
-            const int q = z ? i - y : i - tt, per = z ? 8 : 7, j = q / per, c = (z ? 0 : 8) + q % per;
-            for (int iv = 0; iv < n_int; iv++)
-                for (int f = 0; f < N_PHI; f++)
-                    s += t.k1[(iv * N_PHI + f) * n + j] * mom[iv * N_MOMENTS + f * N_HARMONICS + c];
-        } else {
-            const int q = (i - qq) / 7, c = (i - qq) % 7;
-            for (int iv = 0; iv < n_int; iv++)
-                for (int p = 0; p < N_PHI_PAIRS; p++)
-                    s += t.kk[(iv * N_PHI_PAIRS + p) * n_pairs(t) + q] * mom[iv * N_MOMENTS + N_PHI * N_HARMONICS + p * 7 + c];
-        }
-        out[i] = s;
-    }
+    return s;
+}
+
+// The sums of detector d (precessing_sums_size), in turn
+GWSL_HD void precessing_sums(const PrecessingTables& t, const PrecessingWorkspace& ws, int d, float* out) {
+    float* hb = ws.bins;
+    for (int b = 0; b < t.n_bins; b++) precessing_bin(t, ws.u, d, b, hb + (size_t)b * N_HARMONICS);
+    for (int iv = 0; iv < t.n_nodes - 1; iv++)
+        for (int r = 0; r < N_MOMENTS; r++) ws.moments[iv * N_MOMENTS + r] = precessing_moment(t, d, hb, iv, r);
+    for (int i = 0; i < precessing_sums_size(t); i++) out[i] = precessing_sum(t, hb, ws.moments, i);
 }
 
 // --------------------------------------------------------------------------------------------- step 4: the phases
@@ -406,39 +419,44 @@ GWSL_HD float calibration_term(const PrecessingTables& t, const float* sums, int
     return good && term == term && fabsf(term) < INFINITY ? term : 0.0f;
 }
 
+// ln L on the grid of phases and its log mean, from the sums of every detector (sums, n_detectors x
+// precessing_sums_size), in turn; log_l: n_phase floats of scratch
+GWSL_HD float precessing_phases(const PrecessingTables& t, const float* sums, float* log_l) {
+    const int size = precessing_sums_size(t);
+    float total[N_HARMONICS];
+    for (int c = 0; c < N_HARMONICS; c++) {
+        total[c] = 0.0f;
+        for (int d = 0; d < t.n_detectors; d++) total[c] += sums[(size_t)d * size + c];
+    }
+    float top = -INFINITY;
+    for (int i = 0; i < t.n_phase; i++) {
+        log_l[i] = phase_value(total, t.phasors + 8 * i);
+        top = fmaxf(top, log_l[i]);
+    }
+    if (t.n_nodes > 0) {
+        const float keep = top - t.prune;
+        for (int i = 0; i < t.n_phase; i++) {
+            if (!(log_l[i] > keep)) continue;
+            float add = 0.0f;
+            for (int d = 0; d < t.n_detectors; d++) add += calibration_term(t, sums + (size_t)d * size, d, t.phasors + 8 * i);
+            log_l[i] += add;
+        }
+        top = -INFINITY;
+        for (int i = 0; i < t.n_phase; i++) top = fmaxf(top, log_l[i]);
+    }
+    float sum = 0.0f;
+    for (int i = 0; i < t.n_phase; i++) sum += expf(log_l[i] - top);
+    const float out = top + logf(sum) - logf((float)t.n_phase);
+    return out == out && out < INFINITY ? out : -INFINITY;
+}
+
 // The log likelihood of a point; -inf where it has no waveform
 GWSL_HD float precessing_log_likelihood(const PrecessingTables& t, const PrecessingPoint& p,
                                         const PrecessingWorkspace& ws) {
     if (!precessing_edges(t, p, ws)) return -INFINITY;
     const int size = precessing_sums_size(t);
-    float total[N_HARMONICS];
-    for (int c = 0; c < N_HARMONICS; c++) total[c] = 0.0f;
-    for (int d = 0; d < t.n_detectors; d++) {
-        float* s = ws.sums + (size_t)d * size;
-        precessing_sums(t, ws, d, s);
-        for (int c = 0; c < N_HARMONICS; c++) total[c] += s[c];
-    }
-    float top = -INFINITY;
-    for (int i = 0; i < t.n_phase; i++) {
-        ws.log_l[i] = phase_value(total, t.phasors + 8 * i);
-        top = fmaxf(top, ws.log_l[i]);
-    }
-    if (t.n_nodes > 0) {
-        const float keep = top - t.prune;
-        for (int i = 0; i < t.n_phase; i++) {
-            if (!(ws.log_l[i] > keep)) continue;
-            float add = 0.0f;
-            for (int d = 0; d < t.n_detectors; d++)
-                add += calibration_term(t, ws.sums + (size_t)d * size, d, t.phasors + 8 * i);
-            ws.log_l[i] += add;
-        }
-        top = -INFINITY;
-        for (int i = 0; i < t.n_phase; i++) top = fmaxf(top, ws.log_l[i]);
-    }
-    float sum = 0.0f;
-    for (int i = 0; i < t.n_phase; i++) sum += expf(ws.log_l[i] - top);
-    const float out = top + logf(sum) - logf((float)t.n_phase);
-    return out == out && out < INFINITY ? out : -INFINITY;
+    for (int d = 0; d < t.n_detectors; d++) precessing_sums(t, ws, d, ws.sums + (size_t)d * size);
+    return precessing_phases(t, ws.sums, ws.log_l);
 }
 
 }  // namespace gwsl

@@ -1078,6 +1078,11 @@ GWSL_HD NodeCursor node_cursor(const Nodes& n) {
     return {{n.count[0] - 1, 0}};
 }
 
+// A cursor that finds its first node by the search: for a single place (a GPU thread a frequency)
+GWSL_HD NodeCursor node_cursor_unset() {
+    return {{-1, -1}};
+}
+
 struct NodeValue {
     double l[3], g, s;
 };
@@ -1087,6 +1092,7 @@ GWSL_HD NodeValue node_value(const Nodes& n, double u, NodeCursor* cursor) {
     const double* nu = n.u[side];
     const int count = n.count[side];
     int j = cursor->side[side];
+    if (j < 0) j = node_index(n, u, side);     // a cursor without a place starts from the search
     if (j >= count) j = count - 1;
     if (side == 0) {
         while (j > 0 && nu[j] > u) --j;

@@ -101,11 +101,13 @@ struct EdgeState {
     AngleCursor cursor[4];
 };
 
-GWSL_HD EdgeState xphm_st_edges(const XPHMST& w) {
+// sequential: the cursors follow increasing frequencies from the first node; otherwise each finds its node by the search
+GWSL_HD EdgeState xphm_st_edges(const XPHMST& w, bool sequential = true) {
     EdgeState s;
     s.mass = mass_powers(w.w.m_sec);
-    s.alpha_offset = phasor(w.row.alpha_off);
-    for (int j = 0; j < 4; ++j) s.cursor[j] = {node_cursor(w.nodes), node_cursor(w.nodes)};
+    s.alpha_offset = phasor(w.msa ? 0.0 : w.row.alpha_off);
+    const NodeCursor c = sequential ? node_cursor(w.nodes) : node_cursor_unset();
+    for (int j = 0; j < 4; ++j) s.cursor[j] = {c, c};
     return s;
 }
 
