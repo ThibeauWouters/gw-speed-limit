@@ -48,3 +48,17 @@ gwsl run GW150914 --rung 5 --seeds 1 2 3 --out results
 gwsl run GW170817 --rung 5 --seeds 1 2 3 --out results
 gwsl run GW150914 --rung 5 --waveform IMRPhenomXPHM --seeds 1 2 3 --out results
 ```
+
+## Results
+
+We ran three seeds of each on an NVIDIA RTX 4500 Ada. The evidence agrees with that of the fourth rung within the
+scatter between seeds, and the time of the analysis falls by a factor of about 40 for GW150914 and 15 for GW170817:
+
+| | $\ln Z$, rung 4 | $\ln Z$, rung 5 | Total, rung 4 [s] | Total, rung 5 [s] |
+|---|---|---|---|---|
+| GW150914, IMRPhenomD | 261.54, 261.50, 261.51 | 261.66, 261.67, 261.39 | 166 | 3–4 |
+| GW170817, IMRPhenomD_NRTidalv2 | 503.16, 503.42, 503.30 | 503.21, 503.38, 503.15 | 77–79 | 5 |
+| GW150914, IMRPhenomXPHM | | 261.45 | | 1190 |
+
+Each stage now takes about 110 iterations for GW150914 and 45 for GW170817. The times are those of the whole analysis,
+excluding compilation. The remaining seeds of IMRPhenomXPHM are running.
