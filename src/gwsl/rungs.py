@@ -19,6 +19,8 @@ that algorithm according to the device.
     rung8   the seventh rung with its binned likelihood as a compiled kernel for the CPU or the GPU (``gwsl.kernels``)
     rung9   the eighth rung with the search in single precision, the stages before the last (which only find the
             fiducial) with fewer live points and moves, and the exact likelihood of the refits at fewer points
+    rung10  the ninth rung with the nested sampler of ``gwsl.latent``: latent slice, ellipsoid and mirror moves
+    rung11  the tenth rung with the number of blocks of moves of each iteration adapted to how far the new points move
 
 The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
 a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
@@ -35,6 +37,7 @@ from .coordinates import SamplingCoordinates, linear_free_shift, network_weights
 from .data import frequency_domain
 from .de import de_nested_sampling
 from .detectors import detector, response, sidereal_time
+from .latent import latent_nested_sampling
 from .likelihood import calibrated_likelihood, precessing_likelihood
 from .relbin import binned_likelihood, float32_binned_likelihood
 from .sampler import nested_sampling
@@ -76,6 +79,16 @@ DE = {"IMRPhenomD": {"n_live": 2048, "n_delete": 512, "n_steps": 112, "d_hat_max
 # points and moves (pilot stages), and the next fiducial is the best of the N_REFIT_TOP points of largest binned
 # likelihood
 PILOT = {"n_live": 1024, "n_delete": 512, "n_steps": 28}
+# From the tenth rung on, the sampler of ``gwsl.latent``: its live points and points replaced per iteration, the
+# coordinates in which the modes of its ellipsoids are found, and the largest d_hat of the box; its pilot stages have
+# half the live points
+LATENT = {"IMRPhenomD": {"sampler": "latent", "n_live": 2048, "n_delete": 1024, "mode_keys": ["iota"],
+                         "d_hat_max": 2000.0},
+          "IMRPhenomD_NRTidalv2": {"sampler": "latent", "n_live": 2048, "n_delete": 1024, "mode_keys": ["iota"],
+                                   "d_hat_max": 4000.0}}
+LATENT_PILOT = {"n_live": 1024, "n_delete": 512}
+# The eleventh rung adapts the number of blocks of moves of each iteration (see ``gwsl.latent.latent_nested_sampling``)
+ADAPT = {"initial_blocks": 4, "min_blocks": 1, "target": 1.0, "smooth": 0.2, "factor": 1.25}
 N_REFIT_TOP = 8
 # IMRPhenomXPHM with the calibration marginal at each phase computes the density of a batch of points in chunks of
 # this many points, to fit in the memory of the GPU
@@ -123,7 +136,7 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
 
 def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings, refit_last=False,
              relbin=binned_likelihood, coordinates=False, de=False, single_loop=False, calibration=False,
-             single_search=False, pilot=None):
+             single_search=False, pilot=None, latent=False):
     """The second rung of an aligned-spin waveform; with ``refit_last``, the fiducial is also refitted after the last
     stage, and the best point of that refit (all of its physical parameters) is returned too. ``relbin`` builds the
     binned likelihood (``gwsl.relbin.binned_likelihood`` or its single-precision form). With ``coordinates``, each stage
@@ -132,9 +145,11 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     ``single_loop``. With ``calibration``, both the binned likelihood and the exact likelihood of the refits are
     marginalised over the calibration uncertainty of the detectors (``gwsl.calibration``). With ``single_search``, the
     search is in single precision, and ``pilot`` (settings of the sampler) replaces the settings of every stage but the
-    last, whose samples only pick the next fiducial."""
+    last, whose samples only pick the next fiducial. With ``latent`` (and ``de``), the stages use the sampler of
+    ``gwsl.latent`` with the settings of ``LATENT``."""
     w = SETTINGS[waveform]
-    n_stages, settings = w["n_stages"], {**(DE[waveform] if de else w["sampler"]), **settings}
+    defaults = LATENT[waveform] if latent else (DE[waveform] if de else w["sampler"])
+    n_stages, settings = w["n_stages"], {**defaults, **settings}
     s = event.settings
     fd = frequency_domain(event)
     t_trigger = s["trigger_time"] - fd.t_start
@@ -228,9 +243,9 @@ def _sample(likelihood, prior, seed, log, settings, de, single_loop=False, doubl
         return nested_sampling(likelihood, prior, seed=seed, log=log, **settings)
     settings = dict(settings)
     box = prior.box(settings.pop("d_hat_max"))
-    return de_nested_sampling(likelihood, prior, box, seed=seed, log=None,
-                              dtype=jnp.float32 if single_loop else jnp.float64, double_density=double_density,
-                              **settings)
+    sampler = latent_nested_sampling if settings.pop("sampler", None) == "latent" else de_nested_sampling
+    return sampler(likelihood, prior, box, seed=seed, log=None, dtype=jnp.float32 if single_loop else jnp.float64,
+                   double_density=double_density, **settings)
 
 
 def from_aligned(p):
@@ -449,6 +464,26 @@ def rung9(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     return result, extra
 
 
+def rung10(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT_TOP, **settings):
+    """The tenth rung: the ninth rung with the nested sampler of ``gwsl.latent`` (latent slice moves, independence
+    moves from the ellipsoids of the modes of the survivors, and mirror moves across the planes of the detector
+    network), with the settings of ``LATENT``, and those of ``LATENT_PILOT`` in the stages before the last."""
+    from . import kernels
+
+    if waveform not in kernels.WAVEFORMS:
+        raise NotImplementedError(f"the tenth rung is not built for {waveform} yet")
+    result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
+                                relbin=kernels.binned_likelihood, coordinates=True, de=True, single_loop=True,
+                                calibration=True, single_search=True, pilot=LATENT_PILOT, latent=True)
+    return result, extra
+
+
+def rung11(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT_TOP, **settings):
+    """The eleventh rung: the tenth rung with the number of blocks of moves of each iteration, between one and four,
+    adapted to how far the new points of the last iterations moved (the settings of ``ADAPT``)."""
+    return rung10(event, log_likelihood, prior, waveform, seed, log, n_refit, **{"adapt": ADAPT, **settings})
+
+
 RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4, "rung5": rung5, "rung6": rung6,
-         "rung7": rung7, "rung8": rung8, "rung9": rung9}
+         "rung7": rung7, "rung8": rung8, "rung9": rung9, "rung10": rung10, "rung11": rung11}
 TOP = "rung7"

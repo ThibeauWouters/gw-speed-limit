@@ -32,11 +32,11 @@ The stages before the last run with 1024 live points and 512 replaced in each it
 ## Check
 
 On a correlated Gaussian in six dimensions with two modes of equal weight, the sampler recovers the evidence and the
-weight of each mode, in a third of the iterations of the sampler of the fifth rung, and over 16 seeds its $\ln Z$ is unbiased (a mean of
-$+0.05 \pm 0.04$ in single precision, with a scatter of 0.14 that matches the quoted error). On GW150914, three seeds
-on 8 threads of an Intel Core i9-14900K give $\ln Z$ of 261.19, 261.50 and 261.25, in 39–42 s. A stage needs fewer
-iterations than with the sampler of the fifth rung (45 rather than 107) but evaluates more points in each, and the
-analysis is not faster: the gain comes with the next rung.
+weight of each mode, in a third of the iterations of the sampler of the fifth rung, and over 16 seeds its $\ln Z$ is
+unbiased (a mean of $+0.05 \pm 0.04$ in single precision, with a scatter of 0.14 that matches the quoted error). On
+GW150914, three seeds on 8 threads of an Intel Core i9-14900K give $\ln Z$ of 261.19, 261.50 and 261.25, in 39–42 s. A
+stage needs fewer iterations than with the sampler of the fifth rung (45 rather than 107) but evaluates more points in
+each, and the analysis is not faster: the gain comes with the next rung.
 
 ```bash
 gwsl run GW150914 --rung 10 --seeds 1 2 3 --out results
