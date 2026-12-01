@@ -79,9 +79,9 @@ def test_a_mirror_move_is_its_own_inverse_and_keeps_the_strain_of_the_best_plane
     rng = np.random.default_rng(1)
     c = {k: jnp.asarray(v) for k, v in coords.sample(rng, 200).items()}
     for move in moves[moves[:, 3] >= 0]:
-        reflect = jax.vmap(lambda x, m=jnp.asarray(move): coords.mirror(x, m, 0.5))
-        image, log_j = reflect(c)
-        back, log_j_back = reflect(image)
+        reflect = jax.vmap(coords.mirror, in_axes=(0, None, None))
+        image, log_j = reflect(c, jnp.asarray(move), 0.5)
+        back, log_j_back = reflect(image, jnp.asarray(move), 0.5)
         for k in ("zenith", "azimuth", "iota"):
             assert np.allclose(back[k], c[k], atol=1e-9)
         d_psi = np.mod(np.asarray(back["psi"] - c["psi"]) + np.pi / 2, np.pi) - np.pi / 2
@@ -91,7 +91,8 @@ def test_a_mirror_move_is_its_own_inverse_and_keeps_the_strain_of_the_best_plane
     p, q = jax.vmap(coords.to_physical)(c), jax.vmap(coords.to_physical)(image)
     close = []
     for name in WEIGHTS:
-        antenna = jax.vmap(lambda ra, dec, psi, det=detector(name): response(det, ra, dec, psi, GMST)[:2])
-        f, g = antenna(p["ra"], p["dec"], p["psi"]), antenna(q["ra"], q["dec"], q["psi"])
+        antenna = jax.vmap(response, in_axes=(None, 0, 0, 0, None))
+        f = antenna(detector(name), p["ra"], p["dec"], p["psi"], GMST)[:2]
+        g = antenna(detector(name), q["ra"], q["dec"], q["psi"], GMST)[:2]
         close.append(np.mean(np.asarray(f[0] * g[0] - f[1] * g[1])) / np.mean(np.asarray(f[0] ** 2 + f[1] ** 2)))
     assert min(close) > 0.3
