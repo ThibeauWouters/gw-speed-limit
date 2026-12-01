@@ -18,67 +18,140 @@ GWSL_HD double u01(uint64_t seed, uint64_t a, uint64_t b, uint64_t c, uint64_t i
     return ((double)(h >> 11) + 0.5) * 0x1.0p-53;
 }
 
-// The standard normal quantile (Acklam's rational approximation, refined by one Newton step)
+// The standard normal quantile (Wichura's AS241, relative error about 1e-16 over (0, 1))
 GWSL_HD double normal_quantile(double p) {
-    const double a0 = -3.969683028665376e+01, a1 = 2.209460984245205e+02, a2 = -2.759285104469687e+02,
-                 a3 = 1.383577518672690e+02, a4 = -3.066479806614716e+01, a5 = 2.506628277459239e+00;
-    const double b0 = -5.447609879822406e+01, b1 = 1.615858368580409e+02, b2 = -1.556989798598866e+02,
-                 b3 = 6.680131188771972e+01, b4 = -1.328068155288572e+01;
-    const double c0 = -7.784894002430293e-03, c1 = -3.223964580411365e-01, c2 = -2.400758277161838e+00,
-                 c3 = -2.549732539343734e+00, c4 = 4.374664141464968e+00, c5 = 2.938163982698783e+00;
-    const double d0 = 7.784695709041462e-03, d1 = 3.224671290700398e-01, d2 = 2.445134137142996e+00,
-                 d3 = 3.754408661907416e+00;
-    double x;
-    if (p < 0.02425 || p > 1.0 - 0.02425) {
-        const double q = sqrt(-2.0 * log(p < 0.5 ? p : 1.0 - p));
-        x = (((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5) / ((((d0 * q + d1) * q + d2) * q + d3) * q + 1.0);
-        if (p > 0.5) x = -x;
+    const double q = p - 0.5;
+    if (fabs(q) <= 0.425) {
+        const double r = 0.180625 - q * q;
+        return q * (((((((2509.0809287301226727 * r + 33430.575583588128105) * r + 67265.770927008700853) * r
+                        + 45921.953931549871457) * r + 13731.693765509461125) * r + 1971.5909503065514427) * r
+                     + 133.14166789178437745) * r + 3.387132872796366608)
+               / (((((((5226.495278852545925 * r + 28729.085735721942674) * r + 39307.89580009271061) * r
+                      + 21213.794301586595867) * r + 5394.1960214247511077) * r + 687.1870074920579083) * r
+                    + 42.313330701600911252) * r + 1.0);
+    }
+    double r = sqrt(-log(q < 0 ? p : 1.0 - p)), value;
+    if (r <= 5.0) {
+        r -= 1.6;
+        value = (((((((7.7454501427834140764e-4 * r + 0.0227238449892691845833) * r + 0.24178072517745061177) * r
+                     + 1.27045825245236838258) * r + 3.64784832476320460504) * r + 5.7694972214606914055) * r
+                  + 4.6303378461565452959) * r + 1.42343711074968357734)
+              / (((((((1.05075007164441684324e-9 * r + 5.475938084995344946e-4) * r + 0.0151986665636164571966) * r
+                     + 0.14810397642748007459) * r + 0.68976733498510000455) * r + 1.6763848301838038494) * r
+                   + 2.05319162663775882187) * r + 1.0);
     } else {
-        const double q = p - 0.5, r = q * q;
-        x = (((((a0 * r + a1) * r + a2) * r + a3) * r + a4) * r + a5) * q
-          / (((((b0 * r + b1) * r + b2) * r + b3) * r + b4) * r + 1.0);
+        r -= 5.0;
+        value = (((((((2.01033439929228813265e-7 * r + 2.71155556874348757815e-5) * r + 0.0012426609473880784386) * r
+                     + 0.026532189526576123093) * r + 0.29656057182850489123) * r + 1.7848265399172913358) * r
+                  + 5.4637849111641143699) * r + 6.6579046435011037772)
+              / (((((((2.04426310338993978564e-15 * r + 1.4215117583164458887e-7) * r + 1.8463183175100546818e-5) * r
+                     + 7.868691311456132591e-4) * r + 0.0148753612908506148525) * r + 0.13692988092273580531) * r
+                   + 0.59983220655588793769) * r + 1.0);
     }
-    const double e = 0.5 * erfc(-x / sqrt(2.0)) - p;
-    return x - e * sqrt(2.0 * PI_D) * exp(0.5 * x * x);
+    return q < 0 ? -value : value;
 }
 
-// The regularised lower incomplete gamma function P(a, x): the series, or the continued fraction for x > a + 1
-GWSL_HD double gamma_p(double a, double x) {
-    if (x <= 0.0) return 0.0;
-    const double lg = lgamma(a);
-    if (x < a + 1.0) {
-        double term = 1.0 / a, sum = term;
-        for (int n = 1; n < 500 && term > 1e-16 * sum; n++) {
-            term *= x / (a + n);
-            sum += term;
+constexpr double TINY_D = 2.2250738585072014e-308;      // the least normal double
+constexpr double EPS_D = 2.220446049250313e-16;         // the double's epsilon
+constexpr int CHI_SERIES = 65;                          // the terms of the series of the chi CDF below its mode
+
+// The coefficients of the series of ln P(d / 2, x) below x = d / 2: c_n = c_{n-1} / (d / 2 + n), c_0 = 1. The GPU
+// takes them from a table made on the host (chi_series), with the same divisions.
+GWSL_HD void chi_series(int d, double* c) {
+    c[0] = 1.0;
+    for (int n = 1; n < CHI_SERIES; n++) c[n] = c[n - 1] / (d / 2.0 + n);
+}
+
+// The series in Horner's form, the highest power first
+GWSL_HD double series_value(const double* c, int n, double x) {
+    double value = 0.0;
+    for (int i = n - 1; i >= 0; i--) value = value * x + c[i];
+    return value;
+}
+
+// ln of the CDF of the chi distribution with d degrees of freedom at the radius, for d = 3 and 6 to 8: a series of 21
+// terms below x = 2 (x = radius^2 / 2), the closed form of the upper tail above
+GWSL_HD double chi_log_cdf_low(double radius, int d) {
+    const double a = d / 2.0, x = radius * radius / 2.0;
+    double c[21];
+    c[0] = 1.0;
+    for (int n = 1; n < 21; n++) c[n] = c[n - 1] / (a + n);
+    const double lower = d * log(fmax(radius, TINY_D)) - a * log(2.0) - lgamma(a + 1) - x
+                         + log(series_value(c, 21, fmin(x, 2.0)));
+    double upper;
+    if (d == 6 || d == 8) {
+        double tail = 1 + x + x * x / 2;
+        if (d == 8) tail = tail + x * x * x / 6;
+        upper = exp(-x) * tail;
+    } else {
+        const double y = radius / sqrt(2.0), tail = d == 3 ? 1.0 : 1 + 2 * x / 3 + 4 * x * x / 15;
+        upper = erfc(y) + 2 / sqrt(PI_D) * y * exp(-x) * tail;
+    }
+    upper = log1p(-fmin(upper, 1 - EPS_D));
+    return x <= 2 ? lower : upper;
+}
+
+// The same for the other d: the series of CHI_SERIES terms (series: chi_series of d, or null to make them) below
+// x = d / 2, the closed form of the upper tail above
+GWSL_HD double chi_log_cdf_closed(double radius, int d, const double* series) {
+    const double a = d / 2.0, x = radius * radius / 2.0;
+    double c[CHI_SERIES];
+    if (!series) {
+        chi_series(d, c);
+        series = c;
+    }
+    const double lower = d * log(fmax(radius, TINY_D)) - a * log(2.0) - lgamma(a + 1) - x
+                         + log(series_value(series, CHI_SERIES, fmin(x, a)));
+    double term = 1.0, tail = 1.0, upper;
+    if (d % 2 == 0) {
+        for (int k = 1; k < d / 2; k++) {
+            term = term * x / k;
+            tail = tail + term;
         }
-        return sum * exp(-x + a * log(x) - lg);
+        upper = exp(-x) * tail;
+    } else {
+        for (int j = 1; j < (d - 1) / 2; j++) {
+            term = term * 2 * x / (2 * j + 1);
+            tail = tail + term;
+        }
+        const double y = radius / sqrt(2.0);
+        upper = erfc(y) + 2 / sqrt(PI_D) * y * exp(-x) * tail;
     }
-    double b = x + 1.0 - a, c = 1e300, d = 1.0 / b, h = d;
-    for (int i = 1; i < 500; i++) {
-        const double an = -i * (i - a);
-        b += 2.0;
-        d = an * d + b;
-        if (fabs(d) < 1e-300) d = 1e-300;
-        c = b + an / c;
-        if (fabs(c) < 1e-300) c = 1e-300;
-        d = 1.0 / d;
-        const double del = d * c;
-        h *= del;
-        if (fabs(del - 1.0) < 1e-16) break;
-    }
-    return 1.0 - exp(-x + a * log(x) - lg) * h;
+    upper = log1p(-fmin(upper, 1 - EPS_D));
+    return x <= a ? lower : upper;
 }
 
-// A point uniform in the unit cube (d) to a point uniform in the unit ball (gwsl.latent.cube_to_ball)
-GWSL_HD void cube_to_ball(const double* u, int d, double* out) {
-    double rho2 = 0.0;
-    for (int i = 0; i < d; i++) {
-        out[i] = normal_quantile(fmin(fmax(u[i], 1e-300), 1.0 - 1e-16));
-        rho2 += out[i] * out[i];
+GWSL_HD double chi_log_cdf(double radius, int d, const double* series) {
+    if (d == 2) {
+        const double x = radius * radius / 2;
+        const double small = 2 * log(fmax(radius, TINY_D)) - log(2.0)
+                             + log1p(-x / 2 + x * x / 6 - x * x * x / 24 + x * x * x * x / 120);
+        return x < 1e-3 ? small : log(-expm1(-fmax(x, TINY_D)));
     }
-    const double rho = sqrt(rho2);
-    const double scale = rho > 0.0 ? pow(gamma_p(0.5 * d, 0.5 * rho2), 1.0 / d) / rho : 0.0;
+    if (d == 3 || d == 6 || d == 7 || d == 8) return chi_log_cdf_low(radius, d);
+    return chi_log_cdf_closed(radius, d, series);
+}
+
+// A point uniform in the unit cube (d) to a point uniform in the unit ball (gwsl.latent.cube_to_ball): the normal
+// quantiles of the coordinates, scaled to the radius whose share of the ball is the chi CDF of their norm. series:
+// chi_series of d, or null.
+GWSL_HD void cube_to_ball(const double* u, int d, double* out, const double* series = nullptr) {
+    if (d == 1) {
+        out[0] = 2 * u[0] - 1;
+        return;
+    }
+    double square = 0.0;
+    for (int i = 0; i < d; i++) {
+        out[i] = normal_quantile(fmin(fmax(u[i], TINY_D), 1 - EPS_D / 2));
+        square += out[i] * out[i];
+    }
+    double scale;
+    if (square > 0) {
+        const double rho = sqrt(square);
+        scale = exp(chi_log_cdf(rho, d, series) / d - log(rho));
+    } else {
+        scale = exp(-log(2.0) / 2 - lgamma(d / 2.0 + 1) / d);
+    }
     for (int i = 0; i < d; i++) out[i] *= scale;
 }
 
@@ -191,13 +264,14 @@ GWSL_HD int slice_draw_count(int n_candidates) { return 32 + 16 * n_candidates; 
 
 GWSL_HD double slice_draw(uint64_t seed, int tick, int it, int k, int i) { return u01(seed, 2000 + tick, it, k, i); }
 
-// The size of the ball, and the place of the walker in it (the size times the ball's point of the place)
+// The size of the ball, and the place of the walker in it (the size times the ball's point of the place); series:
+// chi_series of d, or null (cube_to_ball)
 struct SliceBall {
     double size;
     double offset[MAX_DIMENSIONS];
 };
 
-GWSL_HD SliceBall slice_ball(const double* draws, int d, double width) {
+GWSL_HD SliceBall slice_ball(const double* draws, int d, double width, const double* series = nullptr) {
     SliceBall b;
     double z2 = 0.0;
     for (int a = 0; a < d + 2; a += 2) {
@@ -207,13 +281,14 @@ GWSL_HD SliceBall slice_ball(const double* draws, int d, double width) {
     }
     b.size = sqrt(z2) * width;
     double ball[MAX_DIMENSIONS];
-    cube_to_ball(draws + 16, d, ball);
+    cube_to_ball(draws + 16, d, ball, series);
     for (int a = 0; a < d; a++) b.offset[a] = b.size * ball[a];
     return b;
 }
 
 // The move of candidate j in the metric of the ellipsoid: its point of the ball less the walker's
-GWSL_HD void slice_move(const SliceBall& b, const double* draws, int j, int d, double* move) {
+GWSL_HD void slice_move(const SliceBall& b, const double* draws, int j, int d, double* move,
+                        const double* series = nullptr) {
     const double* anchor = draws + 16;
     double lo[MAX_DIMENSIONS], hi[MAX_DIMENSIONS], cube[MAX_DIMENSIONS], ball[MAX_DIMENSIONS];
     for (int a = 0; a < d; a++) {
@@ -228,7 +303,7 @@ GWSL_HD void slice_move(const SliceBall& b, const double* draws, int j, int d, d
             else hi[a] = cube[a];
         }
     }
-    cube_to_ball(cube, d, ball);
+    cube_to_ball(cube, d, ball, series);
     for (int a = 0; a < d; a++) move[a] = b.size * ball[a] - b.offset[a];
 }
 

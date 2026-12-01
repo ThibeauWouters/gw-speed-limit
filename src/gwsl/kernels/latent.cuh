@@ -68,6 +68,7 @@ struct LatentArgs {
     float *cand, *lc;                // (K S, d), (K S)
     // the moves made ahead of the ticks
     double* slice_moves;             // (latent slice ticks, K S, d)
+    double* chi;                     // (CHI_SERIES) the series of the chi CDF of d (chi_series)
     float* ind_points;               // (independence ticks, K S, d)
     int *ind_valid, *ind_inside;     // (independence ticks, K S)
     // the batch of rows of the density
@@ -361,11 +362,12 @@ struct AheadTicks {
 constexpr int AHEAD_BLOCK = 128;
 
 GWSL_HD size_t slice_ahead_bytes(int S) {
-    return sizeof(double) * (size_t)(AHEAD_BLOCK / S) * slice_draw_count(S);
+    return sizeof(double) * ((size_t)(AHEAD_BLOCK / S) * slice_draw_count(S) + CHI_SERIES);
 }
 
 // The moves of every latent slice tick of the iteration (block: tick g, AHEAD_BLOCK / S walkers): the random numbers
-// of the block's walkers drawn once into shared memory, then a thread for each candidate (slice_ball, slice_move)
+// of the block's walkers drawn once into shared memory with the series of the chi CDF, then a thread for each
+// candidate (slice_ball, slice_move)
 __global__ void __launch_bounds__(AHEAD_BLOCK) slice_moves_ahead(LatentArgs a, AheadTicks ticks) {
     extern __shared__ double draws[];
     const int S = a.S, W = AHEAD_BLOCK / S, n_draws = slice_draw_count(S), t = threadIdx.x;
@@ -375,12 +377,14 @@ __global__ void __launch_bounds__(AHEAD_BLOCK) slice_moves_ahead(LatentArgs a, A
         const int k = k0 + i / n_draws;
         draws[i] = k < a.K ? slice_draw(a.seed, tick, it, k, i % n_draws) : 0.5;
     }
+    double* series = draws + W * n_draws;
+    for (int i = t; i < CHI_SERIES; i += AHEAD_BLOCK) series[i] = a.chi[i];
     __syncthreads();
     const int w = t / S, j = t % S, k = k0 + w;
     if (w >= W || k >= a.K) return;
     const double* mine = draws + w * n_draws;
-    const SliceBall b = slice_ball(mine, a.d, a.width);
-    slice_move(b, mine, j, a.d, a.slice_moves + (((size_t)g * a.K + k) * S + j) * a.d);
+    const SliceBall b = slice_ball(mine, a.d, a.width, series);
+    slice_move(b, mine, j, a.d, a.slice_moves + (((size_t)g * a.K + k) * S + j) * a.d, series);
 }
 
 // The candidates of every independence tick of the iteration: a thread for each (tick, walker, candidate)
@@ -767,6 +771,7 @@ bool latent_memory(LatentArgs& a, int n_slice, int n_independence, Take take) {
     get(a.cand, KS * d);
     get(a.lc, KS);
     get(a.slice_moves, n_slice * KS * d);
+    get(a.chi, CHI_SERIES);
     get(a.ind_points, n_independence * KS * d);
     get(a.ind_valid, n_independence * KS);
     get(a.ind_inside, n_independence * KS);
@@ -910,6 +915,9 @@ bool latent_stage_gpu(cudaStream_t stream, LatentArgs a, const Chart& chart, std
         accept_moves<<<(K + 127) / 128, 128, 0, s>>>(a, kind, t, kind == 'I' ? place[t] : 0, points);
     };
 
+    static double series[CHI_SERIES];             // the series of the chi CDF (host memory that outlives the copy)
+    chi_series(a.d, series);
+    cudaMemcpyAsync(a.chi, series, sizeof(series), cudaMemcpyHostToDevice, stream);
     cudaStream_t main = streams.main, body = streams.body;
     if (cudaStreamBeginCapture(main, cudaStreamCaptureModeRelaxed) != cudaSuccess) return false;
     StageBuffers sort{a.N, K, a.d, 0, 0, 0.0, 0, const_cast<float*>(u0), const_cast<float*>(l0), a.live_u, a.live_l};
