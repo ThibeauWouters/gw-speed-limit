@@ -31,6 +31,7 @@ constexpr unsigned FULL_WARP = 0xffffffffu;
 constexpr int QUEUE = 16;              // the moves of a walker drawn ahead of it
 constexpr int LOCAL_NODES = 10;        // the nodes of the marginal in the local basis
 constexpr int SUM_THREADS = 3;         // the threads that share the sums of a B-spline
+constexpr int WINDOW = 6;              // the B-splines of a thread's window (the window form of the local basis's sums)
 
 __device__ __forceinline__ float warp_total(float x) {
     for (int o = 16; o > 0; o /= 2) x += __shfl_xor_sync(FULL_WARP, x, o);
@@ -47,6 +48,7 @@ struct StageTables {
     int calibration;                   // 1: the calibration marginal, in the local basis
     int shared_basis;                  // 1: the detectors have the same local basis (its tables are detector 0's)
     int at_once;                       // the detectors whose bins a slot's scratch holds: all (shared basis), or one
+    int window;                        // 1: the sums of the local basis in the window form (many edges a thread)
     float log_variance_sum;            // of the local basis
     const float4* edges;               // (3, places): the powers of f (two records, N_POWERS), and 1 / A_fid, the phase
                                        // of the fiducial, 2 pi f and the weight of the edge in the linear-free shift
@@ -56,6 +58,11 @@ struct StageTables {
                                        // <h | h> U- |r_b|^2 + U+ |r_b+1|^2 + V Re(r_b conj(r_b+1)) (the second)
     const float4* weights;             // (n_detectors, nodes, places): B-splines j .. j + 3 at bin b, zero beyond
     const int4* ranges;                // (n_detectors, nodes): the bins [lo, hi) in which B-spline j does not vanish
+    // the window form, as the reference design has it for many edges a thread: thread l adds its bins' parts into the
+    // sums of a window of WINDOW B-splines first .. first + WINDOW - 1, in registers
+    const float4* window_weights;      // (n_detectors, places, 2): the window's B-splines at the bin, by place
+    const int4* window_first;          // (n_detectors, 32): the first B-spline of thread l's window
+    const int4* window_lanes;          // (n_detectors, nodes): the threads [la, lb) whose windows hold B-spline j
     const float* precision;            // (n_detectors, 2, nodes, BAND): the prior's band in the local basis
     const float* node_map;             // (n_detectors, 2, nodes, 5)
 };
@@ -64,7 +71,7 @@ struct StageTables {
 // the spline of the local basis
 struct StageTablesHost {
     std::vector<float4> data;
-    size_t edges, bins, weights, ranges, precision, node_map;     // the offsets of the parts, in records
+    size_t edges, bins, weights, ranges, window_weights, window_first, window_lanes, precision, node_map;
     StageTables t;
 };
 
@@ -118,6 +125,10 @@ inline bool stage_tables(const Tables& host, StageTablesHost& out) {
         }
     out.weights = take(s.calibration ? (size_t)nd * n * P : 0);
     out.ranges = take(s.calibration ? (size_t)nd * n : 0);
+    s.window = s.calibration && s.epl > 2;
+    out.window_weights = take(s.window ? (size_t)nd * P * 2 : 0);
+    out.window_first = take(s.window ? (size_t)nd * 32 : 0);
+    out.window_lanes = take(s.window ? (size_t)nd * n : 0);
     out.precision = take(s.calibration ? (size_t)nd * 2 * n * BAND / 4 : 0);
     out.node_map = take(s.calibration ? ((size_t)nd * 2 * n * 5 + 3) / 4 : 0);
     // whether each detector's basis is that of the one before
@@ -145,6 +156,36 @@ inline bool stage_tables(const Tables& host, StageTablesHost& out) {
                 int4 range = make_int4(lo[j] < hi[j] ? lo[j] : 0, lo[j] < hi[j] ? hi[j] : 0, 0, 0);
                 std::memcpy(&d[out.ranges + (size_t)det * n + j], &range, sizeof(range));
             }
+            if (!s.window) continue;
+            // the windows: a thread's bins must need at most WINDOW B-splines, else the form is not used
+            int la[MAX_NODES], lb[MAX_NODES];
+            for (int j = 0; j < n; j++) la[j] = 32, lb[j] = 0;
+            int4* first = reinterpret_cast<int4*>(&d[out.window_first + (size_t)det * 32]);
+            for (int l = 0; l < 32; l++) {
+                int w_lo = n, w_hi = -1;
+                for (int b = l * s.epl; b < std::min((l + 1) * s.epl, nb); b++) {
+                    const int j0 = local.first[(size_t)det * host.n_bins + b];
+                    w_lo = std::min(w_lo, j0);
+                    w_hi = std::max(w_hi, j0 + BAND - 1);
+                }
+                first[l] = make_int4(0, 0, 0, 0);
+                if (w_hi < 0) continue;                          // a thread without bins
+                if (w_hi - w_lo >= WINDOW) s.window = 0;
+                w_lo = std::min(w_lo, n - WINDOW);
+                first[l].x = w_lo;
+                for (int j = w_lo; j < w_lo + WINDOW; j++) la[j] = std::min(la[j], l), lb[j] = std::max(lb[j], l + 1);
+                for (int b = l * s.epl; b < std::min((l + 1) * s.epl, nb); b++) {
+                    const int j0 = local.first[(size_t)det * host.n_bins + b], place = 32 * (b % s.epl) + b / s.epl;
+                    const float* w = &local.weights[((size_t)det * host.n_bins + b) * BAND];
+                    float v[2 * 4] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    for (int i = 0; i < BAND; i++)
+                        if (j0 + i - w_lo >= 0 && j0 + i - w_lo < WINDOW) v[j0 + i - w_lo] = w[i];
+                    d[out.window_weights + ((size_t)det * P + place) * 2] = make_float4(v[0], v[1], v[2], v[3]);
+                    d[out.window_weights + ((size_t)det * P + place) * 2 + 1] = make_float4(v[4], v[5], v[6], v[7]);
+                }
+            }
+            int4* lanes = reinterpret_cast<int4*>(&d[out.window_lanes + (size_t)det * n]);
+            for (int j = 0; j < n; j++) lanes[j] = lb[j] > la[j] ? make_int4(la[j], lb[j], 0, 0) : make_int4(0, 0, 0, 0);
         }
         std::memcpy(&d[out.precision], local.precision, sizeof(float) * nd * 2 * n * BAND);
         std::memcpy(&d[out.node_map], local.node_map, sizeof(float) * nd * 2 * n * 5);
@@ -158,6 +199,9 @@ inline void stage_pointers(StageTablesHost& h, const float4* base) {
     h.t.bins = base + h.bins;
     h.t.weights = base + h.weights;
     h.t.ranges = reinterpret_cast<const int4*>(base + h.ranges);
+    h.t.window_weights = base + h.window_weights;
+    h.t.window_first = reinterpret_cast<const int4*>(base + h.window_first);
+    h.t.window_lanes = reinterpret_cast<const int4*>(base + h.window_lanes);
     h.t.precision = reinterpret_cast<const float*>(base + h.precision);
     h.t.node_map = reinterpret_cast<const float*>(base + h.node_map);
 }
@@ -196,7 +240,8 @@ struct Group {
 // The shared memory of a group: its state, then the scratch of each slot (the ratio and phase difference of the edges,
 // and the bins of a detector)
 GWSL_HD size_t slot_scratch_bytes(const StageTables& s) {
-    return (size_t)s.places * (sizeof(float2) + s.at_once * sizeof(float4));
+    return (size_t)s.places * sizeof(float2)
+           + (s.window ? (size_t)32 * WINDOW * 2 * sizeof(float4) : (size_t)s.places * s.at_once * sizeof(float4));
 }
 
 template <class G>
@@ -246,7 +291,7 @@ inline int choose_group(StageTables& s, int n_detectors, int walkers = 0) {
     const bool wide = walkers > 0 && getenv("GWSL_WIDE_GROUPS") && waves(9) < waves(5);
     for (int group = wide ? GROUP_WIDE : GROUP_TREE; group <= GROUP_SMALL; group++)
         for (int all = 1; all >= 0; all--) {
-            if (all && !(s.shared_basis && n_detectors > 1)) continue;
+            if (all && !(s.shared_basis && n_detectors > 1 && !s.window)) continue;
             s.at_once = all ? n_detectors : 1;
             const size_t bytes = group == GROUP_WIDE ? group_bytes<WideGroup>(s)
                                : group == GROUP_TREE ? group_bytes<TreeGroup>(s)
@@ -348,8 +393,78 @@ __device__ __forceinline__ void local_basis_sums(const StageTables& s, int first
     __syncwarp();
 }
 
+// The window form of the local basis's sums (the reference design's, for many edges a thread): a thread adds its
+// bins' parts, before the detector's factor, into the sums of the B-splines of its window, in registers (window_add);
+// then the window sums go through the slot's scratch, B-spline j at place j mod WINDOW of the thread's row
+// (window_store), and the threads (j, k), k < 3, add those of the threads whose windows hold B-spline j (window_gather)
+struct WindowSums {
+    float l[3][WINDOW], b[WINDOW][BAND];
+};
+
+__device__ __forceinline__ void window_zero(WindowSums& s) {
+#pragma unroll
+    for (int i = 0; i < WINDOW; i++) {
+        s.l[0][i] = s.l[1][i] = s.l[2][i] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < BAND; k++) s.b[i][k] = 0.0f;
+    }
+}
+
+__device__ __forceinline__ void window_add(WindowSums& s, float4 wa, float4 wb, float re, float im, float h) {
+    const float w[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+#pragma unroll
+    for (int i = 0; i < WINDOW; i++) {
+        const float hs = w[i] * h;
+        s.l[0][i] += w[i] * re;
+        s.l[1][i] += w[i] * im;
+        s.l[2][i] += hs;
+#pragma unroll
+        for (int k = 0; k < BAND; k++)
+            if (i + k < WINDOW) s.b[i][k] += hs * w[i + k];
+    }
+}
+
+__device__ __forceinline__ void window_store(const WindowSums& s, float4* scratch, int first, int lane) {
+    const int r = first % WINDOW;
+#pragma unroll
+    for (int i = 0; i < WINDOW; i++) {
+        const int p = lane * WINDOW + (r + i < WINDOW ? r + i : r + i - WINDOW);
+        scratch[2 * p] = make_float4(s.l[0][i], s.l[1][i], s.l[2][i], 0.0f);
+        scratch[2 * p + 1] = make_float4(s.b[i][0], s.b[i][1], s.b[i][2], s.b[i][3]);
+    }
+}
+
+__device__ __forceinline__ void window_gather(const StageTables& s, int d, const float4* scratch, float4 (*out)[2],
+                                              int lane) {
+    __syncwarp();
+    const int j = lane / SUM_THREADS, k = lane - j * SUM_THREADS;
+    float v[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (j < LOCAL_NODES) {
+        const int4 r = s.window_lanes[d * LOCAL_NODES + j];
+        const int n = r.y - r.x, l0 = r.x + n * k / SUM_THREADS, l1 = r.x + n * (k + 1) / SUM_THREADS, at = j % WINDOW;
+        for (int l = l0; l < l1; l++) {
+            const float4 a = scratch[2 * (l * WINDOW + at)], q = scratch[2 * (l * WINDOW + at) + 1];
+            v[0] += a.x;
+            v[1] += a.y;
+            v[2] += a.z;
+            v[3] += q.x;
+            v[4] += q.y;
+            v[5] += q.z;
+            v[6] += q.w;
+        }
+    }
+    for (int i = 0; i < 7; i++) v[i] = v[i] + __shfl_down_sync(FULL_WARP, v[i], 1) + __shfl_down_sync(FULL_WARP, v[i], 2);
+    if (j < LOCAL_NODES && k == 0) {
+        out[j][0] = make_float4(v[0], v[1], v[2], 0.0f);
+        out[j][1] = make_float4(v[3], v[4], v[5], v[6]);
+    }
+    __syncwarp();
+}
+
 // Edge stage: a warp is a slot
-template <class G>
+// WINDOW_FORM: the local basis's sums in the window form (s.window), a separate kernel so that the other form does not
+// carry the window's registers
+template <bool WINDOW_FORM, class G>
 __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, const StageTables& s, G& g, float* scratch,
                                            int slot, int lane) {
     if (!g.has[slot]) return;
@@ -372,7 +487,8 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
     const float4* edge_b = s.edges + s.places;
     const float4* edge_c = s.edges + 2 * s.places;
     float sum = 0.0f;
-    for (int j = 0; j < s.epl; j++) {
+#pragma unroll 1
+    for (int j = 0; j < s.epl; j++) {                        // as the reference design: loops, not copies of the body
         const int place = 32 * j + lane;
         const float4 a = edge_a[place], b = edge_b[place], e = edge_c[place];
         float amplitude, phase;
@@ -403,9 +519,13 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         if (lane == 0) g.factor[slot][d] = make_float4(f_re, f_im, f2, 0.0f);
         const float4* y = s.bins + (size_t)(2 * d) * s.places;
         float y_re = 0.0f, y_im = 0.0f, y_h = 0.0f;           // the detector's sums before its factor
+        WindowSums window;
+        if (WINDOW_FORM) window_zero(window);
+        const float4* window_weights = s.window_weights + (size_t)d * s.places * 2;
         float lower_re, lower_im;
         edge_phasor(values[lane], edge_c[lane].z, dt, &lower_re, &lower_im);
         const float next_re = __shfl_down_sync(FULL_WARP, lower_re, 1), next_im = __shfl_down_sync(FULL_WARP, lower_im, 1);
+#pragma unroll 1
         for (int j = 0; j < s.epl; j++) {
             const int place = 32 * j + lane;
             float upper_re = next_re, upper_im = next_im;
@@ -419,7 +539,9 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
             y_re += b_re;
             y_im += b_im;
             y_h += b_h;
-            if (s.calibration)
+            if (WINDOW_FORM)
+                window_add(window, window_weights[2 * place], window_weights[2 * place + 1], b_re, b_im, b_h);
+            else if (s.calibration)
                 bins[(s.at_once > 1 ? d * s.places : 0) + lane * s.epl + j] = make_float4(b_re, b_im, b_h, 0.0f);
             lower_re = upper_re;
             lower_im = upper_im;
@@ -428,7 +550,12 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         z_im += f_re * y_im + f_im * y_re;
         h += f2 * y_h;
         PART_MARK(5)
-        if (s.calibration && s.at_once == 1) local_basis_sums(s, d, 1, bins, g.local[slot], lane);
+        if (WINDOW_FORM) {
+            window_store(window, bins, s.window_first[d * 32 + lane].x, lane);
+            window_gather(s, d, bins, g.local[slot][d], lane);
+        } else if (s.calibration && s.at_once == 1) {
+            local_basis_sums(s, d, 1, bins, g.local[slot], lane);
+        }
         PART_MARK(6)
     }
     if (s.calibration && s.at_once > 1) local_basis_sums(s, 0, t.n_detectors, bins, g.local[slot], lane);
@@ -500,13 +627,13 @@ __device__ __forceinline__ void solve_stage(const Chart& c, const Tables& t, con
 }
 
 // The density of the candidates of a group (g.candidate, g.has) in g.out; every thread of the group calls it
-template <class G>
+template <bool WINDOW_FORM, class G>
 __device__ __forceinline__ void evaluate(const Chart& c, const Tables& t, const StageTables& s, G& g, float* scratch,
                                          const SolveLayout& l, int warp, int lane) {
     scalar_stage(c, t, g, warp, lane);
     __syncthreads();
     for (int slot = warp; warp < G::EDGES && slot < G::SLOTS; slot += G::EDGES)
-        edge_stage(c, t, s, g, scratch + warp * (slot_scratch_bytes(s) / 4), slot, lane);
+        edge_stage<WINDOW_FORM>(c, t, s, g, scratch + warp * (slot_scratch_bytes(s) / 4), slot, lane);
     __syncthreads();
     if (warp < l.warps) solve_stage(c, t, s, g, l, warp, lane);
     __syncthreads();
@@ -624,7 +751,7 @@ __device__ __forceinline__ bool any_walking(const G& g) {
 }
 
 // ------------------------------------------------------------------------------------------------- the kernels
-template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES>
+template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES, bool WINDOW_FORM = false>
 __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
     staged_walkers(Chart c, Tables t, StageTables global_tables, WalkerArgs a) {
     using G = Group<NW, CANDIDATES, EDGE_WARPS>;
@@ -680,7 +807,7 @@ __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
         __syncthreads();
         STAGE_MARK(0)
         for (int slot = warp; warp < G::EDGES && slot < G::SLOTS; slot += G::EDGES)
-            edge_stage(c, t, s, g, scratch + warp * (slot_scratch_bytes(s) / 4), slot, lane);
+            edge_stage<WINDOW_FORM>(c, t, s, g, scratch + warp * (slot_scratch_bytes(s) / 4), slot, lane);
         if (service) {
             for (int pass = 0; pass < (32 / NW < 4 ? 2 : 1); pass++) draw_moves(g, a, stream, made, done, on, w, k);
             if (k == 0) g.ready[w] = made;
@@ -709,7 +836,7 @@ __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
 }
 
 // The density at n points of the cube, a point to a slot
-template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES>
+template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES, bool WINDOW_FORM = false>
 __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
     staged_density(Chart c, Tables t, StageTables global_tables, const float* u, int n, int d, float* out) {
     using G = Group<NW, CANDIDATES, EDGE_WARPS>;
@@ -730,7 +857,7 @@ __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
         g.has[lane] = inside;
     }
     __syncthreads();
-    evaluate(c, t, s, g, scratch, l, warp, lane);
+    evaluate<WINDOW_FORM>(c, t, s, g, scratch, l, warp, lane);
     if (loads && j < n) out[j] = g.has[lane] ? g.out[lane] : -INFINITY;
 }
 

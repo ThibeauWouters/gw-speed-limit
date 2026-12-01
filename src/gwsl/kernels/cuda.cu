@@ -239,20 +239,22 @@ template <class G, int NW, int C, int E>
 static void launch_walkers(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s,
                            const WalkerArgs& a) {
     const size_t bytes = group_bytes<G>(s);
-    cudaFuncSetAttribute(staged_walkers<NW, C, E>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
-    staged_walkers<NW, C, E><<<(a.K + NW - 1) / NW, 32 * G::WARPS, bytes, stream>>>(c, t, s, a);
+    auto kernel = s.window ? staged_walkers<NW, C, E, true> : staged_walkers<NW, C, E, false>;
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+    kernel<<<(a.K + NW - 1) / NW, 32 * G::WARPS, bytes, stream>>>(c, t, s, a);
 }
 
 // The launch of the walkers' kernel as a node of a graph; args holds pointers to c, t, s and a
 template <class G, int NW, int C, int E>
 static cudaKernelNodeParams walker_node(const StageTables& s, int K, void** args) {
     cudaKernelNodeParams p = {};
-    p.func = (void*)staged_walkers<NW, C, E>;
+    auto kernel = s.window ? staged_walkers<NW, C, E, true> : staged_walkers<NW, C, E, false>;
+    p.func = (void*)kernel;
     p.gridDim = dim3((K + NW - 1) / NW);
     p.blockDim = dim3(32 * G::WARPS);
     p.sharedMemBytes = (unsigned)group_bytes<G>(s);
     p.kernelParams = args;
-    cudaFuncSetAttribute(staged_walkers<NW, C, E>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)p.sharedMemBytes);
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)p.sharedMemBytes);
     return p;
 }
 
@@ -275,8 +277,9 @@ template <class G, int NW, int C>
 static void launch_density(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s, const float* u,
                            int n, int d, float* out) {
     const size_t bytes = group_bytes<G>(s);
-    cudaFuncSetAttribute(staged_density<NW, C>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
-    staged_density<NW, C><<<(n + G::SLOTS - 1) / G::SLOTS, 32 * G::WARPS, bytes, stream>>>(c, t, s, u, n, d, out);
+    auto kernel = s.window ? staged_density<NW, C, NW * C, true> : staged_density<NW, C, NW * C, false>;
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+    kernel<<<(n + G::SLOTS - 1) / G::SLOTS, 32 * G::WARPS, bytes, stream>>>(c, t, s, u, n, d, out);
 }
 
 __global__ void density_kernel(Chart c, Tables t, const float* u, int n, int d, float* memory, float* out) {
