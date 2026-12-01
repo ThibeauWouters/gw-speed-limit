@@ -25,6 +25,7 @@
 
 #include <cuda_runtime.h>
 
+#include "acct.cuh"
 #include "density.h"
 
 namespace gwsl {
@@ -47,6 +48,7 @@ struct PrecessingRows {
     double* nodes;                    // (max_rows, 2 PRECESSING_CAPACITY (1 + NODE + NODE_T)): with the SpinTaylor angles
     float* u;                         // (max_rows, n_detectors 5 n_edges 2)
     float* sums;                      // (max_rows, n_detectors precessing_sums_size)
+    float* moments;                   // (max_rows, n_detectors, n_nodes - 1, N_MOMENTS): of acct_kernel
     float* grid;                      // (max_rows, n_phase): ln L of each phase
     unsigned short* list;             // (max_rows, n_phase): the phases that take the calibration term
     int* list_count;                  // (max_rows,)
@@ -56,6 +58,10 @@ struct PrecessingRows {
     int* pool_next;                   // the next place of the pool in this batch
     unsigned long long* tally;        // over the calls: the rows that filled their slots, and those left without a place
 };
+
+GWSL_HD int precessing_intervals(const PrecessingTables& t) {
+    return t.n_nodes > 0 ? t.n_nodes - 1 : 0;
+}
 
 GWSL_HD size_t precessing_row_u(const PrecessingTables& t) {
     return (size_t)t.n_detectors * 5 * t.n_edges * 2;
@@ -78,6 +84,7 @@ inline size_t precessing_rows_bytes(const PrecessingTables& t, int max_rows) {
          + up(sizeof(double) * max_rows) + up(sizeof(int) * max_rows)
          + up(sizeof(double) * precessing_row_nodes(t) * max_rows) + up(sizeof(float) * precessing_row_u(t) * max_rows)
          + up(sizeof(float) * (size_t)t.n_detectors * precessing_sums_size(t) * max_rows)
+         + up(sizeof(float) * (size_t)t.n_detectors * precessing_intervals(t) * N_MOMENTS * max_rows)
          + up(sizeof(float) * (size_t)t.n_phase * max_rows) + up(sizeof(unsigned short) * (size_t)t.n_phase * max_rows)
          + up(sizeof(int) * max_rows) + up(sizeof(int) * (max_rows + 1))
          + up(sizeof(float) * (size_t)2 * MAX_DETECTORS * t.n_phase * max_rows)
@@ -110,6 +117,8 @@ inline PrecessingRows precessing_rows(const PrecessingTables& t, int max_rows, v
     p += up(sizeof(float) * precessing_row_u(t) * max_rows);
     r.sums = reinterpret_cast<float*>(p);
     p += up(sizeof(float) * (size_t)t.n_detectors * precessing_sums_size(t) * max_rows);
+    r.moments = reinterpret_cast<float*>(p);
+    p += up(sizeof(float) * (size_t)t.n_detectors * precessing_intervals(t) * N_MOMENTS * max_rows);
     r.grid = reinterpret_cast<float*>(p);
     p += up(sizeof(float) * (size_t)t.n_phase * max_rows);
     r.list = reinterpret_cast<unsigned short*>(p);
@@ -397,7 +406,7 @@ struct PrecessingStreams {
 inline void precessing_batch_density(cudaStream_t stream, const PrecessingStreams& ps, const Chart& c,
                                      const PrecessingTables& t, const PrecessingRows& r, const float* rows,
                                      const int* count, const int* index, int max_rows, int d, float* out,
-                                     int item_blocks) {
+                                     int item_blocks, const AcctTables& at) {
     const unsigned blocks = (max_rows + 63) / 64;
     precessing_front<<<blocks, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
     if (t.waveform == XPHM_SPINTAYLOR) {
@@ -419,7 +428,14 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
     precessing_edges_kernel<<<(unsigned)((n_edges + 127) / 128), 128, 0, stream>>>(t, r, count);
     const int n_int = t.n_nodes > 0 ? t.n_nodes - 1 : 0;
     const size_t acc_bytes = sizeof(float) * ((size_t)t.n_bins * N_HARMONICS + (size_t)n_int * N_MOMENTS);
-    precessing_acc<<<max_rows * t.n_detectors, ACC_THREADS, acc_bytes, stream>>>(t, r, count);
+    if (at.constants) {         // the sums of many rows (acct.cuh)
+        acct_kernel<<<dim3((max_rows + 31) / 32, n_int * t.n_detectors), ACCT_THREADS, ACCT_SHARED, stream>>>(
+            t, at, r.u, count, r.moments);
+        acct_sums<<<dim3(max_rows, t.n_detectors), 128, sizeof(float) * n_int * N_MOMENTS, stream>>>(t, r.moments, count,
+                                                                                                   r.sums);
+    } else {
+        precessing_acc<<<max_rows * t.n_detectors, ACC_THREADS, acc_bytes, stream>>>(t, r, count);
+    }
     const unsigned warps = (max_rows + 3) / 4;
     phase_select<<<warps, 128, 0, stream>>>(t, r, count);
     phase_scan<<<1, 1024, 0, stream>>>(r, count);

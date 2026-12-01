@@ -636,7 +636,7 @@ static ffi::Error latent_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator s
 
 // The phasors of the phase grid and the powers of f of the edges on the device (in memory from take)
 template <class Take>
-static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, Take take) {
+static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, Take take, AcctTables* at) {
     std::vector<double> f_edges(t.n_edges), powers((size_t)xphm::EDGE_POWERS * t.n_edges);
     std::vector<float> phasors((size_t)8 * t.n_phase);
     cudaMemcpyAsync(f_edges.data(), t.f_edges, sizeof(double) * t.n_edges, cudaMemcpyDeviceToHost, stream);
@@ -660,6 +660,41 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
     t.powers = p;
     t.phasors = q;
     t.pre = v;
+    // the constants of acct_kernel, where phi is the spline basis that its Chebyshev moments assume
+    *at = AcctTables{nullptr, nullptr, 0};
+    if (t.n_nodes > 1 && !getenv("GWSL_NO_ACCT")) {
+        const size_t D = t.n_detectors, B = t.n_bins;
+        std::vector<float> widths(B), a0(D * 5 * B * 2), a1(a0.size()), b0(D * 25 * B * 2), b1(b0.size()), b2(b0.size()),
+            phi(D * B * N_PHI), range(D * t.n_nodes);
+        auto get = [&](std::vector<float>& h, const float* dev) {
+            cudaMemcpyAsync(h.data(), dev, sizeof(float) * h.size(), cudaMemcpyDeviceToHost, stream);
+        };
+        get(widths, t.widths);
+        get(a0, t.a0);
+        get(a1, t.a1);
+        get(b0, t.b0);
+        get(b1, t.b1);
+        get(b2, t.b2);
+        get(phi, t.phi);
+        get(range, t.range);
+        cudaStreamSynchronize(stream);
+        std::vector<float> constants;
+        std::vector<int> order;
+        int longest = 0;
+        const double worst = acct_constants(t, widths.data(), a0.data(), a1.data(), b0.data(), b1.data(), b2.data(),
+                                            phi.data(), range.data(), constants, order, &longest);
+        if (worst < 1e-6) {
+            float4* c = static_cast<float4*>(take(sizeof(float) * constants.size()));
+            int* o = static_cast<int*>(take(sizeof(int) * order.size()));
+            if (!c || !o) return false;
+            cudaMemcpyAsync(c, constants.data(), sizeof(float) * constants.size(), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(o, order.data(), sizeof(int) * order.size(), cudaMemcpyHostToDevice, stream);
+            cudaStreamSynchronize(stream);
+            *at = AcctTables{c, o, longest};
+        } else {
+            fprintf(stderr, "precessing: phi is not the spline basis of acct_kernel (difference %g)\n", worst);
+        }
+    }
     return true;
 }
 
@@ -667,7 +702,8 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
 template <class Take>
 static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, PrecessingTables t, int d, int max_rows,
                                           Take take, PrecessingRows* rows_out = nullptr) {
-    if (!precessing_device_tables(stream, t, take)) return {};
+    AcctTables at;
+    if (!precessing_device_tables(stream, t, take, &at)) return {};
     void* base = take(precessing_rows_bytes(t, max_rows));
     if (!base) return {};
     const PrecessingRows r = precessing_rows(t, max_rows, base);
@@ -690,7 +726,7 @@ static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, P
         ps = streams;
     }
     return [=](cudaStream_t s, const float* rows, const int* count, const int* index, int n, float* out) {
-        precessing_batch_density(s, ps, c, t, r, rows, count, index, n, d, out, item_blocks);
+        precessing_batch_density(s, ps, c, t, r, rows, count, index, n, d, out, item_blocks, at);
     };
 }
 
