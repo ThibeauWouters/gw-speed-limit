@@ -5,11 +5,11 @@
 #include <vector>
 
 #include "bindings.h"
-#include "density.h"
-#include "exact.h"
-#include "latent.h"
-#include "precessing_cpu.h"
-#include "stage.h"
+#include "density/density.h"
+#include "likelihood/exact.h"
+#include "samplers/latent.h"
+#include "likelihood/precessing_cpu.h"
+#include "samplers/stage.h"
 
 #include <algorithm>
 #include <cmath>

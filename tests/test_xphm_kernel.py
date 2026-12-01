@@ -1,5 +1,5 @@
-"""The compiled IMRPhenomXPHM (src/gwsl/kernels/xphm) against the JAX waveforms of gwsl.xphm and gwsl.xphm_st, in
-double precision.
+"""The compiled IMRPhenomXPHM (src/gwsl/kernels/waveforms/xphm) against the JAX waveforms of gwsl.xphm and
+gwsl.xphm_st, in double precision.
 
 The headers are compiled for the CPU with the entry of ``xphm_kernel.cc`` and called with ctypes. The pieces of
 ``gwsl.xphm.mode_pieces`` (the co-precessing modes h and their twist factors t_plus and t_cross) are compared at 200

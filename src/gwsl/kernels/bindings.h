@@ -2,7 +2,7 @@
 // the CPU and GPU handlers.
 #pragma once
 
-#include "precessing.h"
+#include "likelihood/precessing.h"
 #include "xla/ffi/api/ffi.h"
 
 namespace gwsl {

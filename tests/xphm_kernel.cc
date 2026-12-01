@@ -1,8 +1,8 @@
-// The entry of tests/test_xphm_kernel.py into the headers of IMRPhenomXPHM (src/gwsl/kernels/xphm): the pieces of n
-// sources at the same frequencies, with the MSA and with the SpinTaylor angles, for ctypes.
+// The entry of tests/test_xphm_kernel.py into the headers of IMRPhenomXPHM (src/gwsl/kernels/waveforms/xphm): the
+// pieces of n sources at the same frequencies, with the MSA and with the SpinTaylor angles, for ctypes.
 #include <vector>
 
-#include "xphm/xphm_st.h"
+#include "waveforms/xphm/xphm_st.h"
 
 using namespace gwsl::xphm;
 

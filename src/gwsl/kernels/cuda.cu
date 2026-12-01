@@ -1,7 +1,7 @@
 // The binned likelihood as an XLA custom call on the GPU: one warp of 32 threads for each point, which share the
 // items of each step of likelihood.h (the edges, the bins, the moments), with the sums over them reduced across the
 // warp; the last step, the marginalisation, runs on the first thread of the warp. The workspace of the points is
-// scratch memory from XLA. The density and the DE stage run in the staged form of staged.cuh.
+// scratch memory from XLA. The density and the DE stage run in the staged form of aligned_gpu.cuh.
 //
 // Built as the reference design's kernels are, with nvcc -O3 -arch=<the GPU's> -use_fast_math, from the CUDA toolkit of the
 // runtime that JAX uses (12.9 here).
@@ -15,11 +15,11 @@
 #include <vector>
 
 #include "bindings.h"
-#include "density.h"
-#include "latent.cuh"
-#include "precessing.cuh"
-#include "stage.h"
-#include "staged.cuh"
+#include "density/density.h"
+#include "samplers/latent_gpu.cuh"
+#include "likelihood/precessing_gpu.cuh"
+#include "samplers/stage.h"
+#include "likelihood/aligned_gpu.cuh"
 
 namespace gwsl {
 
@@ -189,8 +189,8 @@ __global__ void evolve_kernel(Chart c, Tables t, int K, int d, int n_steps, int 
 
 
 // The tables of the device: the values that finish_tables computes, from host copies, and the powers of f on the
-// device (in memory from XLA's scratch); with stage, also the tables of the staged form (staged.cuh), if they can be
-// made (*staged)
+// device (in memory from XLA's scratch); with stage, also the tables of the staged form (aligned_gpu.cuh), if they can
+// be made (*staged)
 static ffi::Error device_tables(cudaStream_t stream, ffi::ScratchAllocator& scratch, Tables& t,
                                 StageTables* stage = nullptr, bool* staged = nullptr) {
     std::vector<float> edges(4 * t.n_edges), widths(t.n_bins), variances(2 * t.n_detectors * t.n_nodes);
@@ -372,7 +372,7 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
     if (!starts || !start_l || !donors || !start || !memory || !out_u || !out_l)
         return ffi::Error::Internal("could not allocate the stage's memory");
     if (group >= 0 && K <= BOOK_THREADS && sizeof(float) * N <= 48 * 1024 && !getenv("GWSL_HOST_LOOP")) {
-        // the iterations on the device (staged.cuh: iteration_loop): no copies to the host
+        // the iterations on the device (aligned_gpu.cuh: iteration_loop): no copies to the host
         auto u_live = take((size_t)N * d), l_live = take(N), su = take((size_t)N * d), sl = take(N);
         auto state = scratch.Allocate(sizeof(StageState), sizeof(double));
         if (!u_live || !l_live || !su || !sl || !state) return ffi::Error::Internal("could not allocate the stage's memory");
@@ -520,8 +520,8 @@ __global__ void warp_batch(Chart c, Tables t, const float* rows, const int* coun
 
 using BatchDensity = std::function<void(cudaStream_t, const float*, const int*, const int*, int, float*)>;
 
-// One stage of the sampler of gwsl.latent on the GPU (latent.cuh): the whole loop in one graph. make(c, d, max_rows,
-// take) gives the density of a batch of rows (empty if it could not take its memory)
+// One stage of the sampler of gwsl.latent on the GPU (latent_gpu.cuh): the whole loop in one graph. make(c, d,
+// max_rows, take) gives the density of a batch of rows (empty if it could not take its memory)
 template <class Make>
 static ffi::Error latent_stage_with(cudaStream_t stream, ffi::ScratchAllocator& scratch, Floats u0, Floats l0,
                                     Floats log_x0, ffi::Buffer<ffi::U32> seed_words, Floats chart, Floats mirrors,
@@ -725,7 +725,7 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
     return true;
 }
 
-// The density of a batch of rows of the precessing likelihood (precessing.cuh), with the memory of max_rows rows
+// The density of a batch of rows of the precessing likelihood (precessing_gpu.cuh), with the memory of max_rows rows
 template <class Take>
 static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, PrecessingTables t, int d, int max_rows,
                                           Take take, PrecessingRows* rows_out = nullptr) {
