@@ -44,7 +44,28 @@ struct Tables {
     float f_ref, df, gmst, inv_scale;           // inv_scale: 1 / the largest amplitude of the fiducial
     float shift_max;                            // the bound of the linear-free time shift [s]; 0: no shift
     float calibration_shift_max;                // the validity bound of the calibration expansion [sigma]
+    float log_variance_sum;                     // sum of ln sigma^2 over all nodes (set by finish_tables)
+    const float* powers;                        // (n_edges, N_POWERS): the powers of f of each edge (fill_powers)
+    float inverse_variances[2 * MAX_DETECTORS * MAX_NODES];   // 1 / sigma^2 and 1 / sigma of each node (finish_tables)
+    float inverse_sigmas[2 * MAX_DETECTORS * MAX_NODES];
+    int n_active;                               // the edges below the fiducial's cutoff (set by finish_tables)
 };
+
+// The values of the tables that are computed from the others once
+inline void finish_tables(Tables& t) {
+    t.n_active = 0;                             // the edges up to the last at which the fiducial does not vanish
+    for (int e = 0; e < t.n_edges; e++)
+        if (t.edges[4 * e + 1] > 0.0f) t.n_active = e + 1;
+    if (t.n_active < 2) t.n_active = t.n_edges;
+    t.powers = nullptr;
+    double s = 0.0;
+    for (int i = 0; i < 2 * t.n_detectors * t.n_nodes; i++) {
+        s += log((double)t.variances[i]);
+        t.inverse_variances[i] = (float)(1.0 / (double)t.variances[i]);
+        t.inverse_sigmas[i] = (float)(1.0 / sqrt((double)t.variances[i]));
+    }
+    t.log_variance_sum = (float)s;
+}
 
 // The layout of the workspace of one point
 struct Workspace {
@@ -218,6 +239,8 @@ GWSL_HD float moment(const Tables& t, const float* bins, int m) {
 
 // ------------------------------------------------------------------------------------------- step 4: marginalise
 
+GWSL_HD float rsqrtf_portable(float x) { return 1.0f / sqrtf(x); }
+
 // ln I_0(x) and I_1(x) / I_0(x), x >= 0
 GWSL_HD float log_i0(float x) {
     if (x > 12.0f) {
@@ -357,6 +380,294 @@ GWSL_HD float marginalise(const Tables& t, const float* moments) {
     float out = log_l0 + 0.5f * g_shift - 0.5f * log_det;
     bool ok = det_k > 0.0f && worst < t.calibration_shift_max && isfinite(out);
     return ok ? out : log_l0;
+}
+
+}  // namespace gwsl
+
+namespace gwsl {
+
+// The moments in one pass over the bins (the form for one thread, the CPU): with the products of the spline basis
+// stored bin by bin (calibration_products), the inner loops over the nodes and the pairs of nodes vectorise.
+constexpr int PAIRS = MAX_NODES * (MAX_NODES + 1) / 2;
+constexpr int PAIRS_PADDED = 56;
+constexpr int NODES_PADDED = 16;
+
+// For each detector and bin: S_k S_l for l >= k, row by row (the order of the moments), and S_k, padded
+inline void calibration_products(const Tables& t, float* pairs, float* nodes) {
+    const int n = t.n_nodes;
+    for (int d = 0; d < t.n_detectors; d++)
+        for (int b = 0; b < t.n_bins; b++) {
+            const float* s = t.basis + (d * t.n_bins + b) * n;
+            float* p = pairs + (size_t)(d * t.n_bins + b) * PAIRS_PADDED;
+            float* q = nodes + (size_t)(d * t.n_bins + b) * NODES_PADDED;
+            for (int i = 0; i < PAIRS_PADDED; i++) p[i] = 0.0f;
+            for (int i = 0; i < NODES_PADDED; i++) q[i] = 0.0f;
+            for (int k = 0, idx = 0; k < n; k++) {
+                q[k] = s[k];
+                for (int l = k; l < n; l++, idx++) p[idx] = s[k] * s[l];
+            }
+        }
+}
+
+inline void moments_by_bin(const Tables& t, const float* pairs, const float* nodes, const float* bins, float* moments) {
+    const int n = t.n_nodes, per = 3 * n + n * (n + 1) / 2;
+    float z_re = 0.0f, z_im = 0.0f, h = 0.0f;
+    for (int d = 0; d < t.n_detectors; d++) {
+        alignas(32) float gram[PAIRS_PADDED] = {0}, a[NODES_PADDED] = {0}, b_[NODES_PADDED] = {0}, c[NODES_PADDED] = {0};
+        const float* z = bins + 3 * d * t.n_bins;
+        for (int b = 0; b < t.n_active - 1; b++) {
+            const float x = z[3 * b], y = z[3 * b + 1], w = z[3 * b + 2];
+            const float* p = pairs + (size_t)(d * t.n_bins + b) * PAIRS_PADDED;
+            const float* s = nodes + (size_t)(d * t.n_bins + b) * NODES_PADDED;
+#pragma omp simd
+            for (int i = 0; i < PAIRS_PADDED; i++) gram[i] += p[i] * w;
+#pragma omp simd
+            for (int k = 0; k < NODES_PADDED; k++) {
+                a[k] += s[k] * x;
+                b_[k] += s[k] * y;
+                c[k] += s[k] * w;
+            }
+            z_re += x;
+            z_im += y;
+            h += w;
+        }
+        if (n == 0) continue;
+        float* m = moments + 3 + d * per;
+        for (int k = 0; k < n; k++) {
+            m[k] = a[k];
+            m[n + k] = b_[k];
+            m[2 * n + k] = c[k];
+        }
+        for (int i = 0; i < n * (n + 1) / 2; i++) m[3 * n + i] = gram[i];
+    }
+    moments[0] = z_re;
+    moments[1] = z_im;
+    moments[2] = h;
+}
+
+}  // namespace gwsl
+
+namespace gwsl {
+
+// sin and cos as polynomials after a reduction to [-pi/4, pi/4] (Cephes; about 1e-7 relative), branch-free so that
+// loops over the edges vectorise
+GWSL_HD void sin_cos(float x, float* s, float* c) {
+    const float big = 12582912.0f;                       // 1.5 2^23: adding and subtracting it rounds to an integer
+    float j = (x * 0.63661977236758134f + big) - big;
+    float r = ((x - j * 1.5703125f) - j * 4.837512969970703125e-4f) - j * 7.54978995489188216e-8f;
+    int q = (int)j;
+    float r2 = r * r;
+    float sp = r + r * r2 * (-1.6666654611e-1f + r2 * (8.3321608736e-3f + r2 * (-1.9515295891e-4f)));
+    float cp = 1.0f - 0.5f * r2 + r2 * r2 * (4.166664568298827e-2f + r2 * (-1.388731625493765e-3f + r2 * 2.443315711809948e-5f));
+    float ss = (q & 1) ? cp : sp, cc = (q & 1) ? sp : cp;
+    *s = (q & 2) ? -ss : ss;
+    *c = ((q + 1) & 2) ? -cc : cc;
+}
+
+// The bins of every detector (step 2) in the form for one thread: the phasor of each edge once for each detector, in
+// a loop that vectorises, then the bins. scratch holds 2 n_edges floats.
+inline void bins_by_detector(const Tables& t, const Extrinsic& x, const float* edges, float* scratch, float* out) {
+    const int ne = t.n_active, nb = t.n_active - 1, stride = t.n_bins;
+    float* re = scratch;
+    float* im = scratch + ne;
+    for (int d = 0; d < t.n_detectors; d++) {
+        const float dt = (x.t_c + x.response[d].delay) - t.detectors[13 * d + 12];
+#pragma omp simd
+        for (int e = 0; e < ne; e++) {
+            float s, c;
+            sin_cos(edges[2 * e + 1] - (2.0f * PI) * t.edges[4 * e] * dt, &s, &c);
+            re[e] = edges[2 * e] * c;
+            im[e] = edges[2 * e] * s;
+        }
+        const float f_re = x.response[d].f_plus * x.plus * x.inv_distance;
+        const float f_im = -x.response[d].f_cross * x.cos_iota * x.inv_distance;
+        const float f2 = f_re * f_re + f_im * f_im;
+        const float* y = t.bins + 7 * d * stride;
+        float* o = out + 3 * d * stride;
+#pragma omp simd
+        for (int b = 0; b < nb; b++) {
+            const float iw = 1.0f / t.widths[b];
+            const float r0r = 0.5f * (re[b + 1] + re[b]), r0i = 0.5f * (im[b + 1] + im[b]);
+            const float r1r = (re[b + 1] - re[b]) * iw, r1i = (im[b + 1] - im[b]) * iw;
+            const float* yb = y + 7 * b;
+            const float s_re = r0r * yb[0] - r0i * yb[1] + r1r * yb[2] - r1i * yb[3];
+            const float s_im = r0r * yb[1] + r0i * yb[0] + r1r * yb[3] + r1i * yb[2];
+            o[3 * b] = f_re * s_re - f_im * s_im;
+            o[3 * b + 1] = f_re * s_im + f_im * s_re;
+            o[3 * b + 2] = f2 * (yb[4] * (r0r * r0r + r0i * r0i) + 2.0f * yb[5] * (r0r * r1r + r0i * r1i)
+                                 + yb[6] * (r1r * r1r + r1i * r1i));
+        }
+    }
+}
+
+}  // namespace gwsl
+
+namespace gwsl {
+
+// marginalise for a fixed number of nodes N, in the form for one thread: the Cholesky factor of each block in packed
+// storage with the reciprocals of its diagonal, and the three right-hand sides (g, v, w) solved in one pass. The same
+// arithmetic as marginalise.
+template <int N>
+GWSL_HD float marginalise_nodes(const Tables& t, const float* moments) {
+    float z_re = moments[0], z_im = moments[1], h = moments[2];
+    float az = sqrtf(z_re * z_re + z_im * z_im);
+    float log_l0 = log_i0(az) - 0.5f * h;
+    constexpr int P = N * (N + 1) / 2, PER = 3 * N + P;
+    float u_re = z_re / az, u_im = z_im / az;
+    float r = i1_over_i0(az), r_prime = 1.0f - r / az - r * r;
+    float C0 = r / az, C1 = r_prime;
+    float uvv = 0.0f, uvw = 0.0f, uwv = 0.0f, uww = 0.0f, uvg = 0.0f, uwg = 0.0f, gg = 0.0f, log_diag = 0.0f;
+    float sol[MAX_DETECTORS][3][2][N];        // M^-1 (g, v, w) of the amplitude and phase blocks of each detector
+    for (int d = 0; d < t.n_detectors; d++) {
+        const float* m = moments + 3 + d * PER;
+        const float* gram = m + 3 * N;
+        // the right-hand sides of the amplitude (0) and phase (1) blocks
+        float g[N][2], v[N][2], w[N][2];
+        for (int k = 0; k < N; k++) {
+            float a_re = u_re * m[k] + u_im * m[N + k], a_im = u_re * m[N + k] - u_im * m[k];
+            w[k][0] = a_re;
+            v[k][0] = a_im;
+            g[k][0] = r * a_re - m[2 * N + k];
+            w[k][1] = a_im;
+            v[k][1] = -a_re;
+            g[k][1] = r * a_im;
+        }
+        // the two factors together: they share the Gram matrix and differ in the prior on the diagonal
+        float L[P][2], inv[N][2], prod0 = 1.0f, prod1 = 1.0f;   // a block's product stays in range; all would not
+        for (int i = 0, src = 0; i < N; i++)
+            for (int j = i; j < N; j++, src++) L[j * (j + 1) / 2 + i][0] = L[j * (j + 1) / 2 + i][1] = gram[src];
+        const float* inv_s2 = t.inverse_variances + 2 * d * N;
+        for (int k = 0; k < N; k++) {
+            L[k * (k + 1) / 2 + k][0] += inv_s2[k];
+            L[k * (k + 1) / 2 + k][1] += inv_s2[N + k];
+        }
+        for (int j = 0; j < N; j++) {
+            float s0 = L[j * (j + 1) / 2 + j][0], s1 = L[j * (j + 1) / 2 + j][1];
+            for (int k = 0; k < j; k++) {
+                s0 -= L[j * (j + 1) / 2 + k][0] * L[j * (j + 1) / 2 + k][0];
+                s1 -= L[j * (j + 1) / 2 + k][1] * L[j * (j + 1) / 2 + k][1];
+            }
+            if (!(s0 > 0.0f) || !(s1 > 0.0f)) return log_l0;
+            float l0 = sqrtf(s0), l1 = sqrtf(s1);
+            inv[j][0] = 1.0f / l0;
+            inv[j][1] = 1.0f / l1;
+            prod0 *= l0;
+            prod1 *= l1;
+            for (int i = j + 1; i < N; i++) {
+                float a0 = L[i * (i + 1) / 2 + j][0], a1 = L[i * (i + 1) / 2 + j][1];
+                for (int k = 0; k < j; k++) {
+                    a0 -= L[i * (i + 1) / 2 + k][0] * L[j * (j + 1) / 2 + k][0];
+                    a1 -= L[i * (i + 1) / 2 + k][1] * L[j * (j + 1) / 2 + k][1];
+                }
+                L[i * (i + 1) / 2 + j][0] = a0 * inv[j][0];
+                L[i * (i + 1) / 2 + j][1] = a1 * inv[j][1];
+            }
+        }
+        log_diag += logf(prod0) + logf(prod1);
+        float (*xg)[N] = sol[d][0];
+        float (*xv)[N] = sol[d][1];
+        float (*xw)[N] = sol[d][2];
+        for (int i = 0; i < N; i++)
+            for (int b = 0; b < 2; b++) {
+                float a1 = g[i][b], a2 = v[i][b], a3 = w[i][b];
+                for (int k = 0; k < i; k++) {
+                    float lk = L[i * (i + 1) / 2 + k][b];
+                    a1 -= lk * xg[b][k];
+                    a2 -= lk * xv[b][k];
+                    a3 -= lk * xw[b][k];
+                }
+                xg[b][i] = a1 * inv[i][b];
+                xv[b][i] = a2 * inv[i][b];
+                xw[b][i] = a3 * inv[i][b];
+            }
+        for (int i = N - 1; i >= 0; i--)
+            for (int b = 0; b < 2; b++) {
+                float a1 = xg[b][i], a2 = xv[b][i], a3 = xw[b][i];
+                for (int k = i + 1; k < N; k++) {
+                    float lk = L[k * (k + 1) / 2 + i][b];
+                    a1 -= lk * xg[b][k];
+                    a2 -= lk * xv[b][k];
+                    a3 -= lk * xw[b][k];
+                }
+                xg[b][i] = a1 * inv[i][b];
+                xv[b][i] = a2 * inv[i][b];
+                xw[b][i] = a3 * inv[i][b];
+            }
+        for (int b = 0; b < 2; b++)
+            for (int k = 0; k < N; k++) {
+                uvv += v[k][b] * xv[b][k];
+                uvw += v[k][b] * xw[b][k];
+                uwv += w[k][b] * xv[b][k];
+                uww += w[k][b] * xw[b][k];
+                uvg += v[k][b] * xg[b][k];
+                uwg += w[k][b] * xg[b][k];
+                gg += g[k][b] * xg[b][k];
+            }
+    }
+    float K00 = 1.0f - C0 * uvv, K01 = -C0 * uvw, K10 = -C1 * uwv, K11 = 1.0f - C1 * uww;
+    float det_k = K00 * K11 - K01 * K10;
+    float r0 = C0 * uvg, r1 = C1 * uwg;
+    float y0 = (K11 * r0 - K01 * r1) / det_k, y1 = (K00 * r1 - K10 * r0) / det_k;
+    float log_det = t.log_variance_sum + 2.0f * log_diag + logf(fmaxf(det_k, 1e-30f));
+    float g_shift = gg + uvg * y0 + uwg * y1, worst = 0.0f;
+    for (int d = 0; d < t.n_detectors; d++)
+        for (int b = 0; b < 2; b++)
+            for (int k = 0; k < N; k++) {
+                float shift = sol[d][0][b][k] + sol[d][1][b][k] * y0 + sol[d][2][b][k] * y1;
+                worst = fmaxf(worst, fabsf(shift) * t.inverse_sigmas[(2 * d + b) * N + k]);
+            }
+    float out = log_l0 + 0.5f * g_shift - 0.5f * log_det;
+    bool ok = det_k > 0.0f && worst < t.calibration_shift_max && isfinite(out);
+    return ok ? out : log_l0;
+}
+
+}  // namespace gwsl
+
+
+
+namespace gwsl {
+
+// marginalise with the specialised form where there is one
+GWSL_HD float marginalise_fast(const Tables& t, const float* moments) {
+    if (t.n_nodes == 10) return marginalise_nodes<10>(t, moments);
+    return marginalise(t, moments);
+}
+
+}  // namespace gwsl
+
+namespace gwsl {
+
+// The powers of f of every edge, for the fast form (n_edges * N_POWERS floats)
+inline void fill_powers(Tables& t, float* out) {
+    for (int e = 0; e < t.n_edges; e++) edge_powers(t.edges[4 * e], out + N_POWERS * e);
+    t.powers = out;
+}
+
+// Step 1 in the form for one thread: the active edges in a loop that vectorises; the edges above the fiducial's
+// cutoff have no weight in the bins or in the linear-free shift. Returns the sum of the edges' terms of the shift.
+inline float edges_fast(const Tables& t, const Waveform& w, float* out) {
+    const MassPowers m = mass_powers(w.model.bbh);
+    float sum = 0.0f;
+    if (w.tidal) {
+#pragma omp simd reduction(+ : sum)
+        for (int e = 0; e < t.n_active; e++) {
+            float amplitude, phase;
+            nrtidal_fast(w.model, m, t.powers + N_POWERS * e, &amplitude, &phase);
+            out[2 * e] = amplitude * t.inv_scale * t.edges[4 * e + 1];
+            out[2 * e + 1] = phase - t.edges[4 * e + 2];
+            sum += t.edges[4 * e + 3] * out[2 * e + 1];
+        }
+    } else {
+#pragma omp simd reduction(+ : sum)
+        for (int e = 0; e < t.n_active; e++) {
+            float amplitude, phase;
+            phenomd_fast(w.model.bbh, m, t.powers + N_POWERS * e, &amplitude, &phase);
+            out[2 * e] = amplitude * t.inv_scale * t.edges[4 * e + 1];
+            out[2 * e + 1] = phase - t.edges[4 * e + 2];
+            sum += t.edges[4 * e + 3] * out[2 * e + 1];
+        }
+    }
+    return sum;
 }
 
 }  // namespace gwsl

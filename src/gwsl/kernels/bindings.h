@@ -34,6 +34,7 @@ inline Tables tables(const Floats& edges, const Floats& widths, const Floats& bi
     t.inv_scale = inv_scale;
     t.shift_max = shift_max;
     t.calibration_shift_max = calibration_shift_max;
+    finish_tables(t);
     return t;
 }
 

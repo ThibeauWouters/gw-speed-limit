@@ -10,6 +10,7 @@
 #pragma once
 
 #include <math.h>
+#include <string.h>
 
 #ifdef __CUDACC__
 #define GWSL_HD __host__ __device__ __forceinline__
@@ -377,6 +378,109 @@ GWSL_HD void phenomd_amplitude_phase(const PhenomD& w, float f, float* amplitude
     *amplitude = w.amp_0 * powf(Mf, -7.0f / 6.0f) * a;
     float psi = raw_phase(w, f) - (w.t_0 * (Mf - w.Mf_ref) + w.psi_ref);
     *phase = inside ? -psi : -2.0f * PI;
+}
+
+}  // namespace gwsl
+
+namespace gwsl {
+
+// ------------------------------------------------------------------------------------------------ the fast form
+// The waveform at many frequencies, in a loop that vectorises: every power of M f is a power of M, once for the
+// waveform, times the same power of f, once for the frequency (EdgePowers), and every region of the model is computed
+// and the right one selected, with atan and exp as polynomials.
+
+enum { POW_F, POW_LOG_F, POW_F13, POW_FM13, POW_F34, POW_FM76, POW_INV_F, N_POWERS };
+
+GWSL_HD void edge_powers(float f, float* p) {
+    p[POW_F] = f;
+    p[POW_LOG_F] = logf(f);
+    p[POW_F13] = cbrtf(f);
+    p[POW_FM13] = 1.0f / p[POW_F13];
+    p[POW_F34] = powf(f, 0.75f);
+    p[POW_FM76] = powf(f, -7.0f / 6.0f);
+    p[POW_INV_F] = 1.0f / f;
+}
+
+// The powers of the total mass that the fast form needs
+struct MassPowers {
+    float pi_m13, inv_pi_m13, log_pi_m, m13, log_m, m34, mm76, inv_m;
+};
+
+GWSL_HD MassPowers mass_powers(const PhenomD& w) {
+    MassPowers m;
+    m.pi_m13 = cbrtf(PI * w.M_s);
+    m.inv_pi_m13 = 1.0f / m.pi_m13;
+    m.log_pi_m = logf(PI * w.M_s);
+    m.m13 = cbrtf(w.M_s);
+    m.log_m = logf(w.M_s);
+    m.m34 = powf(w.M_s, 0.75f);
+    m.mm76 = powf(w.M_s, -7.0f / 6.0f);
+    m.inv_m = 1.0f / w.M_s;
+    return m;
+}
+
+GWSL_HD float poly_exp(float x) {                     // Cephes expf, for |x| < 87
+    x = fminf(fmaxf(x, -87.0f), 88.0f);
+    const float big = 12582912.0f;
+    float n = (x * 1.44269504088896341f + big) - big;
+    float r = (x - n * 0.693359375f) + n * 2.12194440e-4f;
+    float z = r * r;
+    float y = (((((1.9875691500e-4f * r + 1.3981999507e-3f) * r + 8.3334519073e-3f) * r + 4.1665795894e-2f) * r
+                + 1.6666665459e-1f) * r + 5.0000001201e-1f) * z + r + 1.0f;
+    int e = ((int)n + 127) << 23;
+    float p;
+    memcpy(&p, &e, 4);
+    return y * p;
+}
+
+GWSL_HD float poly_atan(float x) {                    // Cephes atanf, branch-free
+    float ax = fabsf(x);
+    bool big = ax > 2.414213562373095f, mid = ax > 0.4142135623730950f;
+    float xb = -1.0f / fmaxf(ax, 1e-30f), xm = (ax - 1.0f) / (ax + 1.0f);
+    float xr = big ? xb : (mid ? xm : ax);
+    float y0 = big ? 1.5707963267948966f : (mid ? 0.7853981633974483f : 0.0f);
+    float z = xr * xr;
+    float y = (((8.05374449538e-2f * z - 1.38776856032e-1f) * z + 1.99777106478e-1f) * z - 3.33329491539e-1f) * z * xr
+            + xr + y0;
+    return x < 0.0f ? -y : y;
+}
+
+// phenomd_amplitude_phase at the frequency of the powers p, in the fast form
+GWSL_HD void phenomd_fast(const PhenomD& w, const MassPowers& m, const float* p, float* amplitude, float* phase) {
+    const float f = p[POW_F], Mf = w.M_s * f;
+    const float* c = w.c;
+    const float* q = w.phi;
+    // the inspiral phase: v = (pi M f)^(1/3)
+    const float v = m.pi_m13 * p[POW_F13], iv = m.inv_pi_m13 * p[POW_FM13], log_v = (m.log_pi_m + p[POW_LOG_F]) / 3.0f;
+    const float v2 = v * v, iv2 = iv * iv, iv5 = iv2 * iv2 * iv;
+    const float m13 = m.m13 * p[POW_F13], m23 = m13 * m13;
+    const float pref = 3.0f / (128.0f * w.eta);
+    const float tf2 = iv5 + q[PHI2] * iv2 * iv + q[PHI3] * iv2 + q[PHI4] * iv + q[PHI5_LOG] * log_v + q[PHI5]
+                    + q[PHI6_LOG] * log_v * v + q[PHI6] * v + q[PHI7] * v2;
+    const float ph_ins = tf2 * pref - PI / 4.0f
+                       + (c[7] * Mf + 0.75f * c[8] * Mf * m13 + 0.6f * c[9] * Mf * m23 + 0.5f * c[10] * Mf * Mf) / w.eta
+                       + pref * (w.quadrupole[0] * iv + w.quadrupole[1] * v);
+    // the intermediate phase
+    const float iMf = m.inv_m * p[POW_INV_F], i3 = iMf * iMf * iMf;
+    const float ph_int = (c[11] * Mf + c[12] * (m.log_m + p[POW_LOG_F]) - c[13] * i3 / 3.0f) / w.eta + w.beta_1 * Mf + w.beta_0;
+    // the merger-ringdown phase
+    const float Mf_rd = w.f_ringdown * w.M_s, Mf_damp = w.f_damping * w.M_s;
+    const float y = (Mf - c[18] * Mf_rd) / Mf_damp;
+    const float ph_rd = (c[14] * Mf - c[15] * iMf + 4.0f * c[16] * (m.m34 * p[POW_F34]) / 3.0f + c[17] * poly_atan(y)) / w.eta
+                      + w.alpha_0 + w.alpha_1 * Mf;
+    const float raw = f < w.f1 ? ph_ins : (f < w.f2 ? ph_int : ph_rd);
+    const bool inside = f < w.f_cut;
+    *phase = inside ? -(raw - (w.t_0 * (Mf - w.Mf_ref) + w.psi_ref)) : -2.0f * PI;
+    // the amplitude
+    const float m43 = Mf * m13, m53 = Mf * m23, mm2 = Mf * Mf;
+    const float* A = w.A;
+    const float a_ins = 1.0f + A[2] * m23 + A[3] * Mf + A[4] * m43 + A[5] * m53 + A[6] * mm2 + c[0] * mm2 * m13
+                      + c[1] * mm2 * m23 + c[2] * mm2 * Mf;
+    const float a_int = w.delta[0] + Mf * (w.delta[1] + Mf * (w.delta[2] + Mf * (w.delta[3] + Mf * w.delta[4])));
+    const float s = w.f_damping * w.M_s * c[6], u = Mf - Mf_rd;
+    const float a_rd = inside ? poly_exp(-u * c[5] / s) * (s * c[4]) / (u * u + s * s) : 0.0f;
+    const float a = f < w.f3 ? a_ins : (f < w.f4 ? a_int : a_rd);
+    *amplitude = w.amp_0 * m.mm76 * p[POW_FM76] * a;
 }
 
 }  // namespace gwsl

@@ -1,0 +1,171 @@
+// The density of the samplers, ln(L pi V), at a point of the unit cube: the map from the cube to the sampling
+// coordinates and to the physical parameters, and the prior with the Jacobian of that map, as gwsl.coordinates
+// (SamplingCoordinates) and gwsl.prior (Prior, TidalPrior) compute them, for the aligned-spin waveforms.
+//
+// The coordinates of the cube are, in order,
+//   aligned spins, sampled sky:  M_c, ln q, chi_eff, cumchidiff, d_hat, iota, zenith, azimuth, psi, tau
+//   tidal, fixed sky:            M_c, ln q, chi_eff, cumchidiff, lambda_1, lambda_2, d_hat, iota, psi, tau
+// where tau is the arrival time at the first detector (sampled sky) or at the centre of the Earth (fixed sky) before
+// the linear-free shift, which the likelihood gives (likelihood.h).
+#pragma once
+
+#include "likelihood.h"
+
+namespace gwsl {
+
+constexpr int MAX_DIMENSIONS = 10;
+
+struct Chart {
+    int tidal;                                   // 1: tidal prior with a fixed sky
+    int n_dimensions;
+    float lo[MAX_DIMENSIONS], width[MAX_DIMENSIONS];
+    float log_volume;                            // of the box
+    float log_constant;                          // the constant terms of the log prior
+    float a_max;                                 // the largest spin magnitude
+    float M_c[2], q_min, d_L[2], t[2];           // the bounds of the prior (t: t_det or, with a fixed sky, t_c)
+    float t_c[2];                                // the bounds of t_c (sampled sky)
+    float lambda_max;
+    float basis[9];                              // the sky basis of the prior (row-major), the zenith along the baseline
+    float gmst;                                  // the sidereal time of the trigger (the prior's sky)
+    float ra, dec;                               // the fixed sky
+    float vertex[3];                             // of the first detector [m]
+    float weights[MAX_DETECTORS];                // the network weights of d_hat
+};
+
+// The physical parameters of a cube point (before the linear-free shift), and what the density needs besides
+struct ChartPoint {
+    float p[N_PARAMETERS];                       // the parameters of the likelihood, with t_c before the shift
+    float log_prior;                             // the log prior and log Jacobian, without the bounds of the time
+    float tau;                                   // the time coordinate before the shift
+    bool inside;                                 // inside the prior, apart from the bounds of the time
+};
+
+GWSL_HD float log_aligned_spin(float chi, float a_max) {
+    return logf(-logf(fmaxf(fabsf(chi), 1e-30f) / a_max) / (2.0f * a_max));
+}
+
+// sqrt(sum_det w_det |F_+ (1 + cos^2 iota) / 2 - i F_x cos iota|^2), at the prior's sidereal time
+GWSL_HD float network_response(const Chart& c, const Tables& t, float ra, float dec, float psi, float iota) {
+    float ci = cosf(iota), plus = 0.5f * (1.0f + ci * ci), r2 = 0.0f;
+    for (int d = 0; d < t.n_detectors; d++) {
+        Response r = response(t, d, ra, dec, psi, c.gmst);
+        r2 += c.weights[d] * ((r.f_plus * plus) * (r.f_plus * plus) + (r.f_cross * ci) * (r.f_cross * ci));
+    }
+    return sqrtf(r2);
+}
+
+GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) {
+    ChartPoint out;
+    float x[MAX_DIMENSIONS];
+    for (int i = 0; i < c.n_dimensions; i++) x[i] = c.lo[i] + c.width[i] * u[i];
+    float M_c = x[0], lnq = x[1], chi_eff = x[2], cum = x[3];
+    int k = 4;
+    float lambda_1 = 0.0f, lambda_2 = 0.0f;
+    if (c.tidal) {
+        lambda_1 = x[k++];
+        lambda_2 = x[k++];
+    }
+    float d_hat = x[k++], iota = x[k++];
+    float zenith = 0.0f, azimuth = 0.0f;
+    if (!c.tidal) {
+        zenith = x[k++];
+        azimuth = x[k++];
+    }
+    float psi = x[k++], tau = x[k++];
+
+    // the spins along the line of constant chi_eff
+    float q = expf(lnq), a = c.a_max;
+    float lo = fmaxf(-a, ((1.0f + q) * chi_eff - a) / q), hi = fminf(a, ((1.0f + q) * chi_eff + a) / q);
+    float chi_2 = lo + cum * (hi - lo), chi_1 = (1.0f + q) * chi_eff - q * chi_2;
+    // the sky
+    float ra = c.ra, dec = c.dec;
+    float n[3] = {0.0f, 0.0f, 0.0f};
+    if (!c.tidal) {
+        float sz = sinf(zenith), k3[3] = {sz * cosf(azimuth), sz * sinf(azimuth), cosf(zenith)};
+        for (int i = 0; i < 3; i++) n[i] = c.basis[3 * i] * k3[0] + c.basis[3 * i + 1] * k3[1] + c.basis[3 * i + 2] * k3[2];
+        ra = fmodf(atan2f(n[1], n[0]) + c.gmst, 2.0f * PI);
+        if (ra < 0.0f) ra += 2.0f * PI;
+        dec = asinf(fminf(fmaxf(n[2], -1.0f), 1.0f));
+    }
+    float scale = powf(M_c, 5.0f / 6.0f) * network_response(c, t, ra, dec, psi, iota);
+    float d_L = d_hat * scale;
+
+    out.p[M_C] = M_c;
+    out.p[Q] = q;
+    out.p[CHI_1] = chi_1;
+    out.p[CHI_2] = chi_2;
+    out.p[LAMBDA_1] = lambda_1;
+    out.p[LAMBDA_2] = lambda_2;
+    out.p[D_L] = d_L;
+    out.p[IOTA] = iota;
+    out.p[RA] = ra;
+    out.p[DEC] = dec;
+    out.p[PSI] = psi;
+    out.tau = tau;
+    // t_c from the time coordinate: the arrival at the first detector less its delay (sampled sky), or itself
+    out.p[T_C] = c.tidal ? tau : tau + (n[0] * c.vertex[0] + n[1] * c.vertex[1] + n[2] * c.vertex[2]) / SPEED_OF_LIGHT;
+
+    bool inside = (lnq < 0.0f) & (d_hat > 0.0f) & (cum > 0.0f) & (cum < 1.0f);
+    inside &= (M_c > c.M_c[0]) & (M_c < c.M_c[1]) & (q > c.q_min) & (q < 1.0f) & (fabsf(chi_1) < a) & (fabsf(chi_2) < a);
+    inside &= (d_L > c.d_L[0]) & (d_L < c.d_L[1]) & (iota > 0.0f) & (iota < PI) & (psi > 0.0f) & (psi < PI);
+    if (c.tidal) inside &= (lambda_1 > 0.0f) & (lambda_1 < c.lambda_max) & (lambda_2 > 0.0f) & (lambda_2 < c.lambda_max);
+    else inside &= (zenith > 0.0f) & (zenith < PI) & (azimuth > 0.0f) & (azimuth < 2.0f * PI);
+    out.inside = inside;
+
+    float lp = logf(M_c) + 0.4f * log1pf(q) - 1.2f * lnq + log_aligned_spin(chi_1, a) + log_aligned_spin(chi_2, a)
+             + 2.0f * logf(d_L) + logf(sinf(iota)) + c.log_constant;
+    if (!c.tidal) lp += logf(sinf(zenith));
+    // the Jacobian of the map from the sampling coordinates
+    lp += lnq + logf((1.0f + q) * (hi - lo)) + logf(scale);
+    out.log_prior = lp;
+    return out;
+}
+
+// Whether the time is inside the prior, once the shift is known
+GWSL_HD bool time_inside(const Chart& c, const ChartPoint& x, float shift) {
+    float t = x.tau + shift;
+    bool ok = (t > c.t[0]) & (t < c.t[1]);
+    if (!c.tidal) {
+        float t_c = x.p[T_C] + shift;
+        ok &= (t_c > c.t_c[0]) & (t_c < c.t_c[1]);
+    }
+    return ok;
+}
+
+}  // namespace gwsl
+
+namespace gwsl {
+
+// The chart from a flat array (the layout of gwsl.kernels.chart_array)
+GWSL_HD Chart chart_from(const float* a) {
+    Chart c;
+    int k = 0;
+    c.tidal = (int)a[k++];
+    c.n_dimensions = (int)a[k++];
+    for (int i = 0; i < MAX_DIMENSIONS; i++) c.lo[i] = a[k++];
+    for (int i = 0; i < MAX_DIMENSIONS; i++) c.width[i] = a[k++];
+    c.log_volume = a[k++];
+    c.log_constant = a[k++];
+    c.a_max = a[k++];
+    c.M_c[0] = a[k++];
+    c.M_c[1] = a[k++];
+    c.q_min = a[k++];
+    c.d_L[0] = a[k++];
+    c.d_L[1] = a[k++];
+    c.t[0] = a[k++];
+    c.t[1] = a[k++];
+    c.t_c[0] = a[k++];
+    c.t_c[1] = a[k++];
+    c.lambda_max = a[k++];
+    for (int i = 0; i < 9; i++) c.basis[i] = a[k++];
+    c.gmst = a[k++];
+    c.ra = a[k++];
+    c.dec = a[k++];
+    for (int i = 0; i < 3; i++) c.vertex[i] = a[k++];
+    for (int i = 0; i < MAX_DETECTORS; i++) c.weights[i] = a[k++];
+    return c;
+}
+
+constexpr int CHART_SIZE = 2 + 2 * MAX_DIMENSIONS + 13 + 9 + 3 + 3 + MAX_DETECTORS;   // 53
+
+}  // namespace gwsl

@@ -243,7 +243,11 @@ def _sample(likelihood, prior, seed, log, settings, de, single_loop=False, doubl
         return nested_sampling(likelihood, prior, seed=seed, log=log, **settings)
     settings = dict(settings)
     box = prior.box(settings.pop("d_hat_max"))
-    sampler = latent_nested_sampling if settings.pop("sampler", None) == "latent" else de_nested_sampling
+    kind = settings.pop("sampler", None)
+    if kind == "compiled":
+        from .kernels import de_nested_sampling as compiled
+        return compiled(likelihood, prior, box, seed=seed, **settings)
+    sampler = latent_nested_sampling if kind == "latent" else de_nested_sampling
     return sampler(likelihood, prior, box, seed=seed, log=None, dtype=jnp.float32 if single_loop else jnp.float64,
                    double_density=double_density, **settings)
 
@@ -484,6 +488,20 @@ def rung11(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=prin
     return rung10(event, log_likelihood, prior, waveform, seed, log, n_refit, **{"adapt": ADAPT, **settings})
 
 
+def rung12(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT_TOP, **settings):
+    """The twelfth rung: the ninth rung with the whole loop of each stage compiled for the device (``gwsl.kernels``):
+    the density (the chart, the prior and the likelihood) and the sampler, one call of the kernel a stage."""
+    from . import kernels
+
+    if waveform not in kernels.WAVEFORMS:
+        raise NotImplementedError(f"the twelfth rung is not built for {waveform} yet")
+    result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit,
+                                {"sampler": "compiled", **settings}, relbin=kernels.binned_likelihood, coordinates=True,
+                                de=True, single_loop=True, calibration=True, single_search=True, pilot=PILOT)
+    return result, extra
+
+
 RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4, "rung5": rung5, "rung6": rung6,
-         "rung7": rung7, "rung8": rung8, "rung9": rung9, "rung10": rung10, "rung11": rung11}
+         "rung7": rung7, "rung8": rung8, "rung9": rung9, "rung10": rung10, "rung11": rung11,
+         "rung12": rung12}
 TOP = "rung7"
