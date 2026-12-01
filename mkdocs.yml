@@ -40,6 +40,7 @@ nav:
   - "Rung 6: the sampler in single precision": rung6.md
   - "Rung 7: the calibration uncertainty": rung7.md
   - "Rung 8: compiled kernels": rung8.md
+  - "Rung 9: the work around the sampler": rung9.md
   - Injections and the P-P test: injections.md
   - IMRPhenomXPHM: xphm.md
   - IMRPhenomXPHM-SpinTaylor: xphm_st.md

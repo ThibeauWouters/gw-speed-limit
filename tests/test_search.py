@@ -39,3 +39,19 @@ def test_filtering_in_batches_gives_the_same_result_and_f_max_cuts_the_band():
     low = [np.asarray(x) for x in matched_filter(fd, ["H1", "L1"], 2.0, 20.0, f_max=300.0)(*bank)]
     assert np.allclose(whole[0], batched[0], rtol=1e-12) and np.array_equal(whole[1], batched[1])
     assert 0.5 * whole[0][40].sum() < low[0][40].sum() < whole[0][40].sum()       # the signal is loudest below 300 Hz
+
+
+def test_the_single_precision_filter_finds_the_same_template_and_times_with_noise():
+    rng = np.random.default_rng(3)
+    df, f = 0.25, np.arange(80, 3585) * 0.25
+    bank = template_bank((21.4, 42.0))
+    h, _ = phenomd(f, bank[0][40], 0.5, 0.15, 0.15, 1.0, 0.0, 20.0)
+    psd = 1e-46 * (1 + (50 / f) ** 4 + (f / 300) ** 2)
+    data = {det: 2e-3 * np.asarray(h) * np.exp(-2j * np.pi * f * t) + np.sqrt(psd / (4 * df))
+            * (rng.normal(size=len(f)) + 1j * rng.normal(size=len(f))) for det, t in (("H1", 2.03), ("L1", 2.04))}
+    fd = FrequencyData(f, df, data, {"H1": psd, "L1": psd}, 0.0)
+    double = [np.asarray(x) for x in matched_filter(fd, ["H1", "L1"], 2.0, 20.0)(*bank)]
+    single = [np.asarray(x) for x in matched_filter(fd, ["H1", "L1"], 2.0, 20.0, single=True)(*bank)]
+    j = np.argmax(double[0].sum(axis=1))
+    assert np.argmax(single[0].sum(axis=1)) == j and np.array_equal(single[1][j], double[1][j])
+    assert np.allclose(single[0], double[0], rtol=1e-3)
