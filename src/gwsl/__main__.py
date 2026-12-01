@@ -4,6 +4,7 @@
     gwsl cards results                                  write the cards of a folder of results
     gwsl publish results --repo-id <namespace>/<name>   add the runs to a dataset on Hugging Face, remaking their cards
     gwsl pp GW150914 --n 100 --out results              draw a set of injections, analyse them and score the P-P test
+    gwsl catalogue --class BBH --out results            analyse every event of a class in one process (resumable)
 """
 import argparse
 import shlex
@@ -46,7 +47,28 @@ def main(argv=None):
     pp.add_argument("--out", default="results", help="folder for the results (default ./results)")
     pp.add_argument("--only", nargs="+", type=int, help="analyse only these injections of the set (e.g. 0 1 2)")
     pp.add_argument("--score-only", action="store_true", help="only score the injections analysed so far")
+    catalogue = commands.add_parser("catalogue", help="analyse every event of a class of the dataset in one process, "
+                                    "skipping those already saved (see gwsl.catalogue)")
+    catalogue.add_argument("--class", dest="kind", default="BBH", choices=["BBH", "NSBH", "BNS"],
+                           help="the class of the events (default BBH)")
+    catalogue.add_argument("--events", nargs="+", help="only these events of the class")
+    catalogue.add_argument("--rung", choices=[k.removeprefix("rung") for k in RUNGS], default=TOP.removeprefix("rung"))
+    catalogue.add_argument("--waveform", choices=["IMRPhenomD", "IMRPhenomD_NRTidalv2", "IMRPhenomXPHM",
+                                                  "IMRPhenomXPHM-SpinTaylor"],
+                           help="the waveform model (default: that of the class of each event)")
+    catalogue.add_argument("--seed", type=int, default=1, help="the random seed of every run (default 1)")
+    catalogue.add_argument("--out", default="results", help="folder for the results (default ./results)")
+    catalogue.add_argument("--revision", default=REVISION, help=f"revision of the dataset (default {REVISION})")
     args = parser.parse_args(argv)
+    if args.command == "catalogue":
+        from .catalogue import run_catalogue
+
+        record = run_catalogue(args.out, args.kind, args.waveform, f"rung{args.rung}", args.seed, args.events,
+                               args.revision, log=lambda m: print(m, flush=True))
+        p = record["processes"][-1]
+        print(f"{len(p['events'])} events in this process: start-up {p['time_startup']:.1f} s, "
+              f"{p['time_process']:.1f} s in total -> {Path(args.out) / 'catalogue.json'}", flush=True)
+        return
     if args.command == "pp":
         _pp(args)
         return
