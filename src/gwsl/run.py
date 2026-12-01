@@ -99,32 +99,46 @@ def setup(event, revision=REVISION, waveform=None):
         return (event, waveform, *_precessing(event, waveform))
     log_likelihood = phase_marginalised_likelihood(frequency_domain(event), event.detectors, s["trigger_time"], s["f_ref"],
                                                    waveform)
+    return event, waveform, log_likelihood, prior_of(event, waveform)
+
+
+def prior_of(event, waveform):
+    """The prior of an event (a ``gwsl.data.Event``) for a waveform model: that of the LVK analysis of the event, or
+    the published one (``gwsl.prior.PUBLISHED``) where the dataset does not hold it."""
+    s = event.settings
+    if waveform.startswith("IMRPhenomXPHM"):
+        return PrecessingPrior(lvk_bounds(event.priors, s["trigger_time"]), event.detectors,
+                               sidereal_time(s["trigger_time"]))
     if waveform == "IMRPhenomD":
-        prior = Prior(lvk_bounds(event.priors, s["trigger_time"]), event.detectors, sidereal_time(s["trigger_time"]))
-    elif event.priors:
+        return Prior(lvk_bounds(event.priors, s["trigger_time"]), event.detectors, sidereal_time(s["trigger_time"]))
+    if event.priors:
         raise NotImplementedError("the LVK priors of binary neutron stars are not read yet")
-    else:
-        prior = TidalPrior(**PUBLISHED[event.info.get("gwosc_name", event.name)])
-    return event, waveform, log_likelihood, prior
+    return TidalPrior(**PUBLISHED[event.info.get("gwosc_name", event.name)])
 
 
 def _precessing(event, waveform):
     """The likelihood and prior of IMRPhenomXPHM or IMRPhenomXPHM-SpinTaylor; for the latter, the static settings of
     the waveform are sized for the prior of the event."""
     from .likelihood import precessing_likelihood
-    from .xphm_st import settings
 
     s = event.settings
-    bounds = lvk_bounds(event.priors, s["trigger_time"])
     fd = frequency_domain(event)
-    prior = PrecessingPrior(bounds, event.detectors, sidereal_time(s["trigger_time"]))
+    prior = prior_of(event, waveform)
     if waveform == "IMRPhenomXPHM":
         return precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"]), prior
+    f_min = waveform_f_min(event, fd)
+    static = spintaylor_settings(prior.bounds, f_min, s["f_ref"], fd.df, float(fd.f[-1]))
+    return precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], waveform, static, f_min=f_min), prior
+
+
+def spintaylor_settings(bounds, f_min, f_ref, delta_f, f_max):
+    """The static settings of IMRPhenomXPHM-SpinTaylor (``gwsl.xphm_st.settings``) for a prior with these ranges (a
+    ``gwsl.prior.Bounds``), with a margin below its smallest total mass and symmetric mass ratio."""
+    from .xphm_st import settings
+
     total_mass = sum(component_masses(bounds.M_c[0], 1.0))                  # the smallest total mass of the prior
     eta = bounds.q_min / (1 + bounds.q_min) ** 2
-    f_min = waveform_f_min(event, fd)
-    static = settings(f_min, s["f_ref"], fd.df, float(fd.f[-1]), 0.99 * total_mass, 0.99 * eta)
-    return precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], waveform, static, f_min=f_min), prior
+    return settings(f_min, f_ref, delta_f, f_max, 0.99 * total_mass, 0.99 * eta)
 
 
 def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None, **settings):
