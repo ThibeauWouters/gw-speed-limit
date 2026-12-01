@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from .data import REVISION
-from .run import analyse, save
+from .run import Stream, analyse, save
 from .rungs import RUNGS, TOP
 
 
@@ -59,16 +59,22 @@ def main(argv=None):
         else:
             print(c.publish(args.root, args.repo_id, message=args.message, log=log), flush=True)
         return
+    stream = Stream()                   # the events run in this process, reusing what the first compiled
     for event in args.events:
         for seed in args.seeds:
+            clock = stream.event()
             sampler = {k: getattr(args, k) for k in ("n_live", "n_delete", "n_inner_per_dim", "n_steps")
                        if getattr(args, k)}
             result, info = analyse(event, seed, f"rung{args.rung}", args.revision, log=lambda m: print(m, flush=True),
                                    waveform=args.waveform, **sampler)
             info["command"] = shlex.join(["gwsl", *(sys.argv[1:] if argv is None else argv)])
-            path = save(result, info, args.out)
+            path = save(result, info, args.out, clock=clock)
             print(f"{info['event']} seed {seed}: ln Z = {result.log_evidence:.2f} +/- {result.log_evidence_error:.2f}, "
-                  f"{result.n_iterations} iterations, {info['time_total']:.0f} s in total -> {path}", flush=True)
+                  f"{result.n_iterations} iterations, {info['time_total']:.2f} s analysis, {info['time_wall']:.2f} s "
+                  f"wall, {info['n_jax_compiles']} compilations -> {path}", flush=True)
+    summary = stream.summary()
+    print(f"{len(summary['events'])} runs: start-up {summary['time_startup']:.1f} s, "
+          f"{summary['time_process']:.1f} s in total", flush=True)
 
 
 def _pp(args):

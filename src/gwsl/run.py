@@ -13,6 +13,7 @@ import subprocess
 import time
 from dataclasses import asdict
 from datetime import UTC, datetime
+from functools import lru_cache
 from importlib import metadata
 from pathlib import Path
 
@@ -144,9 +145,11 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None
     return result, info
 
 
+@lru_cache
 def environment():
     """The version and git commit of the code, the versions of Python and of the packages it depends on, the sha256 of
-    ``uv.lock`` in a checkout, and ``XLA_FLAGS``, which can change both the speed and the results of a run."""
+    ``uv.lock`` in a checkout, and ``XLA_FLAGS``, which can change both the speed and the results of a run (found once
+    in a process)."""
     packages = {}
     for name in PACKAGES:
         try:
@@ -159,8 +162,9 @@ def environment():
             "xla_flags": os.environ.get("XLA_FLAGS")}
 
 
+@lru_cache
 def hardware():
-    """The hardware the analysis runs on.
+    """The hardware the analysis runs on (found once in a process).
 
     Returns:
         A dictionary with the platform (``cpu`` or ``gpu``), the name of the chip (e.g. ``NVIDIA RTX 4500 Ada
@@ -182,19 +186,88 @@ def hardware():
             "driver": None if device.platform == "cpu" else _gpu_driver()}
 
 
+# The compilations of JAX in this process, for the record of each event: their number and the time of tracing,
+# lowering and compiling them
+_COMPILES = {"n": 0, "time": 0.0}
+_COMPILE_EVENTS = ("/jax/core/compile/jaxpr_trace_duration", "/jax/core/compile/jaxpr_to_mlir_module_duration",
+                   "/jax/core/compile/backend_compile_duration")
+
+
+def _count_compiles(event, duration, **_):
+    if event in _COMPILE_EVENTS:
+        _COMPILES["time"] += duration
+        _COMPILES["n"] += event == _COMPILE_EVENTS[-1]
+
+
+jax.monitoring.register_event_duration_secs_listener(_count_compiles)
+
+
+def _process_age():
+    """The time since this process started [s], from /proc on Linux (None elsewhere)."""
+    try:
+        start = int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]) / os.sysconf("SC_CLK_TCK")
+        boot = next(float(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime"))
+    except (OSError, ValueError, StopIteration):
+        return None
+    return time.time() - boot - start
+
+
+class Stream:
+    """The times of a process that analyses many events one after the other, with the compiled functions of the
+    first reused by the others.
+
+    ``event()`` starts the clock of an event (before its data are loaded or simulated), and is passed to ``save``,
+    which records in the event's ``result.json`` its wall time to the files saved (``time_wall``) and the time it spent
+    tracing and compiling JAX functions (``time_jax_compile``, ``n_jax_compiles``), next to the time of the analysis
+    itself (``time_total``). ``summary()`` gives the start-up of the process (from its start to that of the first
+    event, mostly imports), its total wall time and the record of each event.
+    """
+
+    def __init__(self):
+        self.t_start = time.perf_counter()
+        age = _process_age()
+        self.time_before = 0.0 if age is None else age            # from the start of the process to this object
+        self.events = []
+
+    def event(self):
+        return _EventClock(self)
+
+    def summary(self):
+        first = self.events[0]["start"] if self.events else 0.0
+        return {"time_startup": self.time_before + first, "time_process": self.time_before + time.perf_counter()
+                - self.t_start, "compiles": dict(_COMPILES), "events": self.events}
+
+
+class _EventClock:
+    def __init__(self, stream):
+        self.stream, self.t0, self.compiles = stream, time.perf_counter(), dict(_COMPILES)
+
+    def record(self):
+        return {"time_wall": time.perf_counter() - self.t0, "time_jax_compile": _COMPILES["time"] - self.compiles["time"],
+                "n_jax_compiles": _COMPILES["n"] - self.compiles["n"]}
+
+    def done(self, info):
+        """Add the record of the event, with what ``info`` says of it, to the stream."""
+        keys = ("time_total", "time_wall", "time_jax_compile", "n_jax_compiles")
+        self.stream.events.append({"event": info["event"], "start": self.t0 - self.stream.t_start,
+                                   **{k: info[k] for k in keys}})
+
+
 def folder(out, event, seed, waveform=WAVEFORM, rung=TOP, label=None):
     """The folder of one run: ``<out>/<event>/<waveform>/<rung>/<hardware label>/seed<seed>``."""
     return Path(out) / event / waveform / rung / (label or hardware()["label"]) / f"seed{seed}"
 
 
-def save(result, info, out, path=None):
+def save(result, info, out, path=None, clock=None):
     """Write the result of a run to its folder under ``out`` (see ``folder``), or to ``path`` if given, and return the
     folder.
 
     ``result.json`` holds the evidence, the number of iterations, the effective sample size, the times, the settings
     of the sampler and ``info``. ``samples.npz`` holds the samples (one array per parameter, in the sampled
     coordinates and in the physical parameters), their posterior weights, their log likelihoods and their log prior
-    densities.
+    densities. With ``clock`` (from ``Stream.event``), ``result.json`` also holds the wall time of the event to its
+    files saved and the compilation it paid (see ``Stream``).
     """
     if path is None:
         path = folder(out, info["event"], result.settings["seed"], info["waveform"], info["rung"],
@@ -203,9 +276,14 @@ def save(result, info, out, path=None):
     summary = {**info, "log_evidence": result.log_evidence, "log_evidence_error": result.log_evidence_error,
                "n_iterations": result.n_iterations, "n_samples": len(result.weights), "ess": float(result.ess),
                "time_sampling": result.time_sampling, "time_compile": result.time_compile, "settings": result.settings}
-    (path / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
     extra = {k: getattr(result, k) for k in ("log_likelihood", "log_prior") if getattr(result, k) is not None}
     np.savez(path / "samples.npz", weights=result.weights, **extra, **result.samples)
+    if clock is not None:
+        times = clock.record()
+        info.update(times)
+        summary.update(times)
+        clock.done(info)
+    (path / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
     return path
 
 

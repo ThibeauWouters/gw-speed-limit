@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from .injections import SEED, SNR_MIN, draw_set, rebuild
-from .run import WAVEFORM, analyse, folder, get_event, save
+from .run import WAVEFORM, Stream, analyse, folder, get_event, save
 
 PARAMETERS = ["M_c", "q", "chi_1", "chi_2", "d_L", "iota", "ra", "dec", "psi", "t_c"]
 P_MIN = 0.01           # the smallest combined p-value with which the test is passed
@@ -46,21 +46,29 @@ def run_set(event, out, rung, only=None, log=print, **settings):
     """Analyse the injections of a set (all of them, or those numbered in ``only``) and save each run.
 
     Each injection is analysed with seed 1, as the event would be, and its record (the draw, its parameters and its
-    signal-to-noise ratios) is saved with the run.
+    signal-to-noise ratios) is saved with the run. The injections run one after the other in this process, which
+    compiles its functions for the first and reuses them for the others; the times of the process and of each
+    injection (see ``gwsl.run.Stream``) are written to ``stream.json`` next to the runs, and returned.
     """
+    stream = Stream()
     event, _ = get_event(event)
     path = Path(out) / event.name / WAVEFORM / "injections.json"
     injections = json.loads(path.read_text())["injections"]
     for i, record in enumerate(injections):
         if only is not None and i not in only:
             continue
+        clock = stream.event()
         result, info = analyse(rebuild(event, record), seed=1, rung=rung, log=None, **settings)
         info["injection"] = {"number": i, "set": str(path), **record}
         target = folder(out, event.name, 1, WAVEFORM, rung, info["hardware"]["label"]).with_name(f"inj{i:03d}")
-        save(result, info, out, target)
+        save(result, info, out, target, clock=clock)
         if log is not None:
             log(f"injection {i}: ln Z {result.log_evidence:.2f}, search SNR {record['snr_search']:.1f}, "
-                f"{info['time_total']:.0f} s")
+                f"{info['time_total']:.2f} s analysis, {info['time_wall']:.2f} s wall, "
+                f"{info['n_jax_compiles']} compilations")
+    if stream.events:            # the times of the process, next to the runs
+        (target.parent / "stream.json").write_text(json.dumps(stream.summary(), indent=1) + "\n")
+    return stream.summary()
 
 
 def credible_level(x, w, truth):
