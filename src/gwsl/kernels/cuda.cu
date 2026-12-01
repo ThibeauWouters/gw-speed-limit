@@ -245,6 +245,26 @@ static void launch_walkers(cudaStream_t stream, const Chart& c, const Tables& t,
     staged_walkers<NW, C, E><<<(a.K + NW - 1) / NW, 32 * G::WARPS, bytes, stream>>>(c, t, s, a);
 }
 
+// The launch of the walkers' kernel as a node of a graph; args holds pointers to c, t, s and a
+template <class G, int NW, int C, int E>
+static cudaKernelNodeParams walker_node(const StageTables& s, int K, void** args) {
+    cudaKernelNodeParams p = {};
+    p.func = (void*)staged_walkers<NW, C, E>;
+    p.gridDim = dim3((K + NW - 1) / NW);
+    p.blockDim = dim3(32 * G::WARPS);
+    p.sharedMemBytes = (unsigned)group_bytes<G>(s);
+    p.kernelParams = args;
+    cudaFuncSetAttribute(staged_walkers<NW, C, E>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)p.sharedMemBytes);
+    return p;
+}
+
+static cudaKernelNodeParams walkers_node(int group, const StageTables& s, int K, void** args) {
+    if (group == GROUP_WIDE) return walker_node<WideGroup, 9, 3, 14>(s, K, args);
+    if (group == GROUP_TREE) return walker_node<TreeGroup, 5, 3, 15>(s, K, args);
+    if (group == GROUP_SINGLE) return walker_node<SingleGroup, 5, 1, 5>(s, K, args);
+    return walker_node<SmallGroup, 3, 1, 3>(s, K, args);
+}
+
 static void walkers(int group, cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s,
                     const WalkerArgs& a) {
     if (group == GROUP_WIDE) launch_walkers<WideGroup, 9, 3, 14>(stream, c, t, s, a);
@@ -343,6 +363,49 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
     auto memory = take((size_t)K * workspace_size(t)), out_u = take((size_t)K * d), out_l = take(K);
     if (!starts || !start_l || !donors || !start || !memory || !out_u || !out_l)
         return ffi::Error::Internal("could not allocate the stage's memory");
+    if (group >= 0 && K <= BOOK_THREADS && sizeof(float) * N <= 48 * 1024 && !getenv("GWSL_HOST_LOOP")) {
+        // the iterations on the device (staged.cuh: iteration_loop): no copies to the host
+        auto u_live = take((size_t)N * d), l_live = take(N), su = take((size_t)N * d), sl = take(N);
+        auto state = scratch.Allocate(sizeof(StageState), sizeof(double));
+        if (!u_live || !l_live || !su || !sl || !state) return ffi::Error::Internal("could not allocate the stage's memory");
+        StageBuffers b{N, K, d, H, max_iter, (double)dlogz, seed, static_cast<float*>(*u_live),
+                       static_cast<float*>(*l_live), static_cast<float*>(*su), static_cast<float*>(*sl),
+                       static_cast<float*>(*starts), static_cast<float*>(*start_l), static_cast<float*>(*donors),
+                       static_cast<int*>(*start), dead_u->typed_data(), dead_l->typed_data(),
+                       static_cast<StageState*>(*state)};
+        cudaMemcpyAsync(b.u, u0.typed_data(), sizeof(float) * N * d, cudaMemcpyDeviceToDevice, stream);
+        cudaMemcpyAsync(b.l, l0.typed_data(), sizeof(float) * N, cudaMemcpyDeviceToDevice, stream);
+        start_stage<<<1, 1, 0, stream>>>(b.state, log_x0.typed_data());
+        WalkerArgs a{K, d, n_steps, H, 0, 0.0f, seed, b.state, b.starts, b.start_l, b.donors, b.start, b.u, b.l};
+        void* args[] = {&c, &t, &stage, &a};
+#ifdef GWSL_PROFILE
+        cudaEvent_t begin, end;
+        cudaEventCreate(&begin);
+        cudaEventCreate(&end);
+        cudaEventRecord(begin, stream);
+        unsigned long long zeros[16] = {0};
+        cudaMemcpyToSymbol(stage_cycles, zeros, sizeof(unsigned long long) * 4);
+#endif
+        if (!iteration_loop(stream, b, walkers_node(group, stage, K, args)))
+            return ffi::Error::Internal("could not run the stage's graph");
+        cudaMemcpyAsync(live_u->typed_data(), b.su, sizeof(float) * N * d, cudaMemcpyDeviceToDevice, stream);
+        cudaMemcpyAsync(live_l->typed_data(), b.sl, sizeof(float) * N, cudaMemcpyDeviceToDevice, stream);
+        cudaMemcpyAsync(iterations->typed_data(), &b.state->iteration, sizeof(int), cudaMemcpyDeviceToDevice, stream);
+#ifdef GWSL_PROFILE
+        cudaEventRecord(end, stream);
+        cudaEventSynchronize(end);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, begin, end);
+        unsigned long long cycles[4];
+        cudaMemcpyFromSymbol(cycles, stage_cycles, sizeof(cycles));
+        fprintf(stderr, "staged (group %d, first group): scalar %llu edges %llu solve %llu cycles in %llu rounds\n",
+                group, cycles[0], cycles[1], cycles[2], cycles[3]);
+        fprintf(stderr, "stage: the graph of the iterations in %.1f ms\n", ms);
+#endif
+        cudaError_t status = cudaGetLastError();
+        if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+        return ffi::Error::Success();
+    }
     std::vector<float> dead_u_host((size_t)max_iter * K * d), dead_l_host((size_t)max_iter * K), lu(N * d), ll(N);
 #ifdef GWSL_PROFILE
     cudaEvent_t before, after;
@@ -360,7 +423,7 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
         cudaEventRecord(before, stream);
 #endif
         if (group >= 0) {
-            WalkerArgs a{K, d, n_steps, it.n_pairs, it.index, it.lstar, seed, static_cast<float*>(*starts),
+            WalkerArgs a{K, d, n_steps, it.n_pairs, it.index, it.lstar, seed, nullptr, static_cast<float*>(*starts),
                          static_cast<float*>(*start_l), static_cast<float*>(*donors), static_cast<int*>(*start),
                          static_cast<float*>(*out_u), static_cast<float*>(*out_l)};
             walkers(group, stream, c, t, stage, a);
