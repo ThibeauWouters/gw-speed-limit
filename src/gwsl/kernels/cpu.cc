@@ -4,6 +4,7 @@
 
 #include "bindings.h"
 #include "density.h"
+#include "latent.h"
 #include "stage.h"
 
 #include <algorithm>
@@ -140,6 +141,57 @@ static ffi::Error de_stage_cpu(Floats u0, Floats l0, Floats log_x0, ffi::Buffer<
     return ffi::Error::Success();
 }
 
+
+// One stage of the sampler of gwsl.latent (latent.h)
+static ffi::Error latent_stage_cpu(Floats u0, Floats l0, Floats log_x0, ffi::Buffer<ffi::U32> seed_words, Floats chart,
+                                   Floats mirrors, Floats edges, Floats widths, Floats bins, Floats detectors,
+                                   Floats basis, Floats variances, Floats qnm_ringdown, Floats qnm_damping, float f_ref,
+                                   float df, float gmst, float inv_scale, float shift_max, float calibration_shift_max,
+                                   int32_t waveform, int32_t n_delete, int32_t n_candidates, int32_t n_modes,
+                                   int32_t n_blocks, int32_t max_iter, int32_t mode_mask, int32_t adapt, float width,
+                                   float rscale, float dlogz, float initial_blocks, float min_blocks, float target,
+                                   float smooth, float factor, std::string_view head, std::string_view block,
+                                   ffi::ResultBuffer<ffi::S32> iterations, ffi::ResultBuffer<ffi::F32> live_u,
+                                   ffi::ResultBuffer<ffi::F32> live_l, ffi::ResultBuffer<ffi::F32> dead_u,
+                                   ffi::ResultBuffer<ffi::F32> dead_l) {
+    Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
+                      inv_scale, shift_max, calibration_shift_max, waveform);
+    Chart c = chart_from(chart.typed_data());
+    const int N = (int)u0.dimensions()[0], d = (int)u0.dimensions()[1];
+    if (d != c.n_dimensions) return ffi::Error::InvalidArgument("bad sizes");
+    const uint64_t seed = ((uint64_t)seed_words.typed_data()[0] << 32) | seed_words.typed_data()[1];
+    LatentSettings s{N, n_delete, n_candidates, n_modes, max_iter, std::string(head), std::string(block), n_blocks,
+                     width, rscale, dlogz, (uint32_t)mode_mask, adapt != 0, initial_blocks, min_blocks, target, smooth,
+                     factor};
+    std::vector<double> planes(mirrors.typed_data(), mirrors.typed_data() + mirrors.element_count());
+    CpuTables fast(t);
+    const int threads = omp_get_max_threads();
+    std::vector<ThreadState*> states(threads);
+    for (int i = 0; i < threads; i++) states[i] = new ThreadState(fast.t, fast);
+    auto evaluate = [&](const float* points, int K, int S, char* valid, float* out, int n, float lstar, bool lazy) {
+#pragma omp parallel for schedule(dynamic, 4)
+        for (int k = 0; k < K; k++) {
+            ThreadState& st = *states[omp_get_thread_num()];
+            bool done = false;
+            for (int j = 0; j < S; j++) {
+                const size_t i = (size_t)k * S + j;
+                if (j >= n || done || !valid[i]) {
+                    out[i] = -INFINITY;
+                    valid[i] = valid[i] && !done && j < n;
+                    continue;
+                }
+                out[i] = log_density_fast(c, fast.t, points + i * d, st.ws, st.scratch);
+                if (lazy && out[i] > lstar) done = true;
+            }
+        }
+    };
+    iterations->typed_data()[0] = latent_stage(s, c, planes, d, seed, log_x0.typed_data()[0], u0.typed_data(),
+                                               l0.typed_data(), dead_u->typed_data(), dead_l->typed_data(),
+                                               live_u->typed_data(), live_l->typed_data(), evaluate);
+    for (ThreadState* p : states) delete p;
+    return ffi::Error::Success();
+}
+
 }  // namespace gwsl
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_density_cpu, gwsl::density_cpu,
@@ -195,4 +247,50 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_de_stage_cpu, gwsl::de_stage_cpu,
                                   .Ret<gwsl::Floats>()                     // live points
                                   .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>()                     // dead points
+                                  .Ret<gwsl::Floats>());
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_latent_stage_cpu, gwsl::latent_stage_cpu,
+                              xla::ffi::Ffi::Bind()
+                                  .Arg<gwsl::Floats>()                     // u0
+                                  .Arg<gwsl::Floats>()                     // l0
+                                  .Arg<gwsl::Floats>()                     // log_x0
+                                  .Arg<xla::ffi::Buffer<xla::ffi::U32>>()  // the seed
+                                  .Arg<gwsl::Floats>()                     // chart
+                                  .Arg<gwsl::Floats>()                     // mirrors (m, 4)
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Attr<float>("f_ref")
+                                  .Attr<float>("df")
+                                  .Attr<float>("gmst")
+                                  .Attr<float>("inv_scale")
+                                  .Attr<float>("shift_max")
+                                  .Attr<float>("calibration_shift_max")
+                                  .Attr<int32_t>("waveform")
+                                  .Attr<int32_t>("n_delete")
+                                  .Attr<int32_t>("n_candidates")
+                                  .Attr<int32_t>("n_modes")
+                                  .Attr<int32_t>("n_blocks")
+                                  .Attr<int32_t>("max_iter")
+                                  .Attr<int32_t>("mode_mask")
+                                  .Attr<int32_t>("adapt")
+                                  .Attr<float>("width")
+                                  .Attr<float>("rscale")
+                                  .Attr<float>("dlogz")
+                                  .Attr<float>("initial_blocks")
+                                  .Attr<float>("min_blocks")
+                                  .Attr<float>("target")
+                                  .Attr<float>("smooth")
+                                  .Attr<float>("factor")
+                                  .Attr<std::string_view>("head")
+                                  .Attr<std::string_view>("block")
+                                  .Ret<xla::ffi::Buffer<xla::ffi::S32>>()
+                                  .Ret<gwsl::Floats>()
+                                  .Ret<gwsl::Floats>()
+                                  .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>());
