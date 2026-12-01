@@ -209,9 +209,11 @@ GWSL_HD void bin(const Tables& t, const Extrinsic& x, const float* edges, int i,
 // basis at the bins.
 
 GWSL_HD float moment(const Tables& t, const float* bins, int m) {
+    const int nb = t.n_active - 1;
     if (m < 3) {
         float s = 0.0f;
-        for (int i = 0; i < t.n_detectors * t.n_bins; i++) s += bins[3 * i + (m == 2 ? 2 : m)];
+        for (int d = 0; d < t.n_detectors; d++)
+            for (int b = 0; b < nb; b++) s += bins[3 * (d * t.n_bins + b) + (m == 2 ? 2 : m)];
         return s;
     }
     int n = t.n_nodes, per = 3 * n + n * (n + 1) / 2;
@@ -223,7 +225,7 @@ GWSL_HD float moment(const Tables& t, const float* bins, int m) {
     float s = 0.0f;
     if (m < 3 * n) {                           // a projection: component (m / n) of the bins onto node (m % n)
         int c = m / n, k = m - c * n;
-        for (int b = 0; b < t.n_bins; b++) s += basis[b * n + k] * z[3 * b + c];
+        for (int b = 0; b < nb; b++) s += basis[b * n + k] * z[3 * b + c];
         return s;
     }
     m -= 3 * n;                                // the entry (k, l), l >= k, of the upper triangle, row by row
@@ -233,7 +235,7 @@ GWSL_HD float moment(const Tables& t, const float* bins, int m) {
         k++;
     }
     int l = k + m;
-    for (int b = 0; b < t.n_bins; b++) s += basis[b * n + k] * z[3 * b + 2] * basis[b * n + l];
+    for (int b = 0; b < nb; b++) s += basis[b * n + k] * z[3 * b + 2] * basis[b * n + l];
     return s;
 }
 
@@ -486,7 +488,7 @@ inline void bins_by_detector(const Tables& t, const Extrinsic& x, const float* e
         float* o = out + 3 * d * stride;
 #pragma omp simd
         for (int b = 0; b < nb; b++) {
-            const float iw = 1.0f / t.widths[b];
+            const float iw = t.powers[N_POWERS * b + POW_INV_WIDTH];
             const float r0r = 0.5f * (re[b + 1] + re[b]), r0i = 0.5f * (im[b + 1] + im[b]);
             const float r1r = (re[b + 1] - re[b]) * iw, r1i = (im[b + 1] - im[b]) * iw;
             const float* yb = y + 7 * b;
@@ -639,7 +641,10 @@ namespace gwsl {
 
 // The powers of f of every edge, for the fast form (n_edges * N_POWERS floats)
 inline void fill_powers(Tables& t, float* out) {
-    for (int e = 0; e < t.n_edges; e++) edge_powers(t.edges[4 * e], out + N_POWERS * e);
+    for (int e = 0; e < t.n_edges; e++) {
+        edge_powers(t.edges[4 * e], out + N_POWERS * e);
+        out[N_POWERS * e + POW_INV_WIDTH] = e < t.n_bins ? 1.0f / t.widths[e] : 0.0f;
+    }
     t.powers = out;
 }
 
@@ -668,6 +673,100 @@ inline float edges_fast(const Tables& t, const Waveform& w, float* out) {
         }
     }
     return sum;
+}
+
+}  // namespace gwsl
+
+namespace gwsl {
+
+// The calibration marginal split by block, for the GPU, where each block is on its own thread of a warp: the block's
+// factorisation and solves (block_solve), the sums of the blocks combined across the threads, then each block's part of
+// the validity bound (block_worst). The same arithmetic as marginalise_nodes.
+struct BlockSums {
+    float uvv, uvw, uwv, uww, uvg, uwg, gg, log_diag;
+    bool positive;
+};
+
+template <int N>
+GWSL_HD BlockSums block_solve(const Tables& t, const float* moments, int blk, float r, float u_re, float u_im,
+                              float* xg, float* xv, float* xw) {
+    constexpr int P = N * (N + 1) / 2, PER = 3 * N + P;
+    const int d = blk >> 1, part = blk & 1;
+    const float* m = moments + 3 + d * PER;
+    const float* gram = m + 3 * N;
+    float g[N], v[N], w[N], L[P], inv[N];
+    for (int k = 0; k < N; k++) {
+        float a_re = u_re * m[k] + u_im * m[N + k], a_im = u_re * m[N + k] - u_im * m[k];
+        w[k] = part == 0 ? a_re : a_im;
+        v[k] = part == 0 ? a_im : -a_re;
+        g[k] = part == 0 ? r * a_re - m[2 * N + k] : r * a_im;
+    }
+    for (int i = 0, src = 0; i < N; i++)
+        for (int j = i; j < N; j++, src++) L[j * (j + 1) / 2 + i] = gram[src];
+    const float* inv_s2 = t.inverse_variances + blk * N;
+    for (int k = 0; k < N; k++) L[k * (k + 1) / 2 + k] += inv_s2[k];
+    BlockSums s = {0, 0, 0, 0, 0, 0, 0, 0, true};
+    float prod = 1.0f;
+    for (int j = 0; j < N; j++) {
+        float a = L[j * (j + 1) / 2 + j];
+        for (int k = 0; k < j; k++) a -= L[j * (j + 1) / 2 + k] * L[j * (j + 1) / 2 + k];
+        if (!(a > 0.0f)) {
+            s.positive = false;
+            a = 1.0f;
+        }
+        float l = sqrtf(a);
+        inv[j] = 1.0f / l;
+        prod *= l;
+        for (int i = j + 1; i < N; i++) {
+            float b = L[i * (i + 1) / 2 + j];
+            for (int k = 0; k < j; k++) b -= L[i * (i + 1) / 2 + k] * L[j * (j + 1) / 2 + k];
+            L[i * (i + 1) / 2 + j] = b * inv[j];
+        }
+    }
+    s.log_diag = logf(prod);
+    for (int i = 0; i < N; i++) {
+        float a1 = g[i], a2 = v[i], a3 = w[i];
+        for (int k = 0; k < i; k++) {
+            float lk = L[i * (i + 1) / 2 + k];
+            a1 -= lk * xg[k];
+            a2 -= lk * xv[k];
+            a3 -= lk * xw[k];
+        }
+        xg[i] = a1 * inv[i];
+        xv[i] = a2 * inv[i];
+        xw[i] = a3 * inv[i];
+    }
+    for (int i = N - 1; i >= 0; i--) {
+        float a1 = xg[i], a2 = xv[i], a3 = xw[i];
+        for (int k = i + 1; k < N; k++) {
+            float lk = L[k * (k + 1) / 2 + i];
+            a1 -= lk * xg[k];
+            a2 -= lk * xv[k];
+            a3 -= lk * xw[k];
+        }
+        xg[i] = a1 * inv[i];
+        xv[i] = a2 * inv[i];
+        xw[i] = a3 * inv[i];
+    }
+    for (int k = 0; k < N; k++) {
+        s.uvv += v[k] * xv[k];
+        s.uvw += v[k] * xw[k];
+        s.uwv += w[k] * xv[k];
+        s.uww += w[k] * xw[k];
+        s.uvg += v[k] * xg[k];
+        s.uwg += w[k] * xg[k];
+        s.gg += g[k] * xg[k];
+    }
+    return s;
+}
+
+template <int N>
+GWSL_HD float block_worst(const Tables& t, int blk, const float* xg, const float* xv, const float* xw, float y0,
+                          float y1) {
+    float worst = 0.0f;
+    for (int k = 0; k < N; k++)
+        worst = fmaxf(worst, fabsf(xg[k] + xv[k] * y0 + xw[k] * y1) * t.inverse_sigmas[blk * N + k]);
+    return worst;
 }
 
 }  // namespace gwsl
