@@ -68,8 +68,10 @@ def calibration_prior(priors, detectors):
 
 # Events whose LVK priors on the calibration are not in the dataset: the prior is built from the released envelope as
 # the analysis built it (the number of nodes, and whether the envelope is a correction of the data or of the template,
-# as in LALInference for GWTC-1).
-ENVELOPE = {"GW170817": {"n": 10, "correction": "template"}}
+# as in LALInference for GWTC-1 and for the LALInference analyses of GWTC-2.1).
+ENVELOPE = {name: {"n": 10, "correction": "template"}
+            for name in ("GW170817", "GW170608", "GW190707_093326", "GW190720_000836", "GW190725_174728",
+                         "GW190728_064510", "GW190924_021846")}
 
 
 def envelope_prior(envelope, f_lo, f_hi, n=10, correction="data"):
