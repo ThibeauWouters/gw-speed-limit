@@ -273,19 +273,28 @@ __device__ unsigned long long stage_cycles[4], part_cycles[16];
 #define PART_MARK(k)
 #endif
 
-// The sizes of the groups (walkers, candidates of a walker), in the order of preference; the first whose shared memory
-// the GPU has (-1 if none)
-enum { GROUP_TREE, GROUP_SINGLE, GROUP_SMALL };
+// The groups (walkers, candidates of a walker, edge warps), in the order of preference: the first whose shared memory
+// the GPU has (-1 if none). Groups of 9 walkers (their 27 slots on 14 edge warps) come first when the walkers need
+// fewer waves of them than of groups of 5 on the GPU's multiprocessors (walkers: 0 for the density, which has no waves).
+enum { GROUP_WIDE, GROUP_TREE, GROUP_SINGLE, GROUP_SMALL };
+using WideGroup = Group<9, 3, 14>;
+using TreeGroup = Group<5, 3>;
+using SingleGroup = Group<5, 1>;
+using SmallGroup = Group<3, 1>;
 
-inline int choose_group(StageTables& s) {
-    int device = 0, limit = 0;
+inline int choose_group(StageTables& s, int walkers = 0) {
+    int device = 0, limit = 0, processors = 1;
     cudaGetDevice(&device);
     cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-    for (int group = GROUP_TREE; group <= GROUP_SMALL; group++)
+    cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device);
+    auto waves = [&](int nw) { return ((walkers + nw - 1) / nw + processors - 1) / processors; };
+    const bool wide = walkers > 0 && waves(9) < waves(5);
+    for (int group = wide ? GROUP_WIDE : GROUP_TREE; group <= GROUP_SMALL; group++)
         for (int local = s.calibration; local >= 0; local--) {
             s.local_shared = local;
-            const size_t bytes = group == GROUP_TREE ? group_bytes<Group<5, 3>>(s)
-                               : group == GROUP_SINGLE ? group_bytes<Group<5, 1>>(s) : group_bytes<Group<3, 1>>(s);
+            const size_t bytes = group == GROUP_WIDE ? group_bytes<WideGroup>(s)
+                               : group == GROUP_TREE ? group_bytes<TreeGroup>(s)
+                               : group == GROUP_SINGLE ? group_bytes<SingleGroup>(s) : group_bytes<SmallGroup>(s);
             if (bytes <= (size_t)limit) return group;
         }
     s.local_shared = 0;
@@ -671,7 +680,9 @@ __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
     __syncthreads();
     if (walker_thread) propose_candidates(g, a.n_steps, a.d, live, w);
     __syncthreads();
-    while (any_walking(g)) {
+    // every round takes a move of each walker that is not done, or draws moves for it: a bound on the rounds that
+    // cannot be reached is a guard against a fault
+    for (int round = 0; any_walking(g) && round < 4 * a.n_steps + 64; round++) {
         int done = 0;
         bool on = false;
         if (service) {

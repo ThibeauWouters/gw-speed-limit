@@ -237,30 +237,29 @@ static ffi::Error device_tables(cudaStream_t stream, ffi::ScratchAllocator& scra
     return ffi::Error::Success();
 }
 
-template <int NW, int C>
+template <class G, int NW, int C, int E>
 static void launch_walkers(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s,
                            const WalkerArgs& a) {
-    const size_t bytes = group_bytes<Group<NW, C>>(s);
-    cudaFuncSetAttribute(staged_walkers<NW, C>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
-    staged_walkers<NW, C><<<(a.K + NW - 1) / NW, 32 * (NW * C + 1), bytes, stream>>>(c, t, s, a);
+    const size_t bytes = group_bytes<G>(s);
+    cudaFuncSetAttribute(staged_walkers<NW, C, E>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+    staged_walkers<NW, C, E><<<(a.K + NW - 1) / NW, 32 * G::WARPS, bytes, stream>>>(c, t, s, a);
 }
 
 static void walkers(int group, cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s,
                     const WalkerArgs& a) {
-    if (group == GROUP_TREE) launch_walkers<5, 3>(stream, c, t, s, a);
-    else if (group == GROUP_SINGLE) launch_walkers<5, 1>(stream, c, t, s, a);
-    else launch_walkers<3, 1>(stream, c, t, s, a);
+    if (group == GROUP_WIDE) launch_walkers<WideGroup, 9, 3, 14>(stream, c, t, s, a);
+    else if (group == GROUP_TREE) launch_walkers<TreeGroup, 5, 3, 15>(stream, c, t, s, a);
+    else if (group == GROUP_SINGLE) launch_walkers<SingleGroup, 5, 1, 5>(stream, c, t, s, a);
+    else launch_walkers<SmallGroup, 3, 1, 3>(stream, c, t, s, a);
 }
 
-template <int NW, int C>
+template <class G, int NW, int C>
 static void launch_density(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s, const float* u,
                            int n, int d, float* out) {
-    const size_t bytes = group_bytes<Group<NW, C>>(s);
-    constexpr int SLOTS = NW * C;
+    const size_t bytes = group_bytes<G>(s);
     cudaFuncSetAttribute(staged_density<NW, C>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
-    staged_density<NW, C><<<(n + SLOTS - 1) / SLOTS, 32 * (SLOTS + 1), bytes, stream>>>(c, t, s, u, n, d, out);
+    staged_density<NW, C><<<(n + G::SLOTS - 1) / G::SLOTS, 32 * G::WARPS, bytes, stream>>>(c, t, s, u, n, d, out);
 }
-
 
 __global__ void density_kernel(Chart c, Tables t, const float* u, int n, int d, float* memory, float* out) {
     const int lane = threadIdx.x % 32;
@@ -292,11 +291,11 @@ static ffi::Error density_cuda(cudaStream_t stream, ffi::ScratchAllocator scratc
     const int n = (int)points.dimensions()[0], d = (int)points.dimensions()[1];
     if (n == 0) return ffi::Error::Success();
     if (group == GROUP_TREE) {
-        launch_density<5, 3>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
+        launch_density<TreeGroup, 5, 3>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
     } else if (group == GROUP_SINGLE) {
-        launch_density<5, 1>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
+        launch_density<SingleGroup, 5, 1>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
     } else if (group == GROUP_SMALL) {
-        launch_density<3, 1>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
+        launch_density<SmallGroup, 3, 1>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
     } else {
         auto memory = scratch.Allocate(sizeof(float) * (size_t)n * workspace_size(t), sizeof(float));
         if (!memory.has_value()) return ffi::Error::Internal("could not allocate the workspace");
@@ -324,7 +323,7 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
     bool staged = false;
     ffi::Error error = device_tables(stream, scratch, t, &stage, &staged);
     if (error.failure()) return error;
-    const int group = staged && !getenv("GWSL_WARP_STAGE") ? choose_group(stage) : -1;
+    const int group = staged && !getenv("GWSL_WARP_STAGE") ? choose_group(stage, n_delete) : -1;
     const int N = (int)u0.dimensions()[0], d = (int)u0.dimensions()[1], K = n_delete, H = (N - K) / 2;
     // the inputs on the host
     std::vector<float> chart_host(CHART_SIZE), u(N * d), l(N), lx0(1);
