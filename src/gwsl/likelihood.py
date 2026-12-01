@@ -66,7 +66,7 @@ N_PHASE = 1024         # points of the grid on which a precessing likelihood is 
 
 
 def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPhenomXPHM", settings=None,
-                          n_phase=N_PHASE, calibration=None):
+                          n_phase=N_PHASE, calibration=None, pieces=None):
     """Build the log likelihood of a precessing waveform with higher modes (IMRPhenomXPHM or
     IMRPhenomXPHM-SpinTaylor), marginalised over the reference phase, for the data of one event.
 
@@ -83,6 +83,8 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPheno
         n_phase: the number of phases.
         calibration: if given, the prior on the calibration of each detector (``gwsl.calibration.calibration_prior``),
             over which the likelihood is also marginalised, at each phase (``gwsl.calibration.phase_terms``).
+        pieces: if given, the waveform (a function with the arguments and results of ``gwsl.xphm.mode_pieces``) in
+            place of that of ``waveform``, such as the compiled one of ``gwsl.kernels.spintaylor_pieces``.
 
     Returns:
         A function of a dictionary of parameters (``M_c``, ``q``, ``a_1``, ``a_2``, ``tilt_1``, ``tilt_2``,
@@ -94,7 +96,9 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPheno
     from . import xphm, xphm_st
     from .prior import component_masses, lal_frame_spins
 
-    def pieces(*args):
+    def model(*args):
+        if pieces is not None:
+            return pieces(*args)
         if waveform == "IMRPhenomXPHM":
             return xphm.mode_pieces(*args)
         return xphm_st.mode_pieces(*args, f_min, fd.df, **settings)
@@ -119,7 +123,7 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPheno
     def log_likelihood(p):
         iota, chi_1, chi_2 = lal_frame_spins(p, f_ref)
         m_1, m_2 = component_masses(p["M_c"], p["q"])
-        h, t_plus, t_cross, ok = pieces(m_1, m_2, chi_1, chi_2, p["d_L"], iota, 0.0, f, f_ref)
+        h, t_plus, t_cross, ok = model(m_1, m_2, chi_1, chi_2, p["d_L"], iota, 0.0, f, f_ref)
         log_l = 0.0
         for det in dets:
             f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])

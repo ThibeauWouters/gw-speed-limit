@@ -523,3 +523,54 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_precessing_latent_stage_cpu, gwsl::precessing
                                   .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>());
+
+// The modes of IMRPhenomXPHM with the SpinTaylor angles (and LAL's MSA fallback) at any frequencies, for the summary
+// data of the fiducial and the exact likelihood of the refits, called from Python with ctypes. params: (n, 10) m_1,
+// m_2 [solar masses], chi_1, chi_2 (LAL's frame), d_L [Mpc], iota; settings: f_min, delta_f, f_top, tol. out: (n, 3, 5,
+// n_f, 2) h, the twist of h_+ and that of h_x, as pairs; ok: (n,) whether the source has a waveform. A solve that fills
+// its slots is done again with slots of twice the size, up to MAX_CAPACITY nodes a side (the nodes do not depend on
+// the capacity).
+extern "C" int gwsl_xphm_st_pieces(int n, const double* params, int n_f, const double* f, double f_ref,
+                                   const double* settings, double* out, int* ok) {
+    using namespace gwsl::xphm;
+    const SpinTaylorSettings s = {settings[0], settings[1], settings[2], settings[3]};
+#pragma omp parallel
+    {
+        std::vector<double> memory;
+#pragma omp for schedule(dynamic, 1)
+        for (int i = 0; i < n; ++i) {
+            const double* p = params + 10 * i;
+            XPHMST w;
+            int status, capacity = 256;
+            for (;;) {
+                memory.assign((size_t)2 * capacity * (1 + NODE + NODE_T), 0.0);
+                double* m = memory.data();
+                const NodeSlots slots = {{m, m + capacity},
+                                         {m + 2 * capacity, m + (2 + NODE) * capacity},
+                                         {m + (2 + 2 * NODE) * capacity, m + (2 + 2 * NODE + NODE_T) * capacity},
+                                         capacity};
+                status = xphm_st_setup(p[0], p[1], p + 2, p + 5, p[8], p[9], 0.0, f_ref, s, slots, &w);
+                if (status != FULL) break;
+                capacity *= 2;
+            }
+            ok[i] = status == VALID;
+            double* o = out + (size_t)i * 3 * N_MODES * n_f * 2;
+            for (int j = 0; j < n_f; ++j) {
+                Complex pieces[3][N_MODES];
+                if (status == VALID) {
+                    xphm_st_pieces<double>(w, f[j], pieces[0], pieces[1], pieces[2]);
+                } else {
+                    for (int a = 0; a < 3; ++a)
+                        for (int k = 0; k < N_MODES; ++k) pieces[a][k] = {0.0, 0.0};
+                }
+                for (int a = 0; a < 3; ++a)
+                    for (int k = 0; k < N_MODES; ++k) {
+                        double* z = o + ((size_t)(a * N_MODES + k) * n_f + j) * 2;
+                        z[0] = pieces[a][k].re;
+                        z[1] = pieces[a][k].im;
+                    }
+            }
+        }
+    }
+    return 0;
+}

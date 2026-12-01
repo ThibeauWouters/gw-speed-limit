@@ -166,13 +166,14 @@ struct PrecessingExtrinsic {
 };
 
 // The waveform of a point (the MSA angles in w.w with w.msa set, or the SpinTaylor angles), and its extrinsic part;
-// false where the point has no waveform
-GWSL_HD bool precessing_setup(const PrecessingTables& t, const PrecessingPoint& p, const xphm::NodeSlots& slots,
-                              xphm::XPHMST* w, PrecessingExtrinsic* x) {
+// xphm::VALID, or the status of a solve that gave no waveform (FULL: a side filled the slots; with larger slots the
+// solve gives the same nodes)
+GWSL_HD int precessing_setup(const PrecessingTables& t, const PrecessingPoint& p, const xphm::NodeSlots& slots,
+                             xphm::XPHMST* w, PrecessingExtrinsic* x) {
     if (t.waveform == XPHM_SPINTAYLOR) {
-        if (xphm::xphm_st_setup(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, t.spintaylor, slots, w)
-            != xphm::VALID)
-            return false;
+        const int status = xphm::xphm_st_setup(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref,
+                                               t.spintaylor, slots, w);
+        if (status != xphm::VALID) return status;
     } else {
         xphm::xphm_setup(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &w->w);
         w->msa = true;
@@ -184,7 +185,7 @@ GWSL_HD bool precessing_setup(const PrecessingTables& t, const PrecessingPoint& 
         x->dt[d] = p.t_c + delay - t.geometry[13 * d + 12];
     }
     x->inv_d = 1.0 / p.d_L;
-    return true;
+    return xphm::VALID;
 }
 
 // The ratios u of the five modes at edge e in every detector, to u (laid out as PrecessingWorkspace.u)
@@ -217,7 +218,7 @@ GWSL_HD void precessing_edge(const PrecessingTables& t, const xphm::XPHMST& w, c
 GWSL_HD bool precessing_edges(const PrecessingTables& t, const PrecessingPoint& p, const PrecessingWorkspace& ws) {
     xphm::XPHMST w;
     PrecessingExtrinsic x;
-    if (!precessing_setup(t, p, ws.slots, &w, &x)) return false;
+    if (precessing_setup(t, p, ws.slots, &w, &x) != xphm::VALID) return false;
     xphm::EdgeState state = xphm::xphm_st_edges(w);
     for (int e = 0; e < t.n_edges; e++) precessing_edge(t, w, x, &state, e, ws.u);
     return true;

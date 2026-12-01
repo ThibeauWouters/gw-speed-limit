@@ -331,10 +331,13 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
         total_mass = sum(component_masses(prior.bounds.M_c[0], 1.0))
         eta = prior.bounds.q_min / (1 + prior.bounds.q_min) ** 2
         static = spintaylor_settings(float(fd.f[0]), s["f_ref"], fd.df, float(fd.f[-1]), 0.99 * total_mass, 0.99 * eta)
+    pieces = None
+    if compiled and waveform != "IMRPhenomXPHM":     # the compiled waveform in the refits, as in the stages
+        pieces = kernels.spintaylor_pieces(float(fd.f[0]), float(fd.df), float(fd.f[-1]))
     if calibration:
         prior_calibration = event_calibration(event)
         log_likelihood = precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], waveform, static,
-                                               calibration=prior_calibration)
+                                               calibration=prior_calibration, pieces=pieces)
         extra_relbin = {"calibration": prior_calibration}
         exact = jax.jit(lambda p: jax.lax.map(log_likelihood, p, batch_size=CALIBRATION_BATCH))
     else:

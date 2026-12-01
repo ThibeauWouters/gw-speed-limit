@@ -656,11 +656,13 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
 // The density of a batch of rows of the precessing likelihood (precessing.cuh), with the memory of max_rows rows
 template <class Take>
 static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, PrecessingTables t, int d, int max_rows,
-                                          Take take) {
+                                          Take take, PrecessingRows* rows_out = nullptr) {
     if (!precessing_device_tables(stream, t, take)) return {};
     void* base = take(precessing_rows_bytes(t, max_rows));
     if (!base) return {};
     const PrecessingRows r = precessing_rows(t, max_rows, base);
+    cudaMemsetAsync(r.tally, 0, 2 * sizeof(unsigned long long), stream);
+    if (rows_out) *rows_out = r;
     const size_t acc_bytes = sizeof(float) * ((size_t)t.n_bins * N_HARMONICS + (size_t)(t.n_nodes > 0 ? t.n_nodes - 1 : 0) * N_MOMENTS);
     if (cudaFuncSetAttribute(precessing_acc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)acc_bytes) != cudaSuccess
         || cudaFuncSetAttribute(precessing_phase, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -711,12 +713,21 @@ static ffi::Error precessing_latent_stage_cuda(cudaStream_t stream, ffi::Scratch
     PrecessingTables t = GWSL_PRECESSING_TABLES;
     ffi::Error error = check(t, doubles, floats);
     if (error.failure()) return error;
+    PrecessingRows r = {};
     auto make = [&](const Chart& c, int d, int max_rows, auto take) -> BatchDensity {
         if (!c.precessing) return {};
-        return precessing_density_of(stream, c, t, d, max_rows, take);
+        return precessing_density_of(stream, c, t, d, max_rows, take, &r);
     };
-    return latent_stage_with(stream, scratch, u0, l0, log_x0, seed_words, chart, mirrors, GWSL_LATENT_SETTING_NAMES,
-                             make);
+    error = latent_stage_with(stream, scratch, u0, l0, log_x0, seed_words, chart, mirrors, GWSL_LATENT_SETTING_NAMES,
+                              make);
+    if (r.tally && t.waveform == XPHM_SPINTAYLOR) {    // how often a solve filled the slots of a row
+        unsigned long long tally[2] = {0, 0};
+        cudaMemcpyAsync(tally, r.tally, sizeof(tally), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        if (tally[0]) fprintf(stderr, "precessing stage: %llu rows filled %d nodes and were solved again; %llu of them "
+                              "found no place in the pool\n", tally[0], PRECESSING_CAPACITY, tally[1]);
+    }
+    return error;
 }
 
 }  // namespace gwsl

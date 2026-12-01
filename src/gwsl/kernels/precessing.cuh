@@ -4,6 +4,9 @@
 //   precessing_front   a thread a row: the chart, the prior, the linear-free shift and the point, the set-up of the
 //                      waveform (with the SpinTaylor angles, the solve and the end of the inspiral angles) and the
 //                      detectors' response
+//   precessing_resolve a thread a row whose solve filled its slots: the set-up again with slots of MAX_CAPACITY nodes
+//                      from a pool (the reference design doubles the slots and calls again; the nodes do not depend on
+//                      the capacity, so the values are the same)
 //   precessing_edges   a thread a (row, edge): the five modes and their twist, and the ratios u in every detector
 //   precessing_acc     a block a (row, detector): the harmonics of the bins, the moments of the intervals of the
 //                      calibration spline and the sums
@@ -20,8 +23,8 @@
 namespace gwsl {
 
 constexpr int PRECESSING_CAPACITY = 256;      // the nodes of a side of the SpinTaylor solve of a row on the GPU (the
-                                              // first capacity of the reference design; a row that fills it has no
-                                              // waveform here, where the reference doubles it and solves again)
+                                              // first capacity of the reference design)
+constexpr int PRECESSING_POOL = 32;           // the rows of a batch that can be solved again with MAX_CAPACITY nodes
 constexpr int ACC_THREADS = 128, PHASE_THREADS = 256;
 
 // The memory of the rows of a batch on the device
@@ -33,6 +36,9 @@ struct PrecessingRows {
     double* nodes;                    // (max_rows, 2 PRECESSING_CAPACITY (1 + NODE + NODE_T)): with the SpinTaylor angles
     float* u;                         // (max_rows, n_detectors 5 n_edges 2)
     float* sums;                      // (max_rows, n_detectors precessing_sums_size)
+    double* pool;                     // (PRECESSING_POOL, 2 MAX_CAPACITY (1 + NODE + NODE_T)): with the SpinTaylor angles
+    int* pool_next;                   // the next place of the pool in this batch
+    unsigned long long* tally;        // over the calls: the rows that filled their slots, and those left without a place
 };
 
 GWSL_HD size_t precessing_row_u(const PrecessingTables& t) {
@@ -43,13 +49,18 @@ GWSL_HD size_t precessing_row_nodes(const PrecessingTables& t) {
     return t.waveform == XPHM_SPINTAYLOR ? 2 * (size_t)PRECESSING_CAPACITY * (1 + xphm::NODE + xphm::NODE_T) : 0;
 }
 
+GWSL_HD size_t precessing_pool_nodes(const PrecessingTables& t) {
+    return t.waveform == XPHM_SPINTAYLOR ? 2 * (size_t)xphm::MAX_CAPACITY * (1 + xphm::NODE + xphm::NODE_T) : 0;
+}
+
 // The bytes of the memory of max_rows rows, and its layout from a base (aligned to 16 bytes)
 inline size_t precessing_rows_bytes(const PrecessingTables& t, int max_rows) {
     auto up = [](size_t b) { return (b + 15) / 16 * 16; };
     return up(sizeof(xphm::XPHMST) * max_rows) + up(sizeof(PrecessingExtrinsic) * max_rows)
          + up(sizeof(double) * max_rows) + up(sizeof(int) * max_rows)
          + up(sizeof(double) * precessing_row_nodes(t) * max_rows) + up(sizeof(float) * precessing_row_u(t) * max_rows)
-         + up(sizeof(float) * (size_t)t.n_detectors * precessing_sums_size(t) * max_rows);
+         + up(sizeof(float) * (size_t)t.n_detectors * precessing_sums_size(t) * max_rows)
+         + up(sizeof(double) * precessing_pool_nodes(t) * PRECESSING_POOL) + 32;
 }
 
 inline PrecessingRows precessing_rows(const PrecessingTables& t, int max_rows, void* base) {
@@ -69,16 +80,24 @@ inline PrecessingRows precessing_rows(const PrecessingTables& t, int max_rows, v
     r.u = reinterpret_cast<float*>(p);
     p += up(sizeof(float) * precessing_row_u(t) * max_rows);
     r.sums = reinterpret_cast<float*>(p);
+    p += up(sizeof(float) * (size_t)t.n_detectors * precessing_sums_size(t) * max_rows);
+    r.pool = reinterpret_cast<double*>(p);
+    p += up(sizeof(double) * precessing_pool_nodes(t) * PRECESSING_POOL);
+    r.tally = reinterpret_cast<unsigned long long*>(p);
+    r.pool_next = reinterpret_cast<int*>(p + 16);
     return r;
 }
 
-GWSL_HD xphm::NodeSlots row_slots(const PrecessingTables& t, const PrecessingRows& r, int j) {
-    const int c = PRECESSING_CAPACITY;
-    double* m = r.nodes + precessing_row_nodes(t) * j;
+GWSL_HD xphm::NodeSlots node_slots(double* m, int c) {
     return {{m, m + c}, {m + 2 * c, m + (2 + xphm::NODE) * c},
             {m + (2 + 2 * xphm::NODE) * c, m + (2 + 2 * xphm::NODE + xphm::NODE_T) * c}, c};
 }
 
+GWSL_HD xphm::NodeSlots row_slots(const PrecessingTables& t, const PrecessingRows& r, int j) {
+    return node_slots(r.nodes + precessing_row_nodes(t) * j, PRECESSING_CAPACITY);
+}
+
+// valid: 1 for a row with a waveform, 2 for one whose solve filled its slots, 0 otherwise
 __global__ void precessing_front(Chart c, PrecessingTables t, PrecessingRows r, const float* rows, const int* count,
                                  const int* index, int d, float* out) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -87,17 +106,39 @@ __global__ void precessing_front(Chart c, PrecessingTables t, PrecessingRows r, 
     for (int i = 0; i < d; i++) u[i] = rows[(size_t)j * d + i];
     PrecessingPoint p;
     double log_prior;
-    bool ok = precessing_point(c, t, u, &p, &log_prior);
-    ok = ok && precessing_setup(t, p, row_slots(t, r, j), &r.waveform[j], &r.extrinsic[j]);
-    r.valid[j] = ok;
+    int status = precessing_point(c, t, u, &p, &log_prior) ? xphm::VALID : xphm::FAILED;
+    if (status == xphm::VALID) status = precessing_setup(t, p, row_slots(t, r, j), &r.waveform[j], &r.extrinsic[j]);
+    r.valid[j] = status == xphm::VALID ? 1 : (status == xphm::FULL ? 2 : 0);
     r.log_prior[j] = log_prior;
-    if (!ok) out[index[j]] = -INFINITY;
+    if (status == xphm::FULL) atomicAdd(&r.tally[0], 1ull);
+    else if (status != xphm::VALID) out[index[j]] = -INFINITY;
+}
+
+__global__ void precessing_resolve(Chart c, PrecessingTables t, PrecessingRows r, const float* rows, const int* count,
+                                   const int* index, int d, float* out) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= *count || r.valid[j] != 2) return;
+    const int place = atomicAdd(r.pool_next, 1);
+    int status = xphm::FAILED;
+    if (place < PRECESSING_POOL) {
+        float u[MAX_DIMENSIONS];
+        for (int i = 0; i < d; i++) u[i] = rows[(size_t)j * d + i];
+        PrecessingPoint p;
+        double log_prior;
+        if (precessing_point(c, t, u, &p, &log_prior))
+            status = precessing_setup(t, p, node_slots(r.pool + precessing_pool_nodes(t) * place, xphm::MAX_CAPACITY),
+                                      &r.waveform[j], &r.extrinsic[j]);
+    } else {
+        atomicAdd(&r.tally[1], 1ull);
+    }
+    r.valid[j] = status == xphm::VALID;
+    if (status != xphm::VALID) out[index[j]] = -INFINITY;
 }
 
 __global__ void precessing_edges_kernel(PrecessingTables t, PrecessingRows r, const int* count) {
     const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
     const int j = (int)(i / t.n_edges), e = (int)(i % t.n_edges);
-    if (j >= *count || !r.valid[j]) return;
+    if (j >= *count || r.valid[j] != 1) return;
     const xphm::XPHMST& w = r.waveform[j];
     xphm::EdgeState state = xphm::xphm_st_edges(w, false);
     precessing_edge(t, w, r.extrinsic[j], &state, e, r.u + precessing_row_u(t) * j);
@@ -107,7 +148,7 @@ __global__ void precessing_edges_kernel(PrecessingTables t, PrecessingRows r, co
 __global__ void __launch_bounds__(ACC_THREADS) precessing_acc(PrecessingTables t, PrecessingRows r, const int* count) {
     extern __shared__ float shared[];
     const int j = blockIdx.x / t.n_detectors, d = blockIdx.x % t.n_detectors;
-    if (j >= *count || !r.valid[j]) return;
+    if (j >= *count || r.valid[j] != 1) return;
     float* hb = shared;
     float* mom = hb + (size_t)t.n_bins * N_HARMONICS;
     const float* u = r.u + precessing_row_u(t) * j;
@@ -149,7 +190,7 @@ __global__ void __launch_bounds__(PHASE_THREADS) precessing_phase(PrecessingTabl
     __shared__ float scratch[PHASE_THREADS / 32];
     __shared__ float total[N_HARMONICS];
     const int j = blockIdx.x;
-    if (j >= *count || !r.valid[j]) return;
+    if (j >= *count || r.valid[j] != 1) return;
     const int size = precessing_sums_size(t);
     const float* sums = r.sums + (size_t)j * t.n_detectors * size;
     if (threadIdx.x < N_HARMONICS) {
@@ -193,6 +234,10 @@ inline void precessing_batch_density(cudaStream_t stream, const Chart& c, const 
                                      const PrecessingRows& r, const float* rows, const int* count, const int* index,
                                      int max_rows, int d, float* out) {
     precessing_front<<<(max_rows + 63) / 64, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
+    if (t.waveform == XPHM_SPINTAYLOR) {
+        cudaMemsetAsync(r.pool_next, 0, sizeof(int), stream);
+        precessing_resolve<<<(max_rows + 63) / 64, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
+    }
     const long n_edges = (long)max_rows * t.n_edges;
     precessing_edges_kernel<<<(unsigned)((n_edges + 127) / 128), 128, 0, stream>>>(t, r, count);
     const int n_int = t.n_nodes > 0 ? t.n_nodes - 1 : 0;

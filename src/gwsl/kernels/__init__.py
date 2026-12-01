@@ -280,6 +280,9 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, w
 
     if waveform not in ANGLES:
         raise NotImplementedError(f"no compiled likelihood for {waveform}")
+    if waveform == "IMRPhenomXPHM_SpinTaylor" and "pieces" not in relbin:     # the summary data of the same waveform
+        f_lo = float(fd.f[0] if f_min is None else f_min)
+        relbin["pieces"] = spintaylor_pieces(f_lo, float(fd.df), float(fd.f[-1])).fiducial
     jax_l = jax_likelihood(fd, detectors, trigger_time, f_ref, fiducial, single=True, calibration=calibration, **relbin)
     s = jax_l.summary
     f_e, dets = np.asarray(s["f_edges"], float), s["detectors"]
@@ -321,6 +324,55 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, w
                   "df": np.float32(f_32[1] - f_32[0]), "prune": np.float32(PRUNE),
                   "calibration_shift_max": np.float32(CALIBRATION_SHIFT_MAX), "shift_max": np.float32(SHIFT_MAX)}
     return CompiledPrecessingLikelihood(arrays, attributes, n_edges - 1, linear_free)
+
+
+def spintaylor_pieces(f_min, delta_f, f_top, tolerance=SPINTAYLOR_TOLERANCE):
+    """The modes of IMRPhenomXPHM with the SpinTaylor angles (and LAL's MSA fallback) from the compiled waveform on the
+    CPU (``xphm_st.h``), for the summary data of the fiducial and the exact likelihood of the refits. Returns a function
+    of the arguments of ``gwsl.xphm.mode_pieces`` (at zero phase) with its results, usable in JAX on any device (a
+    host callback), and its ``fiducial`` form, a function of physical parameters, frequencies and f_ref, as the
+    ``pieces`` of ``gwsl.relbin.precessing_binned_likelihood``."""
+    from ..prior import component_masses, lal_frame_spins
+
+    if not available("cpu"):
+        raise RuntimeError("the kernel for the CPU is not built (see gwsl.kernels.build)")
+    lib = ctypes.cdll.LoadLibrary(str(library("cpu")))
+    entry = lib.gwsl_xphm_st_pieces
+    entry.restype = ctypes.c_int
+    settings = np.asarray([f_min, delta_f, f_top, tolerance], float)
+    pointer = lambda a: a.ctypes.data_as(ctypes.c_void_p)
+
+    def host(m_1, m_2, chi_1, chi_2, d_L, iota, f, f_ref):
+        batch = np.shape(m_1)
+        params = np.ascontiguousarray(np.concatenate(
+            [np.reshape(m_1, (-1, 1)), np.reshape(m_2, (-1, 1)), np.reshape(chi_1, (-1, 3)), np.reshape(chi_2, (-1, 3)),
+             np.reshape(d_L, (-1, 1)), np.reshape(iota, (-1, 1))], axis=1), float)
+        f = np.ascontiguousarray(np.reshape(f, (-1, np.shape(f)[-1]))[0], float)
+        n, n_f = len(params), len(f)
+        out = np.empty((n, 3, 5, n_f, 2))
+        ok = np.empty(n, np.int32)
+        if entry(ctypes.c_int(n), pointer(params), ctypes.c_int(n_f), pointer(f), ctypes.c_double(f_ref),
+                 pointer(settings), pointer(out), pointer(ok)) != 0:
+            raise RuntimeError("the SpinTaylor pieces kernel failed")
+        z = (out[..., 0] + 1j * out[..., 1]).reshape(batch + (3, 5, n_f))
+        return z[..., 0, :, :], z[..., 1, :, :], z[..., 2, :, :], ok.astype(bool).reshape(batch)
+
+    def pieces(m_1, m_2, chi_1, chi_2, distance, inclination, phi_ref, f, f_ref):
+        n_f = jnp.shape(f)[-1]
+        shape = jax.ShapeDtypeStruct((5, n_f), jnp.complex128)
+        result = (shape, shape, shape, jax.ShapeDtypeStruct((), jnp.bool_))
+        call = lambda *a: host(*a, f_ref)
+        return jax.pure_callback(call, result, m_1, m_2, chi_1, chi_2, distance, inclination, f,
+                                 vmap_method="broadcast_all")
+
+    def fiducial(p, f, f_ref):
+        iota, chi_1, chi_2 = (np.asarray(x, float) for x in lal_frame_spins(p, f_ref))
+        m_1, m_2 = (float(x) for x in component_masses(p["M_c"], p["q"]))
+        h, t_plus, t_cross, _ = host(m_1, m_2, chi_1, chi_2, 1.0, iota, np.asarray(f, float), f_ref)
+        return h, t_plus, t_cross
+
+    pieces.fiducial = fiducial
+    return pieces
 
 
 CHART_SIZE = 62
