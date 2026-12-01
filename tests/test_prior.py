@@ -72,3 +72,37 @@ def test_the_tidal_prior_is_normalised_and_its_draws_are_inside_it():
     assert np.all(np.isfinite(np.asarray(jax.jit(jax.vmap(p.log_prior))({k: jnp.asarray(v) for k, v in draws.items()}))))
     physical = p.to_physical({k: jnp.asarray(v[0]) for k, v in draws.items()})
     assert (float(physical["ra"]), float(physical["dec"])) == (3.44616, -0.408084)
+
+
+def test_o4_priors_keep_d_l_squared_over_the_lvk_range():
+    """An O4 prior, with the module in the names, a distance uniform in the source frame and the time at a detector:
+    the ranges are read, and the forms that the analysis does not take are recorded."""
+    from gwsl.prior import lvk_prior
+
+    o4 = {k: "bilby.gw.prior." + v for k, v in PRIORS.items() if k != "geocent_time"}
+    o4["luminosity_distance"] = ("bilby.gw.prior.UniformSourceFrame(minimum=100.0, maximum=4000.0, "
+                                 "cosmology='Planck15_LAL', name='luminosity_distance', latex_label='$d_L$')")
+    o4["H1_time"] = PRIORS["geocent_time"].replace("geocent_time", "H1_time")
+    b = lvk_bounds(o4, TRIGGER)
+    assert b.d_L == (100.0, 4000.0) and b.M_c == lvk_bounds(PRIORS, TRIGGER).M_c
+    assert np.allclose(b.t_c, (-0.1, 0.1), atol=1e-6)
+    record = lvk_prior(o4, b)
+    assert (record["d_L_prior"], record["d_L_cosmology"], record["time_prior"]) == ("UniformSourceFrame", "Planck15_LAL",
+                                                                                   "H1_time")
+
+
+def test_without_lvk_priors_the_defaults_are_used_and_recorded():
+    from gwsl.prior import DEFAULT_BOUNDS, lvk_prior
+
+    b = lvk_bounds({}, TRIGGER)
+    assert (b.M_c, b.q_min, b.d_L) == (DEFAULT_BOUNDS["M_c"], 0.05, (10.0, 10000.0))
+    record = lvk_prior({}, b)
+    assert record["source"] == "defaults" and record["mass_constraints_cut"]       # m_2 < 1 at M_c = 4 and q = 0.05
+    Prior(b, ["H1", "L1"], sidereal_time(TRIGGER))                                 # recorded, not raised
+
+
+def test_one_detector_has_a_sky_frame():
+    p = Prior(lvk_bounds(PRIORS, TRIGGER), ["L1"], sidereal_time(TRIGGER))
+    assert np.allclose(p.basis.T @ p.basis, np.eye(3))
+    c = {k: jnp.asarray(v[0]) for k, v in p.sample(np.random.default_rng(0), 1).items()}
+    assert np.isfinite(float(p.log_prior(c)))

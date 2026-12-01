@@ -25,7 +25,7 @@ from . import __version__
 from .data import DATASET, REVISION, Event, event_folder, frequency_domain, read_event
 from .detectors import sidereal_time
 from .likelihood import phase_marginalised_likelihood
-from .prior import PUBLISHED, PrecessingPrior, Prior, TidalPrior, component_masses, lvk_bounds
+from .prior import PUBLISHED, PrecessingPrior, Prior, TidalPrior, component_masses, lvk_bounds, lvk_prior
 from .rungs import RUNGS, TOP
 
 WAVEFORM = "IMRPhenomD"
@@ -139,6 +139,8 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None
                 "tukey_roll_off": s["tukey_roll_off"], "f_ref": s["f_ref"], "prior": asdict(prior.bounds)}
     if isinstance(prior, TidalPrior):
         analysis["prior"].update(lambda_max=prior.lambda_max, ra=prior.ra, dec=prior.dec)
+    else:
+        analysis["lvk_prior"] = lvk_prior(event.priors, prior.bounds)
     info = {"event": event.name, "waveform": waveform, "rung": rung, "data": data, "analysis": analysis,
             "code": environment(), "hardware": hardware(), "started": started, "finished": _now(),
             "time_setup": time_setup, **extra}

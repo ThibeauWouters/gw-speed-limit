@@ -29,8 +29,9 @@ PERIODIC = {"azimuth": 2 * np.pi, "psi": np.pi}
 
 
 def _arguments(text, name):
-    """The keyword arguments of a prior written as text by bilby, e.g. ``Uniform(minimum=0, maximum=1, ...)``."""
-    match = re.match(r"\s*(\w+)\((.*)\)\s*$", text)
+    """The kind and keyword arguments of a prior written as text by bilby, e.g. ``Uniform(minimum=0, maximum=1, ...)``
+    (or with its module, ``bilby.gw.prior.UniformInComponentsChirpMass(...)``, as the O4 analyses write it)."""
+    match = re.match(r"\s*(?:[\w.]*\.)?(\w+)\((.*)\)\s*$", text)
     if match is None:
         raise ValueError(f"cannot read the prior on {name}: {text}")
     values = {}
@@ -64,35 +65,74 @@ class Bounds:
     t_c: tuple
 
 
-def lvk_bounds(priors, trigger_time):
-    """Read the ranges of the prior from the LVK priors of an event (``lvk_metadata.json``, ``priors``).
+# The ranges of the prior where the dataset holds no LVK prior (the LALInference analyses of GWTC-2.1): the defaults of
+# those analyses for q, the spins and the distance, the chirp masses of the bank of the search and a window of 0.1 s
+# about the trigger
+DEFAULT_BOUNDS = {"M_c": (4.0, 200.0), "q_min": 0.05, "a_max": 0.99, "d_L": (10.0, 10000.0), "t_c": (-0.1, 0.1)}
 
-    Only the forms of the prior used by the LVK analyses that this code reproduces are accepted, and anything else
-    raises an error rather than being silently replaced.
+
+def _time_prior(priors):
+    """The name of the prior on the arrival time: at the centre of the Earth (``geocent_time``), or at a detector
+    (``H1_time``, ``L1_time``, ...), as the O4 analyses sample it."""
+    names = [k for k in priors if k == "geocent_time" or re.fullmatch(r"[A-Z]\d_time", k)]
+    if len(names) != 1:
+        raise NotImplementedError(f"no single prior on the arrival time: {names}")
+    return names[0]
+
+
+def lvk_bounds(priors, trigger_time):
+    """Read the ranges of the prior from the LVK priors of an event (``lvk_metadata.json``, ``priors``), or take
+    ``DEFAULT_BOUNDS`` where the dataset holds none.
+
+    The analysis keeps one form of prior for every event: masses uniform in the components, spins uniform in
+    magnitude, the distance proportional to d_L^2 and the time uniform, over the ranges of the LVK prior. Where the
+    LVK prior on the distance is uniform in the source frame (``UniformSourceFrame``, as in O4) we take its range and
+    keep d_L^2, and where it is on the arrival time at a detector we take its window as that of the time at the
+    centre of the Earth; ``lvk_prior`` records both, so that a comparison with the LVK posterior can reweight it.
+    Other forms raise an error rather than being silently replaced.
     """
-    expected = {"chirp_mass": "UniformInComponentsChirpMass", "mass_ratio": "UniformInComponentsMassRatio",
-                "a_1": "Uniform", "a_2": "Uniform", "luminosity_distance": "PowerLaw", "geocent_time": "Uniform"}
+    if not priors:
+        return Bounds(**DEFAULT_BOUNDS)
+    expected = {"chirp_mass": ["UniformInComponentsChirpMass"], "mass_ratio": ["UniformInComponentsMassRatio"],
+                "a_1": ["Uniform"], "a_2": ["Uniform"], "luminosity_distance": ["PowerLaw", "UniformSourceFrame"],
+                _time_prior(priors): ["Uniform"]}
     args = {}
-    for name, form in expected.items():
+    for name, forms in expected.items():
         kind, args[name] = _arguments(priors[name], name)
-        if kind != form:
-            raise NotImplementedError(f"the prior on {name} is {kind}, and only {form} is implemented")
-    if args["luminosity_distance"]["alpha"] != 2 or args["a_1"] != args["a_2"] or args["mass_ratio"]["maximum"] != 1:
+        if kind not in forms:
+            raise NotImplementedError(f"the prior on {name} is {kind}, and only {' or '.join(forms)} are implemented")
+    if args["luminosity_distance"].get("alpha", 2) != 2 or args["a_1"] != args["a_2"] or args["mass_ratio"]["maximum"] != 1:
         raise NotImplementedError("only a distance prior proportional to d_L^2, the same prior on both spins and "
                                   "mass ratios up to 1 are implemented")
-    time = args["geocent_time"]
+    time = args[_time_prior(priors)]
     return Bounds(M_c=(args["chirp_mass"]["minimum"], args["chirp_mass"]["maximum"]),
                   q_min=args["mass_ratio"]["minimum"], a_max=args["a_1"]["maximum"],
                   d_L=(args["luminosity_distance"]["minimum"], args["luminosity_distance"]["maximum"]),
                   t_c=(time["minimum"] - trigger_time, time["maximum"] - trigger_time))
 
 
+def lvk_prior(priors, bounds):
+    """What the LVK prior of an event was, where the analysis departs from it (see ``lvk_bounds``): whether the
+    ranges are the defaults, the form of the distance prior and its cosmology, the prior on the time, and the
+    constraints on the component masses, which the analysis records but does not apply, with whether they cut into
+    the prior."""
+    m_1, m_2 = component_masses(bounds.M_c[1], bounds.q_min)[0], component_masses(bounds.M_c[0], bounds.q_min)[1]
+    out = {"source": "LVK" if priors else "defaults", "mass_constraints_cut": bool(m_2 < 1 or m_1 > 1000)}
+    if priors:
+        distance = priors["luminosity_distance"]
+        cosmology = re.search(r"cosmology='?(\w+)", distance)
+        out.update(d_L_prior=_arguments(distance, "luminosity_distance")[0],
+                   d_L_cosmology=cosmology.group(1) if cosmology else None, time_prior=_time_prior(priors),
+                   mass_constraints={k: priors[k] for k in ("mass_1", "mass_2") if k in priors})
+    return out
+
+
 @lru_cache
 def _sky_frame(detectors):
     """The first detector, and the basis of the sky coordinates about the line from the second detector to the first
-    (see ``Prior``)."""
+    (see ``Prior``), or for a single detector about its zenith."""
     first = detector(detectors[0])
-    baseline = first.vertex - detector(detectors[1]).vertex
+    baseline = first.vertex - detector(detectors[1]).vertex if len(detectors) > 1 else first.vertex
     e_z = baseline / np.linalg.norm(baseline)
     e_x = np.cross([0.0, 0.0, 1.0], e_z)
     e_x /= np.linalg.norm(e_x)
@@ -127,10 +167,7 @@ class Prior:
         lo, hi = bounds.d_L
         self.log_norm_d_L = np.log((hi ** 3 - lo ** 3) / 3)
         self.log_norm_t = np.log(bounds.t_c[1] - bounds.t_c[0])
-        # the LVK priors also require 1 <= m_2 <= m_1 <= 1000; we check that this never cuts into the prior here
-        m_1, m_2 = component_masses(bounds.M_c[1], bounds.q_min)[0], component_masses(bounds.M_c[0], bounds.q_min)[1]
-        if m_2 < 1 or m_1 > 1000:
-            raise NotImplementedError("the constraint 1 <= m_2 <= m_1 <= 1000 cuts into the prior of this event")
+        # the LVK priors also require 1 <= m_2 <= m_1 <= 1000, which is recorded (see ``lvk_prior``) but not applied
         self.sampled, self.periodic = SAMPLED, PERIODIC
 
     def sky(self, zenith, azimuth):
