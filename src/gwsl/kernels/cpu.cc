@@ -8,6 +8,7 @@
 #include "density.h"
 #include "exact.h"
 #include "latent.h"
+#include "precessing_cpu.h"
 #include "stage.h"
 
 #include <algorithm>
@@ -95,29 +96,33 @@ struct AlignedDensity {
     }
 };
 
-// The likelihood of IMRPhenomXPHM (precessing.h)
+// The likelihood of IMRPhenomXPHM (precessing.h), in the form for the CPU (precessing_cpu.h)
 struct PrecessingDensity {
     const Chart& chart;
     PrecessingTables t;
     std::vector<float> phasors;
     std::vector<double> powers;
+    PrecessingCpuTables cpu;
     struct State {
         std::vector<float> floats;
         std::vector<double> doubles;
         PrecessingWorkspace ws;
+        PrecessingCpuScratch scratch;
         explicit State(const PrecessingDensity& p)
-            : floats(precessing_floats(p.t)), doubles(precessing_doubles(p.t, xphm::MAX_CAPACITY)) {
+            : floats(precessing_floats(p.t)), doubles(precessing_doubles(p.t, xphm::MAX_CAPACITY)), scratch(p.t) {
             ws = precessing_workspace(p.t, floats.data(), doubles.data(), xphm::MAX_CAPACITY);
         }
     };
     PrecessingDensity(const Chart& c, const PrecessingTables& tables)
-        : chart(c), t(tables), phasors(8 * t.n_phase), powers(xphm::EDGE_POWERS * t.n_edges) {
+        : chart(c), t(tables), phasors(8 * t.n_phase), powers(xphm::EDGE_POWERS * t.n_edges), cpu(tables) {
         precessing_phasors(t.n_phase, phasors.data());
         precessing_powers(t, powers.data());
         t.phasors = phasors.data();
         t.powers = powers.data();
     }
-    float operator()(State& st, const float* u) const { return precessing_log_density(chart, t, u, st.ws); }
+    float operator()(State& st, const float* u) const {
+        return precessing_log_density_cpu(chart, t, cpu, u, st.ws, st.scratch);
+    }
 };
 
 // The density of n points of the cube (n, d)
