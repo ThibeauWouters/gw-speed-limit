@@ -265,7 +265,6 @@ static cudaKernelNodeParams walker_node(const StageTables& s, int K, void** args
 }
 
 static cudaKernelNodeParams walkers_node(int group, const StageTables& s, int K, void** args) {
-    if (group == GROUP_WIDE) return walker_node<WideGroup, 9, 3, 14>(s, K, args);
     if (group == GROUP_TREE) return walker_node<TreeGroup, 5, 3, 15>(s, K, args);
     if (group == GROUP_SINGLE) return walker_node<SingleGroup, 5, 1, 5>(s, K, args);
     return walker_node<SmallGroup, 3, 1, 3>(s, K, args);
@@ -273,8 +272,7 @@ static cudaKernelNodeParams walkers_node(int group, const StageTables& s, int K,
 
 static void walkers(int group, cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s,
                     const WalkerArgs& a) {
-    if (group == GROUP_WIDE) launch_walkers<WideGroup, 9, 3, 14>(stream, c, t, s, a);
-    else if (group == GROUP_TREE) launch_walkers<TreeGroup, 5, 3, 15>(stream, c, t, s, a);
+    if (group == GROUP_TREE) launch_walkers<TreeGroup, 5, 3, 15>(stream, c, t, s, a);
     else if (group == GROUP_SINGLE) launch_walkers<SingleGroup, 5, 1, 5>(stream, c, t, s, a);
     else launch_walkers<SmallGroup, 3, 1, 3>(stream, c, t, s, a);
 }
@@ -311,7 +309,7 @@ static ffi::Error density_cuda(cudaStream_t stream, ffi::ScratchAllocator scratc
     bool staged = false;
     ffi::Error error = device_tables(stream, scratch, t, &stage, &staged);
     if (error.failure()) return error;
-    const int group = staged && !getenv("GWSL_WARP_STAGE") ? choose_group(stage, t.n_detectors) : -1;
+    const int group = staged ? choose_group(stage, t.n_detectors) : -1;
     std::vector<float> chart_host(CHART_SIZE);
     cudaMemcpyAsync(chart_host.data(), chart.typed_data(), sizeof(float) * CHART_SIZE, cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
@@ -351,7 +349,7 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
     bool staged = false;
     ffi::Error error = device_tables(stream, scratch, t, &stage, &staged);
     if (error.failure()) return error;
-    const int group = staged && !getenv("GWSL_WARP_STAGE") ? choose_group(stage, t.n_detectors, n_delete) : -1;
+    const int group = staged ? choose_group(stage, t.n_detectors) : -1;
     const int N = (int)u0.dimensions()[0], d = (int)u0.dimensions()[1], K = n_delete, H = (N - K) / 2;
     // the inputs on the host
     std::vector<float> chart_host(CHART_SIZE), u(N * d), l(N), lx0(1);
@@ -371,7 +369,7 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
     auto memory = take((size_t)K * workspace_size(t)), out_u = take((size_t)K * d), out_l = take(K);
     if (!starts || !start_l || !donors || !start || !memory || !out_u || !out_l)
         return ffi::Error::Internal("could not allocate the stage's memory");
-    if (group >= 0 && K <= BOOK_THREADS && sizeof(float) * N <= 48 * 1024 && !getenv("GWSL_HOST_LOOP")) {
+    if (group >= 0 && K <= BOOK_THREADS && sizeof(float) * N <= 48 * 1024) {
         // the iterations on the device (aligned_gpu.cuh: iteration_loop): no copies to the host
         auto u_live = take((size_t)N * d), l_live = take(N), su = take((size_t)N * d), sl = take(N);
         auto state = scratch.Allocate(sizeof(StageState), sizeof(double));
@@ -612,7 +610,7 @@ static ffi::Error latent_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator s
     bool staged = false;
     ffi::Error error = device_tables(stream, scratch, t, &stage, &staged);
     if (error.failure()) return error;
-    const int group = staged && !getenv("GWSL_WARP_STAGE") ? choose_group(stage, t.n_detectors) : -1;
+    const int group = staged ? choose_group(stage, t.n_detectors) : -1;
     auto make = [&](const Chart& c, int d, int max_rows, auto take) -> BatchDensity {
         float* memory = group < 0 ? static_cast<float*>(take(sizeof(float) * (size_t)max_rows * workspace_size(t))) : nullptr;
         if (group < 0 && !memory) return {};
@@ -675,7 +673,7 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
     t.weights32 = w32;
     // the constants of acct_kernel, where phi is the spline basis that its Chebyshev moments assume
     *at = AcctTables{};
-    if (t.n_nodes > 1 && !getenv("GWSL_NO_ACCT")) {
+    if (t.n_nodes > 1) {
         const size_t D = t.n_detectors, B = t.n_bins;
         std::vector<float> widths(B), a0(D * 5 * B * 2), a1(a0.size()), b0(D * 25 * B * 2), b1(b0.size()), b2(b0.size()),
             phi(D * B * N_PHI), range(D * t.n_nodes), k1((size_t)(t.n_nodes - 1) * N_PHI * t.n_nodes),
@@ -746,13 +744,10 @@ static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, P
     cudaGetDevice(&device);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
     const int item_blocks = (sms > 0 ? sms : 60) * ITEM_GRID;
-    // the modes beside the solve on a side stream (GWSL_ONE_STREAM: on the front's)
+    // the modes beside the solve on a side stream
     static PrecessingStreams streams;
-    PrecessingStreams ps;
-    if (!getenv("GWSL_ONE_STREAM")) {
-        if (!streams.make()) return {};
-        ps = streams;
-    }
+    if (!streams.make()) return {};
+    const PrecessingStreams ps = streams;
     return [=](cudaStream_t s, const float* rows, const int* count, const int* index, int n, float* out) {
         precessing_batch_density(s, ps, c, t, r, rows, count, index, n, d, out, item_blocks, at);
     };
@@ -811,9 +806,6 @@ static ffi::Error precessing_latent_stage_cuda(cudaStream_t stream, ffi::Scratch
         cudaStreamSynchronize(stream);
         if (tally[0]) fprintf(stderr, "precessing stage: %llu rows filled %d nodes and were solved again; %llu of them "
                               "found no place in the pool\n", tally[0], PRECESSING_CAPACITY, tally[1]);
-        if (getenv("GWSL_TALLY"))
-            fprintf(stderr, "precessing stage: %llu rows with a waveform, %llu of them with the MSA angles\n", tally[2],
-                    tally[3]);
     }
     return error;
 }

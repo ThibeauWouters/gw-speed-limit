@@ -66,8 +66,7 @@ struct PrecessingRows {
                                       // (0) and of LAL's rule on the solve (1), for precessing_msa_nodes
     int* msa_count;                   // (2,): their numbers
     int max_rows;
-    unsigned long long* tally;        // over the calls: the rows that filled their slots, those left without a place, the
-                                      // rows with a waveform, and those of them with the MSA angles
+    unsigned long long* tally;        // over the calls: the rows that filled their slots, and those left without a place
 };
 
 GWSL_HD int precessing_intervals(const PrecessingTables& t) {
@@ -193,7 +192,7 @@ GWSL_HD void end_row(const PrecessingRows& r, int j, int status, const int* inde
 }
 
 // The rows with a waveform after the side stream, a thread a row: none where the shifted times left the prior, and
-// what the edges need of the others (finish_row), with the tally of the rows with a waveform
+// what the edges need of the others (finish_row)
 __global__ void precessing_valid(PrecessingRows r, const int* count, const int* index, float* out) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= *count || r.valid[j] != ROW_VALID) return;
@@ -203,8 +202,6 @@ __global__ void precessing_valid(PrecessingRows r, const int* count, const int* 
         return;
     }
     finish_row(r, j);
-    atomicAdd(&r.tally[2], 1ull);
-    if (r.waveform[j].msa) atomicAdd(&r.tally[3], 1ull);
 }
 
 template <bool SPINTAYLOR>
@@ -850,27 +847,20 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
     const int msa_blocks = item_blocks / ITEM_GRID * 4;     // 4 blocks a multiprocessor for the listed MSA rows
     if (t.waveform == XPHM_SPINTAYLOR) {
         cudaMemsetAsync(r.msa_count, 0, 2 * sizeof(int), stream);
-        if (ps.side) {
-            cudaEventRecord(ps.fork, stream);             // the shift, the modes and their values at the edges beside the solve
-            cudaStreamWaitEvent(ps.side, ps.fork, 0);
-            precessing_shift_rows<<<blocks, 64, 0, ps.side>>>(c, t, r, count);
-            precessing_modes<<<blocks, 64, 0, ps.side>>>(t, r, count);
-            precessing_msa<<<blocks, 64, 0, ps.side>>>(t, r, count, true);
-            precessing_msa_nodes<<<msa_blocks, MSA_THREADS, 0, ps.side>>>(t, r, true, index, out);
-            copr32_kernel<<<max_rows, COPR_THREADS, 0, ps.side>>>(t, r, count, COPR_SOLVE);
-            cudaEventRecord(ps.join, ps.side);
-        } else {
-            precessing_shift_rows<<<blocks, 64, 0, stream>>>(c, t, r, count);
-            precessing_modes<<<blocks, 64, 0, stream>>>(t, r, count);
-            precessing_msa<<<blocks, 64, 0, stream>>>(t, r, count, true);
-            precessing_msa_nodes<<<msa_blocks, MSA_THREADS, 0, stream>>>(t, r, true, index, out);
-        }
+        cudaEventRecord(ps.fork, stream);         // the shift, the modes and their values at the edges beside the solve
+        cudaStreamWaitEvent(ps.side, ps.fork, 0);
+        precessing_shift_rows<<<blocks, 64, 0, ps.side>>>(c, t, r, count);
+        precessing_modes<<<blocks, 64, 0, ps.side>>>(t, r, count);
+        precessing_msa<<<blocks, 64, 0, ps.side>>>(t, r, count, true);
+        precessing_msa_nodes<<<msa_blocks, MSA_THREADS, 0, ps.side>>>(t, r, true, index, out);
+        copr32_kernel<<<max_rows, COPR_THREADS, 0, ps.side>>>(t, r, count, COPR_SOLVE);
+        cudaEventRecord(ps.join, ps.side);
         const int half = (max_rows + SOLVE_LANES - 1) / SOLVE_LANES;
         precessing_solve<<<2 * half, SOLVE_LANES, SOLVE_SHARED, stream>>>(t, r, count, half);
         precessing_finish<<<max_rows, TABLE_THREADS, 0, stream>>>(t, r, count, index, out);
         // the side stream ends before the rows that set up their modes again (as the reference design's table kernel,
         // the finish takes nothing of it)
-        if (ps.side) cudaStreamWaitEvent(stream, ps.join, 0);
+        cudaStreamWaitEvent(stream, ps.join, 0);
         precessing_msa<<<blocks, 64, 0, stream>>>(t, r, count, false);
         precessing_msa_nodes<<<msa_blocks, MSA_THREADS, 0, stream>>>(t, r, false, index, out);
         cudaMemsetAsync(r.pool_next, 0, sizeof(int), stream);
@@ -879,7 +869,7 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
     precessing_valid<<<blocks, 64, 0, stream>>>(r, count, index, out);
     // the rows of the MSA waveform, or of the MSA fallback (their modes are set up after the finish), or all
     copr32_kernel<<<max_rows, COPR_THREADS, 0, stream>>>(t, r, count,
-                                                        t.waveform == XPHM_SPINTAYLOR && ps.side ? COPR_MSA : COPR_ALL);
+                                                        t.waveform == XPHM_SPINTAYLOR ? COPR_MSA : COPR_ALL);
     if (t.waveform == XPHM_SPINTAYLOR)
         edge32_kernel<false><<<max_rows, EDGE_THREADS, sizeof(double) * 2 * PRECESSING_CAPACITY, stream>>>(t, r, count);
     else

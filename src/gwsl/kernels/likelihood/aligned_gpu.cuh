@@ -378,27 +378,21 @@ __device__ unsigned long long stage_cycles[4], part_cycles[16];
 
 // The groups (walkers, candidates of a walker, edge warps), in the order of preference, and the detectors whose bins a
 // slot holds at once: the first whose shared memory the GPU has (-1 if none). Groups of 5 walkers, as the reference
-// design has them. Groups of 9 walkers (their 27 slots on 14 edge warps, one wave of the RTX 4500's multiprocessors for
-// 512 walkers) are not the reference's: GWSL_WIDE_GROUPS=1 takes them when they need fewer waves.
-enum { GROUP_WIDE, GROUP_TREE, GROUP_SINGLE, GROUP_SMALL };
-using WideGroup = Group<9, 3, 14>;
+// design has them.
+enum { GROUP_TREE, GROUP_SINGLE, GROUP_SMALL };
 using TreeGroup = Group<5, 3>;
 using SingleGroup = Group<5, 1>;
 using SmallGroup = Group<3, 1>;
 
-inline int choose_group(StageTables& s, int n_detectors, int walkers = 0) {
-    int device = 0, limit = 0, processors = 1;
+inline int choose_group(StageTables& s, int n_detectors) {
+    int device = 0, limit = 0;
     cudaGetDevice(&device);
     cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-    cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device);
-    auto waves = [&](int nw) { return ((walkers + nw - 1) / nw + processors - 1) / processors; };
-    const bool wide = walkers > 0 && getenv("GWSL_WIDE_GROUPS") && waves(9) < waves(5);
-    for (int group = wide ? GROUP_WIDE : GROUP_TREE; group <= GROUP_SMALL; group++)
+    for (int group = GROUP_TREE; group <= GROUP_SMALL; group++)
         for (int all = 1; all >= 0; all--) {
             if (all && !(s.shared_basis && n_detectors > 1 && !s.window)) continue;
             s.at_once = all ? n_detectors : 1;
-            const size_t bytes = group == GROUP_WIDE ? group_bytes<WideGroup>(s)
-                               : group == GROUP_TREE ? group_bytes<TreeGroup>(s)
+            const size_t bytes = group == GROUP_TREE ? group_bytes<TreeGroup>(s)
                                : group == GROUP_SINGLE ? group_bytes<SingleGroup>(s) : group_bytes<SmallGroup>(s);
             if (bytes <= (size_t)limit) return group;
         }
