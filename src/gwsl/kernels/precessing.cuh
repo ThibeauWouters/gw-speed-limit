@@ -4,7 +4,7 @@
 //   precessing_front   a thread a row: the chart, the prior, the linear-free shift and the point, the detectors'
 //                      response, and the set-up of the waveform (with the SpinTaylor angles: the row of the solve)
 //   precessing_solve   a thread a (row, side): the solve of one side of the SpinTaylor equations
-//   precessing_modes   a thread a row, on a side stream beside the solve: the modes and the observer
+//   precessing_modes   a thread a row, on a side stream beside the solve and the finish: the modes and the observer
 //   precessing_finish  a thread a row: the status of the solve, the end of the inspiral angles, the MRD continuation
 //                      and the table of gamma, or LAL's fallback to the MSA angles
 //   precessing_resolve a thread a row whose solve filled its slots: the set-up again with slots of MAX_CAPACITY nodes
@@ -48,6 +48,8 @@ struct PrecessingRows {
     PrecessingExtrinsic* extrinsic;   // (max_rows,)
     double* log_prior;                // (max_rows,): with the log volume
     int* valid;                       // (max_rows,): the row has a waveform
+    int* kind;                        // (max_rows,): of the front, for the side stream: 1 a row to solve, 2 a row of the
+                                      // MSA route, 0 neither (valid changes in the finish while the side stream runs)
     double* nodes;                    // (max_rows, 2 PRECESSING_CAPACITY (1 + NODE + NODE_T)): with the SpinTaylor angles
     float* u;                         // (max_rows, n_detectors 5 n_edges 2)
     xphm::Cf* hl;                     // (max_rows, n_edges, COPR_STRIDE): the co-precessing modes of the edges
@@ -91,7 +93,7 @@ inline size_t precessing_rows_bytes(const PrecessingTables& t, int max_rows) {
          + up(sizeof(float) * 4 * max_rows) + up(sizeof(int) * max_rows)
          + up(sizeof(xphm::SideResult) * 2 * max_rows) + up(sizeof(xphm::Row32) * max_rows)
          + up(sizeof(xphm::MassPowers) * max_rows) + up(sizeof(PrecessingExtrinsic) * max_rows)
-         + up(sizeof(double) * max_rows) + up(sizeof(int) * max_rows)
+         + up(sizeof(double) * max_rows) + up(sizeof(int) * max_rows) + up(sizeof(int) * max_rows)
          + up(sizeof(double) * precessing_row_nodes(t) * max_rows) + up(sizeof(float) * precessing_row_u(t) * max_rows)
          + up(sizeof(float) * 2 * 6 * (size_t)t.n_edges * max_rows)
          + up(sizeof(float) * (size_t)t.n_detectors * sums_stride(t) * max_rows)
@@ -128,6 +130,8 @@ inline PrecessingRows precessing_rows(const PrecessingTables& t, int max_rows, v
     r.log_prior = reinterpret_cast<double*>(p);
     p += up(sizeof(double) * max_rows);
     r.valid = reinterpret_cast<int*>(p);
+    p += up(sizeof(int) * max_rows);
+    r.kind = reinterpret_cast<int*>(p);
     p += up(sizeof(int) * max_rows);
     r.nodes = reinterpret_cast<double*>(p);
     p += up(sizeof(double) * precessing_row_nodes(t) * max_rows);
@@ -178,19 +182,29 @@ GWSL_HD void finish_row(const PrecessingRows& r, int j) {
 // the front and the finish, 3 for a row to solve and 4 for one with LAL's fallback to the MSA angles
 enum { ROW_NONE = 0, ROW_VALID = 1, ROW_FULL = 2, ROW_SOLVE = 3, ROW_MSA = 4, ROW_FALLBACK = 5 };
 
-// The status of a row at its end: valid, the tally of the rows that filled their slots, and no density for the others
+// The status of a row at its end: valid, the tally of the rows that filled their slots, and no density for the others.
+// A valid row is finished by precessing_valid, after the side stream.
 GWSL_HD void end_row(const PrecessingRows& r, int j, int status, const int* index, float* out) {
-    if (status == xphm::VALID && r.outside[j]) status = xphm::FAILED;   // the shifted times left the prior
     r.valid[j] = status == xphm::VALID ? ROW_VALID : (status == xphm::FULL ? ROW_FULL : ROW_NONE);
-    if (status == xphm::VALID) finish_row(r, j);
 #ifdef __CUDA_ARCH__
     if (status == xphm::FULL) atomicAdd(&r.tally[0], 1ull);
-    if (status == xphm::VALID) {
-        atomicAdd(&r.tally[2], 1ull);
-        if (r.waveform[j].msa) atomicAdd(&r.tally[3], 1ull);
-    }
 #endif
     if (status != xphm::VALID && status != xphm::FULL) out[index[j]] = -INFINITY;
+}
+
+// The rows with a waveform after the side stream, a thread a row: none where the shifted times left the prior, and
+// what the edges need of the others (finish_row), with the tally of the rows with a waveform
+__global__ void precessing_valid(PrecessingRows r, const int* count, const int* index, float* out) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= *count || r.valid[j] != ROW_VALID) return;
+    if (r.outside[j]) {
+        r.valid[j] = ROW_NONE;
+        out[index[j]] = -INFINITY;
+        return;
+    }
+    finish_row(r, j);
+    atomicAdd(&r.tally[2], 1ull);
+    if (r.waveform[j].msa) atomicAdd(&r.tally[3], 1ull);
 }
 
 template <bool SPINTAYLOR>
@@ -203,6 +217,7 @@ __global__ void precessing_front(Chart c, PrecessingTables t, PrecessingRows r, 
     PrecessingPoint& p = r.point[j];
     double log_prior;
     r.outside[j] = 0;
+    r.kind[j] = 0;
     if (SPINTAYLOR) {   // the shift and the response on the side stream (precessing_shift_rows), beside the solve
         const bool inside = precessing_point_unshifted(c, t, u, &p, &log_prior, &r.tau[j], r.shift_of + 4 * j);
         r.log_prior[j] = log_prior;
@@ -219,8 +234,9 @@ __global__ void precessing_front(Chart c, PrecessingTables t, PrecessingRows r, 
         w.msa = true;
         return end_row(r, j, xphm::VALID, index, out);
     }
-    r.valid[j] = xphm::xphm_st_row(p.m_1, p.m_2, p.chi_1, p.chi_2, p.iota, 0.0, t.f_ref, t.spintaylor, &w) ? ROW_SOLVE
-                                                                                                             : ROW_MSA;
+    const bool solve = xphm::xphm_st_row(p.m_1, p.m_2, p.chi_1, p.chi_2, p.iota, 0.0, t.f_ref, t.spintaylor, &w);
+    r.valid[j] = solve ? ROW_SOLVE : ROW_MSA;
+    r.kind[j] = solve ? 1 : 2;
 }
 
 // A thread a (row, side), a warp a block, the first half of the blocks with side 0 and the second with side 1, and the
@@ -245,7 +261,7 @@ __global__ void __launch_bounds__(SOLVE_LANES) precessing_solve(PrecessingTables
 // kernels on its second side stream, XPHM_SIDE2), a thread a row
 __global__ void precessing_shift_rows(Chart c, PrecessingTables t, PrecessingRows r, const int* count) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= *count || (r.valid[j] != ROW_SOLVE && r.valid[j] != ROW_MSA)) return;
+    if (j >= *count || r.kind[j] == 0) return;
     PrecessingPoint& p = r.point[j];
     if (!precessing_point_shift(c, t, r.shift_of + 4 * j, r.tau[j], &p)) {
         r.outside[j] = 1;
@@ -259,7 +275,7 @@ __global__ void precessing_shift_rows(Chart c, PrecessingTables t, PrecessingRow
 // were slower here: the side stream's chain then outlasted the solve.)
 __global__ void precessing_modes(PrecessingTables t, PrecessingRows r, const int* count) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= *count || r.valid[j] != ROW_SOLVE) return;
+    if (j >= *count || r.kind[j] != 1) return;
     const PrecessingPoint& p = r.point[j];
     xphm::xphm_st_modes(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &r.waveform[j]);
 }
@@ -354,7 +370,7 @@ __global__ void __launch_bounds__(TABLE_THREADS) precessing_finish(PrecessingTab
 // of LAL's rule on the solve after the finish. Each such row goes to the list of its kind for precessing_msa_nodes.
 __global__ void precessing_msa(PrecessingTables t, PrecessingRows r, const int* count, bool route) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= *count || r.valid[j] != (route ? ROW_MSA : ROW_FALLBACK)) return;
+    if (j >= *count || (route ? r.kind[j] != 2 : r.valid[j] != ROW_FALLBACK)) return;
     const PrecessingPoint& p = r.point[j];
     xphm::xphm_setup(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &r.waveform[j].w, 2);
     const int which = route ? 0 : 1;
@@ -407,7 +423,6 @@ __global__ void precessing_resolve(Chart c, PrecessingTables t, PrecessingRows r
     r.valid[j] = status == xphm::VALID;
     if (status == xphm::VALID && r.waveform[j].msa)     // the MSA angles as nodes, in this thread (a rare row)
         xphm::msa_nodes(node_slots(r.pool + precessing_pool_nodes(t) * place, xphm::MAX_CAPACITY), &r.waveform[j]);
-    if (status == xphm::VALID) finish_row(r, j);
     else out[index[j]] = -INFINITY;
 }
 
@@ -427,7 +442,7 @@ __global__ void __launch_bounds__(COPR_THREADS) copr32_kernel(PrecessingTables t
     const int j = blockIdx.x;
     if (j >= *count) return;
     const int v = r.valid[j];
-    if (which == COPR_SOLVE ? v != ROW_SOLVE : (v != ROW_VALID || (which == COPR_MSA && !r.waveform[j].msa))) return;
+    if (which == COPR_SOLVE ? r.kind[j] != 1 : (v != ROW_VALID || (which == COPR_MSA && !r.waveform[j].msa))) return;
     const xphm::XPHM& w = r.waveform[j].w;
     {
         const double* src = reinterpret_cast<const double*>(&w.modes);
@@ -852,14 +867,17 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
         }
         const int half = (max_rows + SOLVE_LANES - 1) / SOLVE_LANES;
         precessing_solve<<<2 * half, SOLVE_LANES, SOLVE_SHARED, stream>>>(t, r, count, half);
-        if (ps.side) cudaStreamWaitEvent(stream, ps.join, 0);
         precessing_finish<<<max_rows, TABLE_THREADS, 0, stream>>>(t, r, count, index, out);
+        // the side stream ends before the rows that set up their modes again (as the reference design's table kernel,
+        // the finish takes nothing of it)
+        if (ps.side) cudaStreamWaitEvent(stream, ps.join, 0);
         precessing_msa<<<blocks, 64, 0, stream>>>(t, r, count, false);
         precessing_msa_nodes<<<msa_blocks, MSA_THREADS, 0, stream>>>(t, r, false, index, out);
         cudaMemsetAsync(r.pool_next, 0, sizeof(int), stream);
         precessing_resolve<<<(max_rows + 63) / 64, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
     }
-    // the rows of the MSA waveform, or of the MSA fallback (their modes are set up in the finish), or all
+    precessing_valid<<<blocks, 64, 0, stream>>>(r, count, index, out);
+    // the rows of the MSA waveform, or of the MSA fallback (their modes are set up after the finish), or all
     copr32_kernel<<<max_rows, COPR_THREADS, 0, stream>>>(t, r, count,
                                                         t.waveform == XPHM_SPINTAYLOR && ps.side ? COPR_MSA : COPR_ALL);
     if (t.waveform == XPHM_SPINTAYLOR)
