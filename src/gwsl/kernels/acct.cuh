@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstring>
 #include <vector>
 
 #include "precessing.h"
@@ -85,7 +86,52 @@ struct AcctTables {
     const float4* constants;
     const int* order;           // (n_detectors, n_nodes - 1)
     int longest;                // the bins of the longest interval
+    // the nonzero coefficients of K1 and KK, in the dense order: of node j (or pair q) term i at [i * n + j] (or
+    // [i * n_pairs + q]), with its value (as the bits of a float) and the moment it multiplies (without the harmonic)
+    const int2* k1;
+    const int* k1_n;
+    const int2* kq;
+    const int* kq_n;
 };
+
+// The lists of the nonzero coefficients of K1 and KK (host copies) for acct_sums
+inline void acct_lists(const PrecessingTables& t, const float* k1, const float* kk, std::vector<int2>& k1_list,
+                       std::vector<int>& k1_n, std::vector<int2>& kq_list, std::vector<int>& kq_n) {
+    const int n = t.n_nodes, n_int = n - 1, np = n * (n + 1) / 2;
+    auto bits = [](float x) {
+        int i;
+        memcpy(&i, &x, sizeof(i));
+        return i;
+    };
+    k1_n.assign(n, 0);
+    kq_n.assign(np, 0);
+    std::vector<std::vector<int2>> a(n), b(np);
+    for (int j = 0; j < n; ++j)
+        for (int iv = 0; iv < n_int; ++iv)
+            for (int m = 0; m < N_PHI; ++m) {
+                const float v = k1[(iv * N_PHI + m) * n + j];
+                if (v != 0.0f) a[j].push_back(int2{bits(v), iv * N_MOMENTS + m * N_HARMONICS});
+            }
+    for (int q = 0; q < np; ++q)
+        for (int iv = 0; iv < n_int; ++iv)
+            for (int p = 0; p < N_PHI_PAIRS; ++p) {
+                const float v = kk[(iv * N_PHI_PAIRS + p) * np + q];
+                if (v != 0.0f) b[q].push_back(int2{bits(v), iv * N_MOMENTS + N_PHI * N_HARMONICS + p * 7});
+            }
+    int most = 0, most_q = 0;
+    for (int j = 0; j < n; ++j) most = std::max(most, (int)a[j].size());
+    for (int q = 0; q < np; ++q) most_q = std::max(most_q, (int)b[q].size());
+    k1_list.assign((size_t)std::max(most, 1) * n, int2{0, 0});
+    kq_list.assign((size_t)std::max(most_q, 1) * np, int2{0, 0});
+    for (int j = 0; j < n; ++j) {
+        k1_n[j] = (int)a[j].size();
+        for (size_t i = 0; i < a[j].size(); ++i) k1_list[i * n + j] = a[j][i];
+    }
+    for (int q = 0; q < np; ++q) {
+        kq_n[q] = (int)b[q].size();
+        for (size_t i = 0; i < b[q].size(); ++i) kq_list[i * np + q] = b[q][i];
+    }
+}
 
 // The constants on the host from the tables of the fiducial (host copies; see PrecessingTables). Returns the largest
 // difference of phi from the polynomials of cheb1 (they are used only if it is small).
@@ -420,17 +466,64 @@ __global__ void __launch_bounds__(ACCT_THREADS, 2) acct_kernel(PrecessingTables 
     }
 }
 
-// The sums of each (row, detector) from its moments (precessing_sum). Grid (rows, detectors).
-__global__ void __launch_bounds__(128) acct_sums(PrecessingTables t, const float* M, const int* count, float* sums) {
+// The sums of each (row, detector) from its moments, as precessing_sum makes them, as the reference design's acc_sums: a
+// thread is a group of up to 4 outputs that read the same coefficients of S_j (or S_j S_k), each coefficient once, over
+// the nonzero coefficients only. Grid (rows, detectors).
+constexpr int ACCT_SUMS_THREADS = 160;
+
+__global__ void __launch_bounds__(ACCT_SUMS_THREADS) acct_sums(PrecessingTables t, AcctTables at, const float* M,
+                                                              const int* count, float* sums) {
     extern __shared__ float acct_moments[];
-    const int j = blockIdx.x, d = blockIdx.y, D = t.n_detectors, n_int = t.n_nodes - 1;
+    const int j = blockIdx.x, d = blockIdx.y, D = t.n_detectors, n = t.n_nodes, n_int = n - 1, np = n * (n + 1) / 2;
     if (j >= *count) return;
     const float* src = M + ((size_t)j * D + d) * n_int * N_MOMENTS;
     for (int i = threadIdx.x; i < n_int * N_MOMENTS; i += blockDim.x) acct_moments[i] = src[i];
     __syncthreads();
-    const int size = precessing_sums_size(t);
-    float* out = sums + ((size_t)j * D + d) * size;
-    for (int i = threadIdx.x; i < size; i += blockDim.x) out[i] = precessing_sum(t, nullptr, acct_moments, i);
+    const float* mom = acct_moments;
+    float* o = sums + ((size_t)j * D + d) * precessing_sums_size(t);
+    const int ty = 4, tz = 2 * n, tg = 2 * n, tq = 2 * np;
+    const int y0 = N_HARMONICS, t0 = y0 + 8 * n, q0 = t0 + 7 * n;
+    for (int task = threadIdx.x; task < ty + tz + tg + tq; task += blockDim.x) {
+        float s[4] = {0.f, 0.f, 0.f, 0.f};
+        if (task < ty) {                    // the sums of 4 harmonics: phi_0 + phi_1 = 1
+            const int c0 = 4 * task, nc = task == 3 ? 3 : 4;
+            for (int iv = 0; iv < n_int; ++iv)
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    if (c < nc) s[c] += mom[iv * N_MOMENTS + c0 + c] + mom[iv * N_MOMENTS + N_HARMONICS + c0 + c];
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                if (c < nc) o[c0 + c] = s[c];
+        } else if (task < ty + tz + tg) {   // S_j times the harmonics of z (8: two tasks of 4) or of G (7: 4 + 3)
+            const int q = task - ty, zpart = q < tz, jj = (zpart ? q : q - tz) >> 1, half = q & 1;
+            const int c0 = zpart ? 4 * half : 8 + 4 * half, nc = zpart ? 4 : (half ? 3 : 4);
+            const int out0 = zpart ? y0 + jj * 8 + 4 * half : t0 + jj * 7 + 4 * half;
+            for (int i = 0, ni = at.k1_n[jj]; i < ni; ++i) {
+                const int2 rec = at.k1[i * n + jj];
+                const float k1 = __int_as_float(rec.x);
+                const float* mm = mom + rec.y + c0;
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    if (c < nc) s[c] += k1 * mm[c];
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                if (c < nc) o[out0 + c] = s[c];
+        } else {                            // S_j S_k times the 7 harmonics of G (4 + 3), pairs j <= k
+            const int q = task - (ty + tz + tg), pr = q >> 1, half = q & 1, c0 = 4 * half, nc = half ? 3 : 4;
+            for (int i = 0, ni = at.kq_n[pr]; i < ni; ++i) {
+                const int2 rec = at.kq[i * np + pr];
+                const float kk = __int_as_float(rec.x);
+                const float* mm = mom + rec.y + c0;
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    if (c < nc) s[c] += kk * mm[c];
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                if (c < nc) o[q0 + pr * 7 + c0 + c] = s[c];
+        }
+    }
 }
 
 #undef GWSL_ACCT_EDGE

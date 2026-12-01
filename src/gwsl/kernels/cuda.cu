@@ -661,11 +661,12 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
     t.phasors = q;
     t.pre = v;
     // the constants of acct_kernel, where phi is the spline basis that its Chebyshev moments assume
-    *at = AcctTables{nullptr, nullptr, 0};
+    *at = AcctTables{};
     if (t.n_nodes > 1 && !getenv("GWSL_NO_ACCT")) {
         const size_t D = t.n_detectors, B = t.n_bins;
         std::vector<float> widths(B), a0(D * 5 * B * 2), a1(a0.size()), b0(D * 25 * B * 2), b1(b0.size()), b2(b0.size()),
-            phi(D * B * N_PHI), range(D * t.n_nodes);
+            phi(D * B * N_PHI), range(D * t.n_nodes), k1((size_t)(t.n_nodes - 1) * N_PHI * t.n_nodes),
+            kk((size_t)(t.n_nodes - 1) * N_PHI_PAIRS * (t.n_nodes * (t.n_nodes + 1) / 2));
         auto get = [&](std::vector<float>& h, const float* dev) {
             cudaMemcpyAsync(h.data(), dev, sizeof(float) * h.size(), cudaMemcpyDeviceToHost, stream);
         };
@@ -677,6 +678,8 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
         get(b2, t.b2);
         get(phi, t.phi);
         get(range, t.range);
+        get(k1, t.k1);
+        get(kk, t.kk);
         cudaStreamSynchronize(stream);
         std::vector<float> constants;
         std::vector<int> order;
@@ -684,13 +687,24 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
         const double worst = acct_constants(t, widths.data(), a0.data(), a1.data(), b0.data(), b1.data(), b2.data(),
                                             phi.data(), range.data(), constants, order, &longest);
         if (worst < 1e-6) {
+            std::vector<int2> k1_list, kq_list;
+            std::vector<int> k1_n, kq_n;
+            acct_lists(t, k1.data(), kk.data(), k1_list, k1_n, kq_list, kq_n);
             float4* c = static_cast<float4*>(take(sizeof(float) * constants.size()));
             int* o = static_cast<int*>(take(sizeof(int) * order.size()));
-            if (!c || !o) return false;
+            int2* l1 = static_cast<int2*>(take(sizeof(int2) * k1_list.size()));
+            int2* lq = static_cast<int2*>(take(sizeof(int2) * kq_list.size()));
+            int* n1 = static_cast<int*>(take(sizeof(int) * k1_n.size()));
+            int* nq = static_cast<int*>(take(sizeof(int) * kq_n.size()));
+            if (!c || !o || !l1 || !lq || !n1 || !nq) return false;
             cudaMemcpyAsync(c, constants.data(), sizeof(float) * constants.size(), cudaMemcpyHostToDevice, stream);
             cudaMemcpyAsync(o, order.data(), sizeof(int) * order.size(), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(l1, k1_list.data(), sizeof(int2) * k1_list.size(), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(lq, kq_list.data(), sizeof(int2) * kq_list.size(), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(n1, k1_n.data(), sizeof(int) * k1_n.size(), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(nq, kq_n.data(), sizeof(int) * kq_n.size(), cudaMemcpyHostToDevice, stream);
             cudaStreamSynchronize(stream);
-            *at = AcctTables{c, o, longest};
+            *at = AcctTables{c, o, longest, l1, n1, lq, nq};
         } else {
             fprintf(stderr, "precessing: phi is not the spline basis of acct_kernel (difference %g)\n", worst);
         }
