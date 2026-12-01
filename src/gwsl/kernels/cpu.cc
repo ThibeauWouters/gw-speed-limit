@@ -1,5 +1,7 @@
 // The binned likelihood as an XLA custom call on the CPU: the points are spread over threads with OpenMP, and each
 // runs the four steps of likelihood.h in turn.
+#include <omp.h>
+
 #include <vector>
 
 #include "bindings.h"
@@ -185,9 +187,10 @@ static ffi::Error latent_stage_cpu(Floats u0, Floats l0, Floats log_x0, ffi::Buf
             }
         }
     };
-    iterations->typed_data()[0] = latent_stage(s, c, planes, d, seed, log_x0.typed_data()[0], u0.typed_data(),
-                                               l0.typed_data(), dead_u->typed_data(), dead_l->typed_data(),
-                                               live_u->typed_data(), live_l->typed_data(), evaluate);
+    CpuMover<decltype(evaluate)> mover(s, c, planes, d, seed, evaluate);
+    iterations->typed_data()[0] = latent_stage(s, (int)planes.size() / 4, d, seed, log_x0.typed_data()[0],
+                                               u0.typed_data(), l0.typed_data(), dead_u->typed_data(),
+                                               dead_l->typed_data(), live_u->typed_data(), live_l->typed_data(), mover);
     for (ThreadState* p : states) delete p;
     return ffi::Error::Success();
 }

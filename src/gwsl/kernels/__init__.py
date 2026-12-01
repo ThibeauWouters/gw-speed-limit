@@ -155,7 +155,8 @@ def binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_detectors,
     return CompiledLikelihood(arrays, attributes, n_bins, t["linear_free"])
 
 
-CHART_SIZE = 53
+MAX_DIMENSIONS = 14
+CHART_SIZE = 2 + 2 * MAX_DIMENSIONS + 13 + 9 + 3 + 3 + 3
 
 
 def chart_array(coordinates, box):
@@ -166,8 +167,8 @@ def chart_array(coordinates, box):
     prior = coordinates.prior
     tidal = isinstance(prior, TidalPrior)
     keys = list(coordinates.sampled)
-    lo = np.zeros(10)
-    width = np.ones(10)
+    lo = np.zeros(MAX_DIMENSIONS)
+    width = np.ones(MAX_DIMENSIONS)
     lo[: len(keys)] = [box[k][0] for k in keys]
     width[: len(keys)] = [box[k][1] - box[k][0] for k in keys]
     b = prior.bounds
