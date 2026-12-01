@@ -1,0 +1,362 @@
+// The binned likelihood of the seventh rung, for one set of parameters, in single precision.
+//
+// The computation for a set of parameters is split into four steps, each a loop over independent items, such that
+// the CPU (cpu.cc) runs the loops in turn and the GPU (cuda.cu) spreads each over the 32 threads of a warp:
+//
+//   1. the edges of the bins: the waveform's amplitude ratio to the fiducial and phase difference to it, and their
+//      contribution to the linear-free time shift;
+//   2. the bins of each detector: the contributions to <d | h> and <h | h>;
+//   3. the sums over the bins that the marginalisation needs ("moments");
+//   4. the marginalisation over the phase and the calibration, from the moments.
+//
+// Steps 1 to 3 write to a workspace of each set of parameters, whose layout is given by Workspace. Everything follows
+// gwsl.relbin.float32_binned_likelihood, gwsl.coordinates.linear_free_shift and gwsl.calibration.marginal.
+#pragma once
+
+#include "nrtidal.h"
+
+namespace gwsl {
+
+constexpr int MAX_DETECTORS = 3;
+constexpr int MAX_NODES = 10;                   // the nodes of the calibration spline of a detector
+constexpr float OMEGA_EARTH = 7.292115855e-5f;  // [rad / s]
+constexpr float SPEED_OF_LIGHT = 299792458.0f;  // [m / s]
+
+// The parameters of a point, in the order of the rows of the input (the tidal deformabilities are ignored for
+// IMRPhenomD)
+enum { M_C, Q, CHI_1, CHI_2, LAMBDA_1, LAMBDA_2, D_L, IOTA, RA, DEC, PSI, T_C, N_PARAMETERS };
+
+// The waveform models
+enum { IMRPHENOMD, IMRPHENOMD_NRTIDALV2 };
+
+// The data of the binned likelihood for a fiducial (built in gwsl.kernels from gwsl.relbin's summary data)
+struct Tables {
+    const float* edges;       // (n_edges, 4): f, 1 / A_fiducial (0 where it vanishes), phase of the fiducial,
+                              // weight of the edge in the linear-free time shift
+    const float* widths;      // (n_bins,): the width of each bin [Hz]
+    const float* bins;        // (n_detectors, n_bins, 7): Re A0, Im A0, Re A1, Im A1, B0, B1, B2
+    const float* detectors;   // (n_detectors, 13): the response tensor, the vertex [m], the fiducial's arrival time [s]
+    const float* basis;       // (n_detectors, n_bins, n_nodes): the calibration spline at the centres of the bins
+    const float* variances;   // (n_detectors, 2, n_nodes): the prior variances of the amplitude and phase at the nodes
+    QNMTables qnm;
+    int waveform;                               // IMRPHENOMD or IMRPHENOMD_NRTIDALV2
+    int n_edges, n_bins, n_detectors, n_nodes;  // n_nodes = 0: no calibration
+    float f_ref, df, gmst, inv_scale;           // inv_scale: 1 / the largest amplitude of the fiducial
+    float shift_max;                            // the bound of the linear-free time shift [s]; 0: no shift
+    float calibration_shift_max;                // the validity bound of the calibration expansion [sigma]
+};
+
+// The layout of the workspace of one point
+struct Workspace {
+    float* edges;    // (n_edges, 2): amplitude ratio, phase difference
+    float* bins;     // (n_detectors, n_bins, 3): Re and Im of the contribution to <d | h>, contribution to <h | h>
+    float* moments;  // (n_moments,)
+};
+
+GWSL_HD int n_moments(const Tables& t) {
+    int n = t.n_nodes;
+    return 3 + (n > 0 ? t.n_detectors * (3 * n + n * (n + 1) / 2) : 0);
+}
+
+GWSL_HD int workspace_size(const Tables& t) {
+    return 2 * t.n_edges + 3 * t.n_detectors * t.n_bins + n_moments(t);
+}
+
+GWSL_HD Workspace workspace(const Tables& t, float* base) {
+    Workspace w;
+    w.edges = base;
+    w.bins = w.edges + 2 * t.n_edges;
+    w.moments = w.bins + 3 * t.n_detectors * t.n_bins;
+    return w;
+}
+
+// --------------------------------------------------------------------------------------------------- step 1: edges
+
+// The waveform of a point: IMRPhenomD, or IMRPhenomD_NRTidalv2 on top of it
+struct Waveform {
+    NRTidal model;
+    bool tidal;
+};
+
+GWSL_HD Waveform setup_waveform(const Tables& t, const float* p) {
+    Waveform w;
+    w.tidal = t.waveform == IMRPHENOMD_NRTIDALV2;
+    if (w.tidal)
+        w.model = nrtidal_setup(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_1], p[LAMBDA_2], t.f_ref, t.df, t.qnm);
+    else
+        w.model.bbh = phenomd_setup(p[M_C], p[Q], p[CHI_1], p[CHI_2], t.f_ref, t.df, t.qnm);
+    return w;
+}
+
+// The amplitude ratio and phase difference to the fiducial at edge e; returns the edge's term of the linear-free
+// shift (times 2 pi).
+GWSL_HD float edge(const Tables& t, const Waveform& w, int e, float* out) {
+    const float* x = t.edges + 4 * e;
+    float amplitude, phase;
+    if (w.tidal) nrtidal_amplitude_phase(w.model, x[0], &amplitude, &phase);
+    else phenomd_amplitude_phase(w.model.bbh, x[0], &amplitude, &phase);
+    out[0] = amplitude * t.inv_scale * x[1];
+    out[1] = phase - x[2];
+    return x[3] * out[1];
+}
+
+// ---------------------------------------------------------------------------------------------- step 2: the bins
+
+struct Response {
+    float f_plus, f_cross, delay;
+};
+
+// The antenna patterns and time delay of detector d (gwsl.detectors.response)
+GWSL_HD Response response(const Tables& t, int d, float ra, float dec, float psi, float gmst) {
+    const float* tensor = t.detectors + 13 * d;
+    const float* vertex = tensor + 9;
+    float phi = ra - gmst, theta = PI / 2.0f - dec;
+    float u[3] = {cosf(phi) * cosf(theta), cosf(theta) * sinf(phi), -sinf(theta)};
+    float v[3] = {-sinf(phi), cosf(phi), 0.0f};
+    float m[3], n[3];
+    for (int i = 0; i < 3; i++) {
+        m[i] = -u[i] * sinf(psi) - v[i] * cosf(psi);
+        n[i] = -u[i] * cosf(psi) + v[i] * sinf(psi);
+    }
+    Response r = {0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) {
+            r.f_plus += tensor[3 * i + j] * (m[i] * m[j] - n[i] * n[j]);
+            r.f_cross += tensor[3 * i + j] * (m[i] * n[j] + n[i] * m[j]);
+        }
+    float direction[3] = {sinf(theta) * cosf(phi), sinf(theta) * sinf(phi), cosf(theta)};
+    r.delay = -(direction[0] * vertex[0] + direction[1] * vertex[1] + direction[2] * vertex[2]) / SPEED_OF_LIGHT;
+    return r;
+}
+
+// What the bins of a point need besides the edges: the time of arrival with the linear-free shift, and the detector
+// response
+struct Extrinsic {
+    float t_c, cos_iota, plus, inv_distance;
+    Response response[MAX_DETECTORS];
+};
+
+// The linear-free time shift from the sum of the edges' terms (gwsl.coordinates.linear_free_shift)
+GWSL_HD float linear_free_shift(const Tables& t, float sum) {
+    if (t.shift_max <= 0.0f) return 0.0f;
+    float s = sum / (2.0f * PI);
+    return fminf(fmaxf(s, -t.shift_max), t.shift_max);
+}
+
+GWSL_HD Extrinsic extrinsic(const Tables& t, const float* p, float shift) {
+    Extrinsic x;
+    x.t_c = p[T_C] + shift;
+    x.cos_iota = cosf(p[IOTA]);
+    x.plus = 0.5f * (1.0f + x.cos_iota * x.cos_iota);
+    x.inv_distance = 1.0f / p[D_L];
+    float gmst = t.gmst + OMEGA_EARTH * x.t_c;
+    for (int d = 0; d < t.n_detectors; d++) x.response[d] = response(t, d, p[RA], p[DEC], p[PSI], gmst);
+    return x;
+}
+
+// The contributions of bin b of detector d to <d | h> and <h | h> (item i = d n_bins + b)
+GWSL_HD void bin(const Tables& t, const Extrinsic& x, const float* edges, int i, float* out) {
+    int d = i / t.n_bins, b = i - d * t.n_bins;
+    const float* y = t.bins + 7 * i;
+    float t_0 = t.detectors[13 * d + 12];
+    float dt = (x.t_c + x.response[d].delay) - t_0;
+    float r[2][2];                                               // the ratio at the two edges: real, imaginary
+    for (int k = 0; k < 2; k++) {
+        const float* e = edges + 2 * (b + k);
+        float angle = e[1] - (2.0f * PI) * t.edges[4 * (b + k)] * dt;
+        r[k][0] = e[0] * cosf(angle);
+        r[k][1] = e[0] * sinf(angle);
+    }
+    float inv_width = 1.0f / t.widths[b];
+    float r0[2] = {0.5f * (r[1][0] + r[0][0]), 0.5f * (r[1][1] + r[0][1])};
+    float r1[2] = {(r[1][0] - r[0][0]) * inv_width, (r[1][1] - r[0][1]) * inv_width};
+    // factor = (F_+ (1 + cos^2 iota) / 2 - i F_x cos iota) / d_L
+    float f_re = x.response[d].f_plus * x.plus * x.inv_distance, f_im = -x.response[d].f_cross * x.cos_iota * x.inv_distance;
+    float s_re = r0[0] * y[0] - r0[1] * y[1] + r1[0] * y[2] - r1[1] * y[3];
+    float s_im = r0[0] * y[1] + r0[1] * y[0] + r1[0] * y[3] + r1[1] * y[2];
+    out[0] = f_re * s_re - f_im * s_im;
+    out[1] = f_re * s_im + f_im * s_re;
+    out[2] = (f_re * f_re + f_im * f_im)
+           * (y[4] * (r0[0] * r0[0] + r0[1] * r0[1]) + 2.0f * y[5] * (r0[0] * r1[0] + r0[1] * r1[1])
+              + y[6] * (r1[0] * r1[0] + r1[1] * r1[1]));
+}
+
+// ---------------------------------------------------------------------------------------------- step 3: moments
+//
+// 0, 1, 2: Re and Im of z = sum <d | h> and sum <h | h> over the bins of all detectors. With calibration, then for
+// each detector: Re S^T z_d, Im S^T z_d, S^T h_d, and the upper triangle of S^T diag(h_d) S, where S is the spline
+// basis at the bins.
+
+GWSL_HD float moment(const Tables& t, const float* bins, int m) {
+    if (m < 3) {
+        float s = 0.0f;
+        for (int i = 0; i < t.n_detectors * t.n_bins; i++) s += bins[3 * i + (m == 2 ? 2 : m)];
+        return s;
+    }
+    int n = t.n_nodes, per = 3 * n + n * (n + 1) / 2;
+    m -= 3;
+    int d = m / per;
+    m -= d * per;
+    const float* basis = t.basis + d * t.n_bins * n;
+    const float* z = bins + 3 * d * t.n_bins;
+    float s = 0.0f;
+    if (m < 3 * n) {                           // a projection: component (m / n) of the bins onto node (m % n)
+        int c = m / n, k = m - c * n;
+        for (int b = 0; b < t.n_bins; b++) s += basis[b * n + k] * z[3 * b + c];
+        return s;
+    }
+    m -= 3 * n;                                // the entry (k, l), l >= k, of the upper triangle, row by row
+    int k = 0;
+    while (m >= n - k) {
+        m -= n - k;
+        k++;
+    }
+    int l = k + m;
+    for (int b = 0; b < t.n_bins; b++) s += basis[b * n + k] * z[3 * b + 2] * basis[b * n + l];
+    return s;
+}
+
+// ------------------------------------------------------------------------------------------- step 4: marginalise
+
+// ln I_0(x) and I_1(x) / I_0(x), x >= 0
+GWSL_HD float log_i0(float x) {
+    if (x > 12.0f) {
+        float r = 1.0f / x;
+        float s = 1.0f + r * (0.125f + r * (9.0f / 128.0f + r * (225.0f / 3072.0f + r * (11025.0f / 98304.0f))));
+        return x - 0.5f * logf(2.0f * PI * x) + logf(s);
+    }
+    float y = 0.25f * x * x, term = 1.0f, s = 1.0f;
+    for (int k = 1; k < 40 && term > 1e-8f * s; k++) {
+        term *= y / (float)(k * k);
+        s += term;
+    }
+    return logf(s);
+}
+
+GWSL_HD float i1_over_i0(float x) {
+    if (x > 12.0f) {
+        float r = 1.0f / x;
+        return 1.0f - r * (0.5f + r * (0.125f + r * (0.125f + r * (25.0f / 128.0f))));
+    }
+    float y = 0.25f * x * x, t0 = 1.0f, s0 = 1.0f, t1 = 0.5f * x, s1 = 0.5f * x;
+    for (int k = 1; k < 40 && t0 > 1e-8f * s0; k++) {
+        t0 *= y / (float)(k * k);
+        s0 += t0;
+        t1 *= y / (float)(k * (k + 1));
+        s1 += t1;
+    }
+    return s1 / s0;
+}
+
+// The Cholesky factor L (lower, row-major n x n) of a symmetric matrix A; returns false if A is not positive definite
+GWSL_HD bool cholesky(float* a, int n) {
+    for (int j = 0; j < n; j++) {
+        float s = a[j * n + j];
+        for (int k = 0; k < j; k++) s -= a[j * n + k] * a[j * n + k];
+        if (!(s > 0.0f)) return false;
+        float l = sqrtf(s);
+        a[j * n + j] = l;
+        for (int i = j + 1; i < n; i++) {
+            float v = a[i * n + j];
+            for (int k = 0; k < j; k++) v -= a[i * n + k] * a[j * n + k];
+            a[i * n + j] = v / l;
+        }
+    }
+    return true;
+}
+
+// Solve L L^T x = b in place
+GWSL_HD void cholesky_solve(const float* l, int n, float* b) {
+    for (int i = 0; i < n; i++) {
+        float v = b[i];
+        for (int k = 0; k < i; k++) v -= l[i * n + k] * b[k];
+        b[i] = v / l[i * n + i];
+    }
+    for (int i = n - 1; i >= 0; i--) {
+        float v = b[i];
+        for (int k = i + 1; k < n; k++) v -= l[k * n + i] * b[k];
+        b[i] = v / l[i * n + i];
+    }
+}
+
+// The log likelihood, marginalised over the phase and, with calibration, over the calibration (the second-order
+// expansion of gwsl.calibration.marginal, with its fallback to the likelihood at the mean of the prior)
+GWSL_HD float marginalise(const Tables& t, const float* moments) {
+    float z_re = moments[0], z_im = moments[1], h = moments[2];
+    float az = sqrtf(z_re * z_re + z_im * z_im);
+    float log_l0 = log_i0(az) - 0.5f * h;
+    if (t.n_nodes == 0) return log_l0;
+
+    int n = t.n_nodes, per = 3 * n + n * (n + 1) / 2, n_blocks = 2 * t.n_detectors;
+    float u_re = z_re / az, u_im = z_im / az;
+    float r = i1_over_i0(az), r_prime = 1.0f - r / az - r * r;
+    float C[2] = {r / az, r_prime};
+    // for each block (amplitude, phase of each detector) and node: g, and the two columns v, w of U
+    float g[2 * MAX_DETECTORS * MAX_NODES], v[2 * MAX_DETECTORS * MAX_NODES], w[2 * MAX_DETECTORS * MAX_NODES];
+    float dg[2 * MAX_DETECTORS * MAX_NODES], dv[2 * MAX_DETECTORS * MAX_NODES], dw[2 * MAX_DETECTORS * MAX_NODES];
+    float log_det = 0.0f, block[MAX_NODES * MAX_NODES];
+    for (int d = 0; d < t.n_detectors; d++) {
+        const float* m = moments + 3 + d * per;
+        const float* gram = m + 3 * n;
+        for (int k = 0; k < n; k++) {
+            // dz_A = conj(u) (S^T z)_k; dz_phi = -i dz_A
+            float a_re = u_re * m[k] + u_im * m[n + k], a_im = u_re * m[n + k] - u_im * m[k];
+            int ia = 2 * d * n + k, ip = ia + n;
+            w[ia] = a_re;
+            v[ia] = a_im;
+            w[ip] = a_im;
+            v[ip] = -a_re;
+            g[ia] = r * w[ia] - m[2 * n + k];
+            g[ip] = r * w[ip];
+        }
+        for (int part = 0; part < 2; part++) {
+            const float* s2 = t.variances + (2 * d + part) * n;
+            for (int k = 0, idx = 0; k < n; k++)
+                for (int l = k; l < n; l++, idx++) block[k * n + l] = block[l * n + k] = gram[idx];
+            for (int k = 0; k < n; k++) {
+                block[k * n + k] += 1.0f / s2[k];
+                log_det += logf(s2[k]);
+            }
+            if (!cholesky(block, n)) return log_l0;
+            for (int k = 0; k < n; k++) log_det += 2.0f * logf(block[k * n + k]);
+            int o = (2 * d + part) * n;
+            for (int k = 0; k < n; k++) {
+                dg[o + k] = g[o + k];
+                dv[o + k] = v[o + k];
+                dw[o + k] = w[o + k];
+            }
+            cholesky_solve(block, n, dg + o);
+            cholesky_solve(block, n, dv + o);
+            cholesky_solve(block, n, dw + o);
+        }
+    }
+    // the rank-two correction: K = I - C (U^T M^-1 U), shift = M^-1 g + M^-1 U K^-1 C U^T M^-1 g
+    int size = n_blocks * n;
+    float utdu[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}}, utdg[2] = {0.0f, 0.0f};
+    for (int i = 0; i < size; i++) {
+        utdu[0][0] += v[i] * dv[i];
+        utdu[0][1] += v[i] * dw[i];
+        utdu[1][0] += w[i] * dv[i];
+        utdu[1][1] += w[i] * dw[i];
+        utdg[0] += v[i] * dg[i];
+        utdg[1] += w[i] * dg[i];
+    }
+    float K[2][2] = {{1.0f - C[0] * utdu[0][0], -C[0] * utdu[0][1]}, {-C[1] * utdu[1][0], 1.0f - C[1] * utdu[1][1]}};
+    float det_k = K[0][0] * K[1][1] - K[0][1] * K[1][0];
+    float rhs[2] = {C[0] * utdg[0], C[1] * utdg[1]};
+    float y[2] = {(K[1][1] * rhs[0] - K[0][1] * rhs[1]) / det_k, (K[0][0] * rhs[1] - K[1][0] * rhs[0]) / det_k};
+    log_det += logf(fmaxf(det_k, 1e-30f));
+    float g_shift = 0.0f, worst = 0.0f;
+    for (int i = 0; i < size; i++) {
+        float shift = dg[i] + dv[i] * y[0] + dw[i] * y[1];
+        g_shift += g[i] * shift;
+        int d = i / (2 * n), part = (i / n) % 2, k = i % n;
+        float sigma = sqrtf(t.variances[(2 * d + part) * n + k]);
+        worst = fmaxf(worst, fabsf(shift) / sigma);
+    }
+    float out = log_l0 + 0.5f * g_shift - 0.5f * log_det;
+    bool ok = det_k > 0.0f && worst < t.calibration_shift_max && isfinite(out);
+    return ok ? out : log_l0;
+}
+
+}  // namespace gwsl

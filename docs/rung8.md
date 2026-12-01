@@ -1,0 +1,45 @@
+# Rung 8: the likelihood as a compiled kernel
+
+From the fifth rung on, the sampler spends almost all of its time in the binned likelihood, which JAX compiles from
+the same description for every device. The eighth rung replaces it with a kernel written for the device: the same
+likelihood, in single precision, computed by hand-written C++ that runs on the CPU and, compiled with CUDA, on the
+GPU. Everything else (the search, the refits of the fiducial with the exact likelihood, the coordinates, the prior and
+the sampler of the seventh rung) is unchanged, and the kernel is called from the loop of the sampler as an XLA custom
+call, so that the run is still a single compiled program.
+
+## The kernel
+
+The kernel (`gwsl.kernels`) computes, for a batch of points, what the likelihood of the seventh rung computes: the
+waveform (IMRPhenomD or IMRPhenomD_NRTidalv2) at the edges of the bins, its amplitude ratio and phase difference to the
+fiducial, the contributions of each bin to $\langle d | h \rangle$ and $\langle h | h \rangle$ in each detector, and the
+marginalisation over the phase and the calibration. The waveforms follow ripple term by term (`phenomd.h`, `nrtidal.h`),
+with the derivatives that ripple takes by automatic differentiation at the transition frequencies written out, and agree
+with ripple run in single precision to the rounding of single precision. Since the kernel has the phase of the waveform
+at the edges of the bins, it also returns the linear-free time shift of the fourth rung, which the coordinates otherwise
+compute with a second evaluation of the waveform.
+
+The computation of a point is split into four steps, each a loop over independent items (`likelihood.h`): the edges
+of the bins, the bins of each detector, the sums over the bins that the marginalisation over the calibration needs,
+and the marginalisation itself. On the CPU (`cpu.cc`), the points are spread over threads, each of which runs the
+steps in turn. On the GPU (`cuda.cu`), each point has a warp of 32 threads, which share the items of each step. The
+two use the same source for every step, such that the CPU and the GPU compute the same thing.
+
+## Check
+
+On simulated data with a signal like GW150914, and with one like GW170817 from 40 Hz, at 1000 points around the
+signal, the kernel differs from the likelihood in double precision by no more than the single-precision likelihood of
+the third rung does. Within 20 of the largest $\ln \mathcal{L}$:
+
+| | single precision (JAX) | kernel |
+|---|---|---|
+| IMRPhenomD | 0.015 (largest 0.057) | 0.014 (largest 0.048) |
+| IMRPhenomD_NRTidalv2 | 0.024 (largest 0.079) | 0.012 (largest 0.063) |
+
+(the standard deviation of the difference, and its largest absolute value). Marginalised over the calibration, the
+kernel agrees with the single-precision likelihood to the same level, and its linear-free shift is that of the
+coordinates to 2 μs. The tests run on the CPU and on the GPU.
+
+```bash
+gwsl run GW150914 --rung 8 --seeds 1 2 3 --out results
+gwsl run GW170817 --rung 8 --seeds 1 2 3 --out results
+```

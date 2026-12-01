@@ -152,8 +152,10 @@ class SamplingCoordinates:
         iota = b["theta_jn"] if self.precessing else b["iota"]
         return b["M_c"] ** (5 / 6) * network_response(self.weights, self.gmst, ra, dec, b["psi"], iota)
 
-    def to_prior(self, c):
-        """Map the sampling coordinates to those of the prior; also returns the log of the Jacobian of the map."""
+    def to_prior(self, c, shift=None):
+        """Map the sampling coordinates to those of the prior; also returns the log of the Jacobian of the map. The
+        linear-free shift is that of the fiducial unless ``shift`` gives its value (see ``gwsl.kernels``, which
+        computes it together with the likelihood)."""
         b = {k: v for k, v in c.items() if k not in self.new.values()}
         q = jnp.exp(c["lnq"])
         b["q"] = q
@@ -169,7 +171,7 @@ class SamplingCoordinates:
             log_jacobian = log_jacobian + jnp.log((1 + q) * (hi - lo))
         scale = self._scale(b)
         b["d_L"] = c["d_hat"] * scale
-        b[self.time] = c["tau"] + self._shift(b)
+        b[self.time] = c["tau"] + (self._shift(b) if shift is None else shift)
         return b, log_jacobian + jnp.log(scale)
 
     def from_prior(self, b):
@@ -188,13 +190,15 @@ class SamplingCoordinates:
         c["tau"] = b[self.time] - self._shift(b)
         return c
 
-    def to_physical(self, c):
-        """Map the sampling coordinates to the physical parameters used by the likelihood."""
-        return self.prior.to_physical(self.to_prior(c)[0])
+    def to_physical(self, c, shift=None):
+        """Map the sampling coordinates to the physical parameters used by the likelihood (``shift`` as in
+        ``to_prior``)."""
+        return self.prior.to_physical(self.to_prior(c, shift)[0])
 
-    def log_prior(self, c):
-        """The log prior density in the sampling coordinates (minus infinity outside the prior)."""
-        b, log_jacobian = self.to_prior(c)
+    def log_prior(self, c, shift=None):
+        """The log prior density in the sampling coordinates (minus infinity outside the prior; ``shift`` as in
+        ``to_prior``)."""
+        b, log_jacobian = self.to_prior(c, shift)
         inside = (c["lnq"] < 0) & (c["d_hat"] > 0)
         if self.precessing:
             for k in ("cos_tilt_1", "cos_tilt_2", "cos_theta_jn"):

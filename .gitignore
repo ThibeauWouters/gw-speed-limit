@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 site/
 outputs/
+
+# the compiled kernels (gwsl.kernels.build)
+src/gwsl/kernels/*.so
