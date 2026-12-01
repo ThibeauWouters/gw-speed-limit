@@ -52,6 +52,9 @@ struct DEMove {
     float jitter[MAX_DIMENSIONS];
 };
 
+// The random numbers that draw_move takes: the move q of a stream starts at its number q move_draws(d)
+GWSL_HD int move_draws(int d) { return 5 + d + 2 * ((d + 1) / 2); }
+
 GWSL_HD DEMove draw_move(Random& r, int n_donors, int d) {
     const float gamma_0 = 2.38f / sqrtf(2.0f * fmaxf(1.0f, 0.9f * (float)d));
     DEMove m;
@@ -70,12 +73,46 @@ GWSL_HD DEMove draw_move(Random& r, int n_donors, int d) {
     return m;
 }
 
+// A coordinate of a proposal, from the difference of the donors in it
+GWSL_HD float move_coordinate(float x, float difference, float gamma, float jitter, bool moves) {
+    return moves ? x + gamma * difference + jitter : x;
+}
+
 // The proposal of a move from x; returns whether it is inside the unit cube
 GWSL_HD bool propose(const DEMove& m, const float* x, const float* donors, int d, float* out) {
     bool inside = true;
     for (int i = 0; i < d; i++) {
         bool moves = (m.mask >> i) & 1u;
-        out[i] = moves ? x[i] + m.gamma * (donors[m.a * d + i] - donors[m.b * d + i]) + m.jitter[i] : x[i];
+        out[i] = moves ? move_coordinate(x[i], donors[m.a * d + i] - donors[m.b * d + i], m.gamma, m.jitter[i], true)
+                       : x[i];
+        inside = inside && out[i] > 0.0f && out[i] < 1.0f;
+    }
+    return inside;
+}
+
+// A move with the differences of its donors taken, which the GPU draws ahead of the walkers; propose gives the same
+// proposals from it
+struct DrawnMove {
+    float difference[MAX_DIMENSIONS], jitter[MAX_DIMENSIONS];
+    float gamma;
+    uint32_t mask;
+};
+
+GWSL_HD DrawnMove drawn_move(const DEMove& m, const float* donors, int d) {
+    DrawnMove out;
+    for (int i = 0; i < d; i++) {
+        out.difference[i] = donors[m.a * d + i] - donors[m.b * d + i];
+        out.jitter[i] = m.jitter[i];
+    }
+    out.gamma = m.gamma;
+    out.mask = m.mask;
+    return out;
+}
+
+GWSL_HD bool propose(const DrawnMove& m, const float* x, int d, float* out) {
+    bool inside = true;
+    for (int i = 0; i < d; i++) {
+        out[i] = move_coordinate(x[i], m.difference[i], m.gamma, m.jitter[i], (m.mask >> i) & 1u);
         inside = inside && out[i] > 0.0f && out[i] < 1.0f;
     }
     return inside;

@@ -20,7 +20,8 @@
 
 namespace gwsl {
 
-constexpr int MAX_DIMENSIONS = 14;
+constexpr int MAX_DIMENSIONS = 14;            // 10 for the aligned-spin charts, 14 for a precessing one
+constexpr double PI_D = 3.14159265358979323846;
 
 struct Chart {
     int tidal;                                   // 1: tidal prior with a fixed sky
@@ -64,6 +65,60 @@ GWSL_HD float network_response(const Chart& c, const Tables& t, float ra, float 
     return sqrtf(r2);
 }
 
+// The spins along the line of constant chi_eff, and the ends of the line (lo, hi) for chi_2
+template <class R>
+GWSL_HD void spins_on_line(const Chart& c, R q, R chi_eff, R cum, R* chi_1, R* chi_2, R* lo, R* hi) {
+    R a = c.a_max;
+    *lo = math::fmax(-a, ((R(1.0) + q) * chi_eff - a) / q);
+    *hi = math::fmin(a, ((R(1.0) + q) * chi_eff + a) / q);
+    *chi_2 = *lo + cum * (*hi - *lo);
+    *chi_1 = (R(1.0) + q) * chi_eff - q * *chi_2;
+}
+
+// The parameters of a cube point that the waveform's set-up reads (M_c, q, the spins and the deformabilities), as
+// chart_point computes them; the CPU computes them in double precision for the set-up (setup_waveform_double)
+template <class R>
+GWSL_HD void chart_intrinsic(const Chart& c, const float* u, R* p) {
+    R x[6];
+    const int n = c.tidal ? 6 : 4;
+    for (int i = 0; i < n; i++) x[i] = R(c.lo[i]) + R(c.width[i]) * R(u[i]);
+    R lo, hi;
+    p[M_C] = x[0];
+    p[Q] = math::exp(x[1]);
+    spins_on_line(c, p[Q], x[2], x[3], &p[CHI_1], &p[CHI_2], &lo, &hi);
+    p[LAMBDA_1] = c.tidal ? x[4] : R(0.0);
+    p[LAMBDA_2] = c.tidal ? x[5] : R(0.0);
+}
+
+// The sky of a sampled point: the unit vector n towards the source in the Earth's frame, and its right ascension and
+// declination
+GWSL_HD void sky_of(const Chart& c, float zenith, float azimuth, float* n, float* ra, float* dec) {
+    float sz = sinf(zenith), k3[3] = {sz * cosf(azimuth), sz * sinf(azimuth), cosf(zenith)};
+    for (int i = 0; i < 3; i++) n[i] = c.basis[3 * i] * k3[0] + c.basis[3 * i + 1] * k3[1] + c.basis[3 * i + 2] * k3[2];
+    *ra = fmodf(atan2f(n[1], n[0]) + c.gmst, 2.0f * PI);
+    if (*ra < 0.0f) *ra += 2.0f * PI;
+    *dec = asinf(fminf(fmaxf(n[2], -1.0f), 1.0f));
+}
+
+// t_c from the time coordinate: the arrival at the first detector less its delay (sampled sky), or itself
+GWSL_HD float arrival_t_c(const Chart& c, float tau, const float* n) {
+    return c.tidal ? tau : tau + (n[0] * c.vertex[0] + n[1] * c.vertex[1] + n[2] * c.vertex[2]) / SPEED_OF_LIGHT;
+}
+
+// The parameters of a cube point that the detectors' responses read (ra, dec, psi, and t_c before the shift), as
+// chart_point computes them
+GWSL_HD void chart_sky(const Chart& c, const float* u, float* p) {
+    const int k = c.n_dimensions - 4;                  // zenith, azimuth (sampled sky), psi, tau
+    float x[4];
+    for (int i = 0; i < 4; i++) x[i] = c.lo[k + i] + c.width[k + i] * u[k + i];
+    float n[3] = {0.0f, 0.0f, 0.0f};
+    p[RA] = c.ra;
+    p[DEC] = c.dec;
+    if (!c.tidal) sky_of(c, x[0], x[1], n, &p[RA], &p[DEC]);
+    p[PSI] = x[2];
+    p[T_C] = arrival_t_c(c, x[3], n);
+}
+
 GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) {
     ChartPoint out;
     float x[MAX_DIMENSIONS];
@@ -84,19 +139,12 @@ GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) 
     float psi = x[k++], tau = x[k++];
 
     // the spins along the line of constant chi_eff
-    float q = expf(lnq), a = c.a_max;
-    float lo = fmaxf(-a, ((1.0f + q) * chi_eff - a) / q), hi = fminf(a, ((1.0f + q) * chi_eff + a) / q);
-    float chi_2 = lo + cum * (hi - lo), chi_1 = (1.0f + q) * chi_eff - q * chi_2;
+    float q = expf(lnq), a = c.a_max, lo, hi, chi_1, chi_2;
+    spins_on_line(c, q, chi_eff, cum, &chi_1, &chi_2, &lo, &hi);
     // the sky
     float ra = c.ra, dec = c.dec;
     float n[3] = {0.0f, 0.0f, 0.0f};
-    if (!c.tidal) {
-        float sz = sinf(zenith), k3[3] = {sz * cosf(azimuth), sz * sinf(azimuth), cosf(zenith)};
-        for (int i = 0; i < 3; i++) n[i] = c.basis[3 * i] * k3[0] + c.basis[3 * i + 1] * k3[1] + c.basis[3 * i + 2] * k3[2];
-        ra = fmodf(atan2f(n[1], n[0]) + c.gmst, 2.0f * PI);
-        if (ra < 0.0f) ra += 2.0f * PI;
-        dec = asinf(fminf(fmaxf(n[2], -1.0f), 1.0f));
-    }
+    if (!c.tidal) sky_of(c, zenith, azimuth, n, &ra, &dec);
     float scale = powf(M_c, 5.0f / 6.0f) * network_response(c, t, ra, dec, psi, iota);
     float d_L = d_hat * scale;
 
@@ -112,8 +160,7 @@ GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) 
     out.p[DEC] = dec;
     out.p[PSI] = psi;
     out.tau = tau;
-    // t_c from the time coordinate: the arrival at the first detector less its delay (sampled sky), or itself
-    out.p[T_C] = c.tidal ? tau : tau + (n[0] * c.vertex[0] + n[1] * c.vertex[1] + n[2] * c.vertex[2]) / SPEED_OF_LIGHT;
+    out.p[T_C] = arrival_t_c(c, tau, n);
 
     bool inside = (lnq < 0.0f) & (d_hat > 0.0f) & (cum > 0.0f) & (cum < 1.0f);
     inside &= (M_c > c.M_c[0]) & (M_c < c.M_c[1]) & (q > c.q_min) & (q < 1.0f) & (fabsf(chi_1) < a) & (fabsf(chi_2) < a);
@@ -201,21 +248,21 @@ namespace gwsl {
 // polarisation, and the inclination reflected about pi / 2 (with precession, theta_jn reflected and phi_jl turned by
 // pi), as SamplingCoordinates.mirror (sampled sky only). Returns the log of the Jacobian of the map in the cube, which
 // the polar angle of the sky contributes.
-inline double mirror_point(const Chart& c, const float* u, const double* move, double w, float* out) {
+GWSL_HD double mirror_point(const Chart& c, const float* u, const double* move, double w, float* out) {
     const int ZENITH = c.zenith, AZIMUTH = c.azimuth, PSI_ = c.psi;
     auto coordinate = [&](int i) { return (double)c.lo[i] + (double)c.width[i] * (double)u[i]; };
     const double zenith = coordinate(ZENITH), azimuth = coordinate(AZIMUTH), psi = coordinate(PSI_);
-    const double sz = std::sin(zenith), k[3] = {sz * std::cos(azimuth), sz * std::sin(azimuth), std::cos(zenith)};
+    const double sz = sin(zenith), k[3] = {sz * cos(azimuth), sz * sin(azimuth), cos(zenith)};
     double n[3], m[3];
     for (int i = 0; i < 3; i++) n[i] = c.basis[3 * i] * k[0] + c.basis[3 * i + 1] * k[1] + c.basis[3 * i + 2] * k[2];
     auto frame = [](const double* v, double* a, double* b) {
-        double st = std::max(std::hypot(v[0], v[1]), 1e-30), cp = v[0] / st, sp = v[1] / st;
+        double st = fmax(hypot(v[0], v[1]), 1e-30), cp = v[0] / st, sp = v[1] / st;
         a[0] = cp * v[2]; a[1] = sp * v[2]; a[2] = -st;
         b[0] = -sp; b[1] = cp; b[2] = 0.0;
     };
     double a[3], b[3];
     frame(n, a, b);
-    for (int i = 0; i < 3; i++) m[i] = -a[i] * std::sin(psi) - b[i] * std::cos(psi);
+    for (int i = 0; i < 3; i++) m[i] = -a[i] * sin(psi) - b[i] * cos(psi);
     const double dn = 2.0 * (n[0] * move[0] + n[1] * move[1] + n[2] * move[2]);
     const double dm = 2.0 * (m[0] * move[0] + m[1] * move[1] + m[2] * move[2]);
     for (int i = 0; i < 3; i++) {
@@ -224,16 +271,16 @@ inline double mirror_point(const Chart& c, const float* u, const double* move, d
     }
     double k2[3];
     for (int i = 0; i < 3; i++) k2[i] = c.basis[i] * n[0] + c.basis[3 + i] * n[1] + c.basis[6 + i] * n[2];
-    const double zenith2 = std::acos(std::min(std::max(k2[2], -1.0), 1.0));
-    double azimuth2 = std::fmod(std::atan2(k2[1], k2[0]), 2.0 * M_PI);
-    if (azimuth2 < 0.0) azimuth2 += 2.0 * M_PI;
+    const double zenith2 = acos(fmin(fmax(k2[2], -1.0), 1.0));
+    double azimuth2 = fmod(atan2(k2[1], k2[0]), 2.0 * PI_D);
+    if (azimuth2 < 0.0) azimuth2 += 2.0 * PI_D;
     frame(n, a, b);
     double psi2;
     if (move[3] < 0.0) {
-        psi2 = M_PI * w;
+        psi2 = PI_D * w;
     } else {
-        psi2 = std::fmod(std::atan2(-(m[0] * a[0] + m[1] * a[1] + m[2] * a[2]), -(m[0] * b[0] + m[1] * b[1] + m[2] * b[2])) + move[3], M_PI);
-        if (psi2 < 0.0) psi2 += M_PI;
+        psi2 = fmod(atan2(-(m[0] * a[0] + m[1] * a[1] + m[2] * a[2]), -(m[0] * b[0] + m[1] * b[1] + m[2] * b[2])) + move[3], PI_D);
+        if (psi2 < 0.0) psi2 += PI_D;
     }
     for (int i = 0; i < c.n_dimensions; i++) out[i] = u[i];
     auto put = [&](int i, double v) { out[i] = (float)((v - (double)c.lo[i]) / (double)c.width[i]); };
@@ -242,11 +289,11 @@ inline double mirror_point(const Chart& c, const float* u, const double* move, d
     put(PSI_, psi2);
     if (c.precessing) {
         put(c.inclination, -coordinate(c.inclination));
-        put(c.phi_jl, std::fmod(coordinate(c.phi_jl) + M_PI, 2.0 * M_PI));
+        put(c.phi_jl, fmod(coordinate(c.phi_jl) + PI_D, 2.0 * PI_D));
     } else {
-        put(c.inclination, M_PI - coordinate(c.inclination));
+        put(c.inclination, PI_D - coordinate(c.inclination));
     }
-    return std::log(std::fabs(sz)) - std::log(std::max(std::fabs(std::sin(zenith2)), 1e-30));
+    return log(fabs(sz)) - log(fmax(fabs(sin(zenith2)), 1e-30));
 }
 
 }  // namespace gwsl

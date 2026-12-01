@@ -1,9 +1,12 @@
 // The binned likelihood as an XLA custom call on the CPU: the points are spread over threads with OpenMP, and each
 // runs the four steps of likelihood.h in turn.
+#include <omp.h>
+
 #include <vector>
 
 #include "bindings.h"
 #include "density.h"
+#include "exact.h"
 #include "latent.h"
 #include "stage.h"
 
@@ -60,7 +63,9 @@ static ffi::Error likelihood_cpu(Floats params, Floats edges, Floats widths, Flo
 #pragma omp for schedule(static)
         for (int j = 0; j < n; j++) {
             const float* pj = p + N_PARAMETERS * j;
-            Waveform w = setup_waveform(fast.t, pj);
+            double intrinsic[N_PARAMETERS];
+            for (int i = 0; i < N_PARAMETERS; i++) intrinsic[i] = pj[i];
+            Waveform w = setup_waveform_double(fast.t, intrinsic);
             float s = linear_free_shift(fast.t, edges_fast(fast.t, w, state.ws.edges));
             Extrinsic x = extrinsic(fast.t, pj, s);
             bins_by_detector(fast.t, x, state.ws.edges, state.scratch.phasors, state.ws.bins);
@@ -184,7 +189,8 @@ static int latent_stage_run(const Density& density, const LatentSettings& s, con
             }
         }
     };
-    const int it = latent_stage(s, c, planes, d, seed, log_x0, u0, l0, dead_u, dead_l, live_u, live_l, evaluate);
+    CpuMover<decltype(evaluate)> mover(s, c, planes, d, seed, evaluate);
+    const int it = latent_stage(s, (int)planes.size() / 4, d, seed, log_x0, u0, l0, dead_u, dead_l, live_u, live_l, mover);
     for (auto* p : states) delete p;
     return it;
 }
@@ -434,6 +440,35 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_latent_stage_cpu, gwsl::latent_stage_cpu,
                                   .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>());
+
+// The exact likelihood of the refits (exact.h), called from Python with ctypes: the candidates are on the host
+extern "C" int gwsl_exact_log_likelihood(int n_frequencies, int n_detectors, int n_nodes, const double* f,
+                                         const double* data, const double* weight, const double* basis,
+                                         const double* detectors, const double* variances, double df, double f_ref,
+                                         double t_trigger, double gmst, double shift_max, const float* f_ringdown,
+                                         const float* f_damping, int n_qnm, int tidal, int n, int n_parameters,
+                                         const double* candidates, double* out) {
+    if (n_nodes != gwsl::EXACT_NODES || n_detectors > gwsl::MAX_DETECTORS) return 1;
+    gwsl::ExactTables t;
+    t.n_frequencies = n_frequencies;
+    t.n_detectors = n_detectors;
+    t.n_nodes = n_nodes;
+    t.f = f;
+    t.data = data;
+    t.weight = weight;
+    t.basis = basis;
+    t.detectors = detectors;
+    t.df = df;
+    t.f_ref = f_ref;
+    t.t_trigger = t_trigger;
+    t.gmst = gmst;
+    t.qnm = gwsl::QNMTables{f_ringdown, f_damping, n_qnm};
+    t.tidal = tidal;
+    t.calibration_shift_max = shift_max;
+    gwsl::finish_exact_tables(t, variances);
+    gwsl::exact_log_likelihoods(t, n, n_parameters, candidates, out);
+    return 0;
+}
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_precessing_density_cpu, gwsl::precessing_density_cpu,
                               GWSL_BIND_PRECESSING(xla::ffi::Ffi::Bind()
