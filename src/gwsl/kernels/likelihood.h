@@ -676,3 +676,97 @@ inline float edges_fast(const Tables& t, const Waveform& w, float* out) {
 }
 
 }  // namespace gwsl
+
+namespace gwsl {
+
+// The calibration marginal split by block, for the GPU, where each block is on its own thread of a warp: the block's
+// factorisation and solves (block_solve), the sums of the blocks combined across the threads, then each block's part of
+// the validity bound (block_worst). The same arithmetic as marginalise_nodes.
+struct BlockSums {
+    float uvv, uvw, uwv, uww, uvg, uwg, gg, log_diag;
+    bool positive;
+};
+
+template <int N>
+GWSL_HD BlockSums block_solve(const Tables& t, const float* moments, int blk, float r, float u_re, float u_im,
+                              float* xg, float* xv, float* xw) {
+    constexpr int P = N * (N + 1) / 2, PER = 3 * N + P;
+    const int d = blk >> 1, part = blk & 1;
+    const float* m = moments + 3 + d * PER;
+    const float* gram = m + 3 * N;
+    float g[N], v[N], w[N], L[P], inv[N];
+    for (int k = 0; k < N; k++) {
+        float a_re = u_re * m[k] + u_im * m[N + k], a_im = u_re * m[N + k] - u_im * m[k];
+        w[k] = part == 0 ? a_re : a_im;
+        v[k] = part == 0 ? a_im : -a_re;
+        g[k] = part == 0 ? r * a_re - m[2 * N + k] : r * a_im;
+    }
+    for (int i = 0, src = 0; i < N; i++)
+        for (int j = i; j < N; j++, src++) L[j * (j + 1) / 2 + i] = gram[src];
+    const float* inv_s2 = t.inverse_variances + blk * N;
+    for (int k = 0; k < N; k++) L[k * (k + 1) / 2 + k] += inv_s2[k];
+    BlockSums s = {0, 0, 0, 0, 0, 0, 0, 0, true};
+    float prod = 1.0f;
+    for (int j = 0; j < N; j++) {
+        float a = L[j * (j + 1) / 2 + j];
+        for (int k = 0; k < j; k++) a -= L[j * (j + 1) / 2 + k] * L[j * (j + 1) / 2 + k];
+        if (!(a > 0.0f)) {
+            s.positive = false;
+            a = 1.0f;
+        }
+        float l = sqrtf(a);
+        inv[j] = 1.0f / l;
+        prod *= l;
+        for (int i = j + 1; i < N; i++) {
+            float b = L[i * (i + 1) / 2 + j];
+            for (int k = 0; k < j; k++) b -= L[i * (i + 1) / 2 + k] * L[j * (j + 1) / 2 + k];
+            L[i * (i + 1) / 2 + j] = b * inv[j];
+        }
+    }
+    s.log_diag = logf(prod);
+    for (int i = 0; i < N; i++) {
+        float a1 = g[i], a2 = v[i], a3 = w[i];
+        for (int k = 0; k < i; k++) {
+            float lk = L[i * (i + 1) / 2 + k];
+            a1 -= lk * xg[k];
+            a2 -= lk * xv[k];
+            a3 -= lk * xw[k];
+        }
+        xg[i] = a1 * inv[i];
+        xv[i] = a2 * inv[i];
+        xw[i] = a3 * inv[i];
+    }
+    for (int i = N - 1; i >= 0; i--) {
+        float a1 = xg[i], a2 = xv[i], a3 = xw[i];
+        for (int k = i + 1; k < N; k++) {
+            float lk = L[k * (k + 1) / 2 + i];
+            a1 -= lk * xg[k];
+            a2 -= lk * xv[k];
+            a3 -= lk * xw[k];
+        }
+        xg[i] = a1 * inv[i];
+        xv[i] = a2 * inv[i];
+        xw[i] = a3 * inv[i];
+    }
+    for (int k = 0; k < N; k++) {
+        s.uvv += v[k] * xv[k];
+        s.uvw += v[k] * xw[k];
+        s.uwv += w[k] * xv[k];
+        s.uww += w[k] * xw[k];
+        s.uvg += v[k] * xg[k];
+        s.uwg += w[k] * xg[k];
+        s.gg += g[k] * xg[k];
+    }
+    return s;
+}
+
+template <int N>
+GWSL_HD float block_worst(const Tables& t, int blk, const float* xg, const float* xv, const float* xw, float y0,
+                          float y1) {
+    float worst = 0.0f;
+    for (int k = 0; k < N; k++)
+        worst = fmaxf(worst, fabsf(xg[k] + xv[k] * y0 + xw[k] * y1) * t.inverse_sigmas[blk * N + k]);
+    return worst;
+}
+
+}  // namespace gwsl

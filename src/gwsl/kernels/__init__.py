@@ -14,6 +14,7 @@ The kernels are built into shared libraries next to this file (see ``gwsl.kernel
 whether the library of a platform is there.
 """
 import ctypes
+import os
 from pathlib import Path
 
 import jax
@@ -36,8 +37,9 @@ _registered = set()
 
 
 def library(platform):
-    """The path of the shared library of a platform ("cpu" or "CUDA")."""
-    return Path(__file__).parent / LIBRARIES[platform]
+    """The path of the shared library of a platform ("cpu" or "CUDA"): next to this file, or in the folder of the
+    environment variable GWSL_KERNEL_DIR (for development builds)."""
+    return Path(os.environ.get("GWSL_KERNEL_DIR", Path(__file__).parent)) / LIBRARIES[platform]
 
 
 def available(platform):

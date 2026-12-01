@@ -4,6 +4,7 @@
 // scratch memory from XLA.
 #include <cuda_runtime.h>
 
+#include <cstdio>
 #include <vector>
 
 #include "bindings.h"
@@ -66,13 +67,59 @@ static ffi::Error likelihood_cuda(cudaStream_t stream, ffi::ScratchAllocator scr
 // The density of a point on the 32 threads of a warp: every thread computes the chart and the set-up of the
 // waveform, the threads share the edges, the bins and the moments, and the first thread marginalises. All threads
 // return the same value.
+// The calibration marginal with a block (detector, amplitude or phase) on each of the first threads of the warp; every
+// thread returns the same value
+__device__ float warp_marginalise(const Tables& t, const float* moments, int lane) {
+    const float z_re = moments[0], z_im = moments[1], h = moments[2];
+    const float az = sqrtf(z_re * z_re + z_im * z_im);
+    const float log_l0 = log_i0(az) - 0.5f * h;
+    if (t.n_nodes != 10) {                      // the general form, on the first thread
+        float out = lane == 0 ? marginalise(t, moments) : 0.0f;
+        return __shfl_sync(0xffffffffu, out, 0);
+    }
+    constexpr int N = 10;
+    const float r = i1_over_i0(az), r_prime = 1.0f - r / az - r * r;
+    const int n_blocks = 2 * t.n_detectors;
+    float xg[N], xv[N], xw[N];
+    BlockSums s = {0, 0, 0, 0, 0, 0, 0, 0, true};
+    if (lane < n_blocks) s = block_solve<N>(t, moments, lane, r, z_re / az, z_im / az, xg, xv, xw);
+    float sums[8] = {s.uvv, s.uvw, s.uwv, s.uww, s.uvg, s.uwg, s.gg, s.log_diag};
+    for (int i = 0; i < 8; i++) sums[i] = warp_sum(sums[i]);
+    const bool positive = __all_sync(0xffffffffu, s.positive);
+    if (!positive) return log_l0;
+    const float C0 = r / az, C1 = r_prime;
+    const float K00 = 1.0f - C0 * sums[0], K01 = -C0 * sums[1], K10 = -C1 * sums[2], K11 = 1.0f - C1 * sums[3];
+    const float det_k = K00 * K11 - K01 * K10;
+    const float r0 = C0 * sums[4], r1 = C1 * sums[5];
+    const float y0 = (K11 * r0 - K01 * r1) / det_k, y1 = (K00 * r1 - K10 * r0) / det_k;
+    float worst = lane < n_blocks ? block_worst<N>(t, lane, xg, xv, xw, y0, y1) : 0.0f;
+    for (int o = 16; o > 0; o /= 2) worst = fmaxf(worst, __shfl_xor_sync(0xffffffffu, worst, o));
+    const float log_det = t.log_variance_sum + 2.0f * sums[7] + logf(fmaxf(det_k, 1e-30f));
+    const float out = log_l0 + 0.5f * (sums[6] + sums[4] * y0 + sums[5] * y1) - 0.5f * log_det;
+    const bool ok = det_k > 0.0f && worst < t.calibration_shift_max && isfinite(out);
+    return ok ? out : log_l0;
+}
+
+#ifdef GWSL_PROFILE
+// clock cycles of each phase of warp_density (the first thread of each warp), for a development build
+__device__ unsigned long long profile_cycles[8];
+#define PROFILE_MARK(k) if (lane == 0) { long long now_ = clock64(); atomicAdd(&profile_cycles[k], (unsigned long long)(now_ - mark_)); mark_ = now_; }
+#else
+#define PROFILE_MARK(k)
+#endif
+
 __device__ float warp_density(const Chart& c, const Tables& t, const float* u, const Workspace& ws, int lane) {
+#ifdef GWSL_PROFILE
+    long long mark_ = clock64();
+#endif
     for (int i = 0; i < c.n_dimensions; i++)
         if (!(u[i] > 0.0f && u[i] < 1.0f)) return -INFINITY;
     ChartPoint x = chart_point(c, t, u);
     if (!x.inside) return -INFINITY;
+    PROFILE_MARK(0)
     Waveform w = setup_waveform(t, x.p);
     const MassPowers m = mass_powers(w.model.bbh);
+    PROFILE_MARK(1)
     float sum = 0.0f;
     for (int e = lane; e < t.n_active; e += 32) {
         float amplitude, phase;
@@ -83,6 +130,7 @@ __device__ float warp_density(const Chart& c, const Tables& t, const float* u, c
         sum += t.edges[4 * e + 3] * ws.edges[2 * e + 1];
     }
     float shift = linear_free_shift(t, warp_sum(sum));
+    PROFILE_MARK(2)
     if (!time_inside(c, x, shift)) return -INFINITY;
     __syncwarp();
     Extrinsic e = extrinsic(t, x.p, shift);
@@ -92,11 +140,12 @@ __device__ float warp_density(const Chart& c, const Tables& t, const float* u, c
         bin(t, e, ws.edges, d * t.n_bins + b, ws.bins + 3 * (d * t.n_bins + b));
     }
     __syncwarp();
+    PROFILE_MARK(3)
     for (int k = lane; k < n_moments(t); k += 32) ws.moments[k] = moment(t, ws.bins, k);
     __syncwarp();
-    float out = 0.0f;
-    if (lane == 0) out = marginalise_fast(t, ws.moments) + x.log_prior + c.log_volume;
-    out = __shfl_sync(0xffffffffu, out, 0);
+    PROFILE_MARK(4)
+    float out = warp_marginalise(t, ws.moments, lane) + x.log_prior + c.log_volume;
+    PROFILE_MARK(5)
     return out == out ? out : -INFINITY;
 }
 
@@ -128,16 +177,19 @@ __global__ void evolve_kernel(Chart c, Tables t, int K, int d, int n_steps, int 
     }
 }
 
+
 // The tables of the device: the values that finish_tables computes, from host copies, and the powers of f on the
 // device (in memory from XLA's scratch)
 static ffi::Error device_tables(cudaStream_t stream, ffi::ScratchAllocator& scratch, Tables& t) {
-    std::vector<float> edges(4 * t.n_edges), variances(2 * t.n_detectors * t.n_nodes);
+    std::vector<float> edges(4 * t.n_edges), widths(t.n_bins), variances(2 * t.n_detectors * t.n_nodes);
     cudaMemcpyAsync(edges.data(), t.edges, sizeof(float) * edges.size(), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(widths.data(), t.widths, sizeof(float) * widths.size(), cudaMemcpyDeviceToHost, stream);
     if (!variances.empty())
         cudaMemcpyAsync(variances.data(), t.variances, sizeof(float) * variances.size(), cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
     Tables host = t;
     host.edges = edges.data();
+    host.widths = widths.data();
     host.variances = variances.data();
     finish_tables(host);
     std::vector<float> powers((size_t)t.n_edges * N_POWERS);
@@ -146,6 +198,7 @@ static ffi::Error device_tables(cudaStream_t stream, ffi::ScratchAllocator& scra
     if (!device_powers.has_value()) return ffi::Error::Internal("could not allocate the powers");
     cudaMemcpyAsync(*device_powers, powers.data(), sizeof(float) * powers.size(), cudaMemcpyHostToDevice, stream);
     host.edges = t.edges;
+    host.widths = t.widths;
     host.variances = t.variances;
     host.powers = static_cast<float*>(*device_powers);
     t = host;
@@ -234,8 +287,18 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
         cudaMemcpyAsync(l_new, *out_l, sizeof(float) * K, cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
     };
+#ifdef GWSL_PROFILE
+    unsigned long long zero[8] = {0};
+    cudaMemcpyToSymbol(profile_cycles, zero, sizeof(zero));
+#endif
     int n_it = de_stage(N, d, K, max_iter, dlogz, seed, lx0[0], u.data(), l.data(), dead_u_host.data(),
                         dead_l_host.data(), lu.data(), ll.data(), evolve);
+#ifdef GWSL_PROFILE
+    unsigned long long cycles[8];
+    cudaMemcpyFromSymbol(cycles, profile_cycles, sizeof(cycles));
+    fprintf(stderr, "profile (cycles of warp 0s, summed): chart %llu set-up %llu edges %llu bins %llu moments %llu marginal %llu\n",
+            cycles[0], cycles[1], cycles[2], cycles[3], cycles[4], cycles[5]);
+#endif
     cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
     cudaMemcpyAsync(iterations->typed_data(), &n_it, sizeof(int), cudaMemcpyHostToDevice, stream);
