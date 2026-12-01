@@ -165,5 +165,81 @@ GWSL_HD bool xphm_st_edge(const XPHMST& w, EdgeState* s, const double* p, Comple
     return true;
 }
 
+// ------------------------------------------------------------------------------ the MSA angles as nodes (the GPU)
+// The GPU's edges take every angle from nodes of the SpinTaylor form, so that a row with LAL's fallback to the MSA
+// angles has no other code path there (the reference design's msa_setup and msa_node kernels): cos(alpha), sin(alpha),
+// cos(beta) and alpha - epsilon as quartics in u, MSA_NODES nodes on side 1 of the row's slots. MSA_LOW of them have
+// equal lengths in u from the lowest angle frequency (m' = 4 at the start of the solve, x_lo) to Mf = 0.3, the largest
+// angle frequency of m' = 2 below the cut of the twist; the others go on to Mf = 0.66, the largest of m' = 1. Above 0.3
+// the MSA formulas are not smooth and the modes have no amplitude; the node at 0.3 keeps that part out of the fit
+// below it. 56 nodes give the angles to 4e-8 rad above 300 solar masses and to 4e-6 rad at 40 solar masses (the
+// reference design's study). The CPU takes the MSA angles themselves (xphm_st_edge).
+constexpr int MSA_NODES = 64, MSA_LOW = 56, MSA_POINTS = 4 * MSA_NODES + 1;
+
+struct MsaSpan {
+    double u0, u1, u2;      // u at the lowest angle frequency, at Mf = 0.3 and at Mf = 0.66
+};
+
+GWSL_HD MsaSpan msa_span(const SpinTaylorRow& row) {
+    MsaSpan s;
+    s.u1 = inv_cbrt(PI * 0.3);
+    s.u2 = inv_cbrt(PI * 0.66);
+    s.u0 = fmax(cbrt(row.x_lo), 1.02 * s.u1);
+    return s;
+}
+
+// u of point e (e < MSA_POINTS): 4 steps for each node
+GWSL_HD double msa_u(const MsaSpan& s, int e) {
+    const double k = 0.25 * e;
+    return e <= 4 * MSA_LOW ? s.u0 + (s.u1 - s.u0) * (k * (1.0 / MSA_LOW))
+                            : s.u1 + (s.u2 - s.u1) * ((k - MSA_LOW) * (1.0 / (MSA_NODES - MSA_LOW)));
+}
+
+// The 4 values of a node at point e: cos(alpha), sin(alpha), cos(beta), alpha - epsilon. A value that is not finite
+// becomes 0 (the MSA formulas above Mf = 0.3), so that every node is finite.
+GWSL_HD void msa_point(const Msa& m, const MsaSpan& s, int e, double* v) {
+    const double w = 1.0 / msa_u(s, e);
+    double alpha, epsilon, cos_beta;
+    msa_angles_v(m, w, log(w), &alpha, &epsilon, &cos_beta);
+    const bool ok = alpha - alpha == 0.0 && epsilon - epsilon == 0.0 && cos_beta - cos_beta == 0.0;
+    v[0] = ok ? cos(alpha) : 1.0;
+    v[1] = ok ? sin(alpha) : 0.0;
+    v[2] = ok ? cos_beta : 0.0;
+    v[3] = ok ? alpha - epsilon : 0.0;
+}
+
+// Node k, to the slot of side 1
+GWSL_HD void msa_node(const MsaSpan& s, const double (*point)[4], int k, const NodeSlots& slots) {
+    const double u = msa_u(s, 4 * k);
+    slots.u[1][k] = u;
+    fit_node(point + 4 * k, msa_u(s, 4 * k + 4) - u, slots.c[1] + (long)k * NODE);
+}
+
+// The head and the row of the solve for angles that come from the nodes at every frequency: every u on side 1, no
+// MRD part, alpha the direction of the node's (l_x, l_y), epsilon = -(G - alpha): no offsets and no shift of gamma
+GWSL_HD void msa_nodes_head(const NodeSlots& slots, XPHMST* w) {
+    SpinTaylorHead& h = w->head;
+    h = SpinTaylorHead{};
+    h.status = VALID;
+    h.count[0] = 0;
+    h.count[1] = MSA_NODES;
+    h.u_ref = 1e300;
+    h.f_trans = 1e300;
+    h.f_switch = 1e300;
+    w->row.shift = 0.0;
+    w->row.alpha_off = 0.0;
+    w->row.eps0 = 0.0;
+    w->nodes = nodes_of(slots, 0, MSA_NODES, h.u_ref);
+}
+
+// All of it in one thread (a row solved again in the pool)
+GWSL_HD void msa_nodes(const NodeSlots& slots, XPHMST* w) {
+    const MsaSpan s = msa_span(w->row);
+    double point[MSA_POINTS][4];
+    for (int e = 0; e < MSA_POINTS; ++e) msa_point(w->w.msa, s, e, point[e]);
+    for (int k = 0; k < MSA_NODES; ++k) msa_node(s, point, k, slots);
+    msa_nodes_head(slots, w);
+}
+
 }  // namespace xphm
 }  // namespace gwsl
