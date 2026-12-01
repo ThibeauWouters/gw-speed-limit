@@ -13,6 +13,7 @@
 
 #include "bindings.h"
 #include "density.h"
+#include "latent.h"
 #include "stage.h"
 #include "staged.cuh"
 
@@ -479,6 +480,184 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
     return ffi::Error::Success();
 }
 
+
+
+// ------------------------------------------------------------------------------------------------ the latent sampler
+// The moves of the latent sampler on the GPU: the candidates of a move (a thread per walker, moves.h), their densities
+// (a warp per candidate) and the walkers' choice (a thread per walker), with the same rules and random numbers as the
+// CPU's mover (latent.h). The fits and the walkers cross to the device once an iteration.
+struct LatentDevice {
+    Chart chart;
+    Tables tables;
+    const HalfFits* fits;
+    const int* other;
+    const double* mirrors;
+    float *x, *lx, *cand, *lc, *memory;
+    int *valid, *n_inside;
+    int K, S, d, n_mirrors, n_modes;
+    double width, radius;
+    uint64_t seed;
+};
+
+__global__ void latent_propose(LatentDevice v, char kind, int tick, int it) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= v.K) return;
+    const int S = v.S, d = v.d;
+    const float* x = v.x + (size_t)k * d;
+    float* cand = v.cand + (size_t)k * S * d;
+    int* valid = v.valid + (size_t)k * S;
+    for (int j = 0; j < S; j++) valid[j] = 0;
+    if (kind == 'M') {
+        valid[0] = mirror_candidate(v.seed, tick, it, k, v.chart, v.mirrors, v.n_mirrors, x, d, cand);
+    } else if (kind == 'I') {
+        for (int j = 0; j < S; j++)
+            valid[j] = independence_candidate(v.seed, tick, it, k, j, v.fits[v.other[k]], v.n_modes, d, v.radius,
+                                              cand + (size_t)j * d, v.n_inside + (size_t)k * S + j);
+    } else {
+        bool ok[MAX_CANDIDATES];
+        slice_candidates(v.seed, tick, it, k, S, v.fits[v.other[k]].whole, x, d, v.width, cand, ok);
+        for (int j = 0; j < S; j++) valid[j] = ok[j];
+    }
+}
+
+__global__ void latent_density(LatentDevice v) {
+    const int lane = threadIdx.x % 32;
+    const int row = blockIdx.x * WARPS + threadIdx.x / 32;
+    if (row >= v.K * v.S) return;
+    float value = -INFINITY;
+    if (v.valid[row]) {
+        Workspace ws = workspace(v.tables, v.memory + (size_t)row * workspace_size(v.tables));
+        float p[MAX_DIMENSIONS];
+        for (int a = 0; a < v.d; a++) p[a] = v.cand[(size_t)row * v.d + a];
+        value = warp_density(v.chart, v.tables, p, ws, lane);
+    }
+    if (lane == 0) v.lc[row] = value;
+}
+
+__global__ void latent_accept(LatentDevice v, char kind, int tick, int it, float lstar) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= v.K) return;
+    const int S = v.S, d = v.d;
+    auto take = [&](int j) {
+        for (int a = 0; a < d; a++) v.x[(size_t)k * d + a] = v.cand[((size_t)k * S + j) * d + a];
+        v.lx[k] = v.lc[(size_t)k * S + j];
+    };
+    if (kind == 'M') {
+        if (v.valid[(size_t)k * S] && v.lc[(size_t)k * S] > lstar) take(0);
+    } else if (kind == 'I') {
+        int current = inside_count(v.fits[v.other[k]].modes, v.n_modes, v.x + (size_t)k * d, d, v.radius);
+        for (int j = 0; j < S; j++) {
+            const size_t i = (size_t)k * S + j;
+            const int nj = v.n_inside[i];
+            if (current > 0 && v.valid[i] && v.lc[i] > lstar
+                && (nj <= current || u01(v.seed, 3000 + tick, it, k, j) * nj < current)) {
+                take(j);
+                current = nj;
+            }
+        }
+    } else {
+        for (int j = 0; j < S; j++)
+            if (v.valid[(size_t)k * S + j] && v.lc[(size_t)k * S + j] > lstar) {
+                take(j);
+                break;
+            }
+    }
+}
+
+struct GpuMover {
+    LatentDevice v;
+    cudaStream_t stream;
+    HalfFits* fits_device;
+    int* other_device;
+
+    void start(const HalfFits* fits, const int* other, const float* x0, const float* l0) {
+        cudaMemcpyAsync(fits_device, fits, 2 * sizeof(HalfFits), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(other_device, other, sizeof(int) * v.K, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(v.x, x0, sizeof(float) * v.K * v.d, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(v.lx, l0, sizeof(float) * v.K, cudaMemcpyHostToDevice, stream);
+    }
+
+    void move(char kind, int tick, int it, float lstar) {
+        const int threads = 128, walkers = (v.K + threads - 1) / threads, rows = v.K * v.S;
+        latent_propose<<<walkers, threads, 0, stream>>>(v, kind, tick, it);
+        latent_density<<<(rows + WARPS - 1) / WARPS, 32 * WARPS, 0, stream>>>(v);
+        latent_accept<<<walkers, threads, 0, stream>>>(v, kind, tick, it, lstar);
+    }
+
+    void finish(float* x, float* lx) {
+        cudaMemcpyAsync(x, v.x, sizeof(float) * v.K * v.d, cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(lx, v.lx, sizeof(float) * v.K, cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+    }
+};
+
+// One stage of the sampler of gwsl.latent (latent.h): the bookkeeping and the fits on the host, the moves on the GPU
+static ffi::Error latent_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats u0, Floats l0,
+                                    Floats log_x0, ffi::Buffer<ffi::U32> seed_words, Floats chart, Floats mirrors,
+                                    Floats edges, Floats widths, Floats bins, Floats detectors, Floats basis,
+                                    Floats variances, Floats qnm_ringdown, Floats qnm_damping, float f_ref, float df,
+                                    float gmst, float inv_scale, float shift_max, float calibration_shift_max,
+                                    int32_t waveform, int32_t n_delete, int32_t n_candidates, int32_t n_modes,
+                                    int32_t n_blocks, int32_t max_iter, int32_t mode_mask, int32_t adapt, float width,
+                                    float rscale, float dlogz, float initial_blocks, float min_blocks, float target,
+                                    float smooth, float factor, std::string_view head, std::string_view block,
+                                    ffi::ResultBuffer<ffi::S32> iterations, ffi::ResultBuffer<ffi::F32> live_u,
+                                    ffi::ResultBuffer<ffi::F32> live_l, ffi::ResultBuffer<ffi::F32> dead_u,
+                                    ffi::ResultBuffer<ffi::F32> dead_l) {
+    Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
+                      inv_scale, shift_max, calibration_shift_max, waveform);
+    ffi::Error error = device_tables(stream, scratch, t);
+    if (error.failure()) return error;
+    const int N = (int)u0.dimensions()[0], d = (int)u0.dimensions()[1], K = n_delete, S = n_candidates;
+    std::vector<float> chart_host(CHART_SIZE), u(N * d), l(N), lx0(1), planes_f(mirrors.element_count());
+    uint32_t words[2];
+    cudaMemcpyAsync(chart_host.data(), chart.typed_data(), sizeof(float) * CHART_SIZE, cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(u.data(), u0.typed_data(), sizeof(float) * N * d, cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(l.data(), l0.typed_data(), sizeof(float) * N, cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(lx0.data(), log_x0.typed_data(), sizeof(float), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(words, seed_words.typed_data(), sizeof(words), cudaMemcpyDeviceToHost, stream);
+    if (!planes_f.empty())
+        cudaMemcpyAsync(planes_f.data(), mirrors.typed_data(), sizeof(float) * planes_f.size(), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    Chart c = chart_from(chart_host.data());
+    if (d != c.n_dimensions) return ffi::Error::InvalidArgument("bad sizes");
+    const uint64_t seed = ((uint64_t)words[0] << 32) | words[1];
+    LatentSettings s{N, n_delete, n_candidates, n_modes, max_iter, std::string(head), std::string(block), n_blocks,
+                     width, rscale, dlogz, (uint32_t)mode_mask, adapt != 0, initial_blocks, min_blocks, target, smooth,
+                     factor};
+    std::vector<double> planes(planes_f.begin(), planes_f.end());
+    auto take = [&](size_t bytes) { return scratch.Allocate(bytes, 16); };
+    auto fits = take(2 * sizeof(HalfFits)), other = take(sizeof(int) * K), mirrors_d = take(sizeof(double) * (planes.size() + 4));
+    auto x = take(sizeof(float) * K * d), lx = take(sizeof(float) * K), cand = take(sizeof(float) * (size_t)K * S * d);
+    auto lc = take(sizeof(float) * K * S), valid = take(sizeof(int) * K * S), inside = take(sizeof(int) * K * S);
+    auto memory = take(sizeof(float) * (size_t)K * S * workspace_size(t));
+    if (!fits || !other || !mirrors_d || !x || !lx || !cand || !lc || !valid || !inside || !memory)
+        return ffi::Error::Internal("could not allocate the stage's memory");
+    if (!planes.empty())
+        cudaMemcpyAsync(*mirrors_d, planes.data(), sizeof(double) * planes.size(), cudaMemcpyHostToDevice, stream);
+    GpuMover mover;
+    mover.stream = stream;
+    mover.fits_device = static_cast<HalfFits*>(*fits);
+    mover.other_device = static_cast<int*>(*other);
+    mover.v = LatentDevice{c, t, mover.fits_device, mover.other_device, static_cast<double*>(*mirrors_d),
+                           static_cast<float*>(*x), static_cast<float*>(*lx), static_cast<float*>(*cand),
+                           static_cast<float*>(*lc), static_cast<float*>(*memory), static_cast<int*>(*valid),
+                           static_cast<int*>(*inside), K, S, d, (int)planes.size() / 4, n_modes, (double)width,
+                           (double)rscale * sqrt(d + 2.0), seed};
+    std::vector<float> dead_u_host((size_t)max_iter * K * d), dead_l_host((size_t)max_iter * K), lu(N * d), ll(N);
+    int n_it = latent_stage(s, (int)planes.size() / 4, d, seed, lx0[0], u.data(), l.data(), dead_u_host.data(),
+                            dead_l_host.data(), lu.data(), ll.data(), mover);
+    cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+    cudaMemcpyAsync(iterations->typed_data(), &n_it, sizeof(int), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(live_u->typed_data(), lu.data(), sizeof(float) * N * d, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(live_l->typed_data(), ll.data(), sizeof(float) * N, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(dead_u->typed_data(), dead_u_host.data(), sizeof(float) * dead_u_host.size(), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(dead_l->typed_data(), dead_l_host.data(), sizeof(float) * dead_l_host.size(), cudaMemcpyHostToDevice, stream);
+    cudaStreamSynchronize(stream);
+    return ffi::Error::Success();
+}
+
 }  // namespace gwsl
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_likelihood_cuda, gwsl::likelihood_cuda,
@@ -541,4 +720,52 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_density_cuda, gwsl::density_cuda,
                                   .Attr<float>("shift_max")
                                   .Attr<float>("calibration_shift_max")
                                   .Attr<int32_t>("waveform")
+                                  .Ret<gwsl::Floats>());
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_latent_stage_cuda, gwsl::latent_stage_cuda,
+                              xla::ffi::Ffi::Bind()
+                                  .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
+                                  .Ctx<xla::ffi::ScratchAllocator>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<xla::ffi::Buffer<xla::ffi::U32>>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Attr<float>("f_ref")
+                                  .Attr<float>("df")
+                                  .Attr<float>("gmst")
+                                  .Attr<float>("inv_scale")
+                                  .Attr<float>("shift_max")
+                                  .Attr<float>("calibration_shift_max")
+                                  .Attr<int32_t>("waveform")
+                                  .Attr<int32_t>("n_delete")
+                                  .Attr<int32_t>("n_candidates")
+                                  .Attr<int32_t>("n_modes")
+                                  .Attr<int32_t>("n_blocks")
+                                  .Attr<int32_t>("max_iter")
+                                  .Attr<int32_t>("mode_mask")
+                                  .Attr<int32_t>("adapt")
+                                  .Attr<float>("width")
+                                  .Attr<float>("rscale")
+                                  .Attr<float>("dlogz")
+                                  .Attr<float>("initial_blocks")
+                                  .Attr<float>("min_blocks")
+                                  .Attr<float>("target")
+                                  .Attr<float>("smooth")
+                                  .Attr<float>("factor")
+                                  .Attr<std::string_view>("head")
+                                  .Attr<std::string_view>("block")
+                                  .Ret<xla::ffi::Buffer<xla::ffi::S32>>()
+                                  .Ret<gwsl::Floats>()
+                                  .Ret<gwsl::Floats>()
+                                  .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>());

@@ -247,6 +247,9 @@ def _sample(likelihood, prior, seed, log, settings, de, single_loop=False, doubl
     if kind == "compiled":
         from .kernels import de_nested_sampling as compiled
         return compiled(likelihood, prior, box, seed=seed, **settings)
+    if kind == "compiled latent":
+        from .kernels import latent_nested_sampling as compiled
+        return compiled(likelihood, prior, box, seed=seed, **settings)
     sampler = latent_nested_sampling if kind == "latent" else de_nested_sampling
     return sampler(likelihood, prior, box, seed=seed, log=None, dtype=jnp.float32 if single_loop else jnp.float64,
                    double_density=double_density, **settings)

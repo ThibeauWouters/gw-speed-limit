@@ -9,11 +9,15 @@
 // the linear-free shift, which the likelihood gives (likelihood.h).
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+
 #include "likelihood.h"
 
 namespace gwsl {
 
-constexpr int MAX_DIMENSIONS = 10;
+constexpr int MAX_DIMENSIONS = 14;            // 10 for the aligned-spin charts, 14 for a precessing one
+constexpr double PI_D = 3.14159265358979323846;
 
 struct Chart {
     int tidal;                                   // 1: tidal prior with a fixed sky
@@ -211,6 +215,57 @@ GWSL_HD Chart chart_from(const float* a) {
     return c;
 }
 
-constexpr int CHART_SIZE = 2 + 2 * MAX_DIMENSIONS + 13 + 9 + 3 + 3 + MAX_DETECTORS;   // 53
+constexpr int CHART_SIZE = 2 + 2 * MAX_DIMENSIONS + 13 + 9 + 3 + 3 + MAX_DETECTORS;
+
+}  // namespace gwsl
+
+namespace gwsl {
+
+// The image of a cube point across the plane of a mirror move (a row of gwsl.coordinates.mirror_planes: the unit
+// normal, and the shift of the polarisation angle or -1 to draw it from w): the image of the sky direction and of the
+// polarisation, and the inclination reflected about pi / 2 (sampled sky only), as SamplingCoordinates.mirror. Returns
+// the log of the Jacobian of the map in the cube, which the polar angle of the sky contributes.
+GWSL_HD double mirror_point(const Chart& c, const float* u, const double* move, double w, float* out) {
+    const int IOTA_ = 5, ZENITH = 6, AZIMUTH = 7, PSI_ = 8;
+    auto coordinate = [&](int i) { return (double)c.lo[i] + (double)c.width[i] * (double)u[i]; };
+    const double zenith = coordinate(ZENITH), azimuth = coordinate(AZIMUTH), psi = coordinate(PSI_);
+    const double sz = sin(zenith), k[3] = {sz * cos(azimuth), sz * sin(azimuth), cos(zenith)};
+    double n[3], m[3];
+    for (int i = 0; i < 3; i++) n[i] = c.basis[3 * i] * k[0] + c.basis[3 * i + 1] * k[1] + c.basis[3 * i + 2] * k[2];
+    auto frame = [](const double* v, double* a, double* b) {
+        double st = fmax(hypot(v[0], v[1]), 1e-30), cp = v[0] / st, sp = v[1] / st;
+        a[0] = cp * v[2]; a[1] = sp * v[2]; a[2] = -st;
+        b[0] = -sp; b[1] = cp; b[2] = 0.0;
+    };
+    double a[3], b[3];
+    frame(n, a, b);
+    for (int i = 0; i < 3; i++) m[i] = -a[i] * sin(psi) - b[i] * cos(psi);
+    const double dn = 2.0 * (n[0] * move[0] + n[1] * move[1] + n[2] * move[2]);
+    const double dm = 2.0 * (m[0] * move[0] + m[1] * move[1] + m[2] * move[2]);
+    for (int i = 0; i < 3; i++) {
+        n[i] -= dn * move[i];
+        m[i] -= dm * move[i];
+    }
+    double k2[3];
+    for (int i = 0; i < 3; i++) k2[i] = c.basis[i] * n[0] + c.basis[3 + i] * n[1] + c.basis[6 + i] * n[2];
+    const double zenith2 = acos(fmin(fmax(k2[2], -1.0), 1.0));
+    double azimuth2 = fmod(atan2(k2[1], k2[0]), 2.0 * PI_D);
+    if (azimuth2 < 0.0) azimuth2 += 2.0 * PI_D;
+    frame(n, a, b);
+    double psi2;
+    if (move[3] < 0.0) {
+        psi2 = PI_D * w;
+    } else {
+        psi2 = fmod(atan2(-(m[0] * a[0] + m[1] * a[1] + m[2] * a[2]), -(m[0] * b[0] + m[1] * b[1] + m[2] * b[2])) + move[3], PI_D);
+        if (psi2 < 0.0) psi2 += PI_D;
+    }
+    for (int i = 0; i < c.n_dimensions; i++) out[i] = u[i];
+    auto put = [&](int i, double v) { out[i] = (float)((v - (double)c.lo[i]) / (double)c.width[i]); };
+    put(ZENITH, zenith2);
+    put(AZIMUTH, azimuth2);
+    put(PSI_, psi2);
+    put(IOTA_, PI_D - coordinate(IOTA_));
+    return log(fabs(sz)) - log(fmax(fabs(sin(zenith2)), 1e-30));
+}
 
 }  // namespace gwsl

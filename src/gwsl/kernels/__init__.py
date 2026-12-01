@@ -29,9 +29,9 @@ WAVEFORMS = {"IMRPhenomD": 0, "IMRPhenomD_NRTidalv2": 1}    # the waveform attri
 PARAMETERS = ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "ra", "dec", "psi", "t_c"]
 LIBRARIES = {"cpu": "libgwsl_cpu.so", "CUDA": "libgwsl_cuda.so"}
 HANDLERS = {"cpu": {"gwsl_likelihood": "gwsl_likelihood_cpu", "gwsl_density": "gwsl_density_cpu",
-                    "gwsl_de_stage": "gwsl_de_stage_cpu"},
+                    "gwsl_de_stage": "gwsl_de_stage_cpu", "gwsl_latent_stage": "gwsl_latent_stage_cpu"},
             "CUDA": {"gwsl_likelihood": "gwsl_likelihood_cuda", "gwsl_de_stage": "gwsl_de_stage_cuda",
-                     "gwsl_density": "gwsl_density_cuda"}}
+                     "gwsl_density": "gwsl_density_cuda", "gwsl_latent_stage": "gwsl_latent_stage_cuda"}}
 TARGET = "gwsl_likelihood"
 _registered = set()
 
@@ -155,7 +155,8 @@ def binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_detectors,
     return CompiledLikelihood(arrays, attributes, n_bins, t["linear_free"])
 
 
-CHART_SIZE = 53
+MAX_DIMENSIONS = 14
+CHART_SIZE = 2 + 2 * MAX_DIMENSIONS + 13 + 9 + 3 + 3 + 3
 
 
 def chart_array(coordinates, box):
@@ -166,8 +167,8 @@ def chart_array(coordinates, box):
     prior = coordinates.prior
     tidal = isinstance(prior, TidalPrior)
     keys = list(coordinates.sampled)
-    lo = np.zeros(10)
-    width = np.ones(10)
+    lo = np.zeros(MAX_DIMENSIONS)
+    width = np.ones(MAX_DIMENSIONS)
     lo[: len(keys)] = [box[k][0] for k in keys]
     width[: len(keys)] = [box[k][1] - box[k][0] for k in keys]
     b = prior.bounds
@@ -233,5 +234,53 @@ def de_nested_sampling(likelihood, coordinates, box, n_live=2048, n_delete=512, 
         return jax.jit(run), jax.jit(batched_density)
 
     settings = {"sampler": "differential evolution, compiled", "n_steps": n_steps}
+    return nested_run(make, likelihood, coordinates, box, n_live, n_delete, seed, dlogz, max_iter, jnp.float32, False,
+                      log, settings)
+
+
+def latent_nested_sampling(likelihood, coordinates, box, n_live=2048, n_delete=1024, head="M", block="IGGGG",
+                           n_blocks=4, adapt=None, n_candidates=8, width=2.0, rscale=1.0, n_modes=4, mode_keys=None,
+                           mirrors=True, seed=1, dlogz=0.1, max_iter=1000, log=None, **_):
+    """The sampler of ``gwsl.latent.latent_nested_sampling`` (in single precision) with its whole loop compiled
+    (``latent.h``): one call of the kernel runs the stage. The arguments are those of
+    ``gwsl.latent.latent_nested_sampling``; ``likelihood`` is a ``CompiledLikelihood``."""
+    from ..coordinates import mirror_planes
+    from ..de import nested_run
+
+    register()
+    chart = chart_array(coordinates, box)
+    batched_density = density(likelihood, coordinates, box)
+    keys = list(coordinates.sampled)
+    d = len(keys)
+    mask = sum(1 << i for i, k in enumerate(keys) if mode_keys is None or k in mode_keys)
+    planes = np.zeros((0, 4))
+    if mirrors and "zenith" in keys:
+        planes = mirror_planes(list(coordinates.weights), list(coordinates.weights.values()))
+    planes = np.ascontiguousarray(planes, np.float32).reshape(-1, 4)
+    a = adapt or {}
+
+    def make(_, __):
+        def run(key, u, logl, log_x0):
+            words = jax.random.key_data(key).astype(jnp.uint32).ravel()[:2]
+            shapes = (jax.ShapeDtypeStruct((1,), jnp.int32), jax.ShapeDtypeStruct((n_live, d), jnp.float32),
+                      jax.ShapeDtypeStruct((n_live,), jnp.float32),
+                      jax.ShapeDtypeStruct((max_iter * n_delete, d), jnp.float32),
+                      jax.ShapeDtypeStruct((max_iter * n_delete,), jnp.float32))
+            it, live_u, live_l, dead_u, dead_l = jax.ffi.ffi_call("gwsl_latent_stage", shapes)(
+                u, logl, jnp.reshape(log_x0, (1,)).astype(jnp.float32), words, chart, planes, *likelihood.arrays,
+                **likelihood.attributes, shift_max=np.float32(SHIFT_MAX), n_delete=np.int32(n_delete),
+                n_candidates=np.int32(n_candidates), n_modes=np.int32(n_modes), n_blocks=np.int32(n_blocks),
+                max_iter=np.int32(max_iter), mode_mask=np.int32(mask), adapt=np.int32(adapt is not None),
+                width=np.float32(width), rscale=np.float32(rscale), dlogz=np.float32(dlogz),
+                initial_blocks=np.float32(a.get("initial_blocks", n_blocks)), min_blocks=np.float32(a.get("min_blocks", 1)),
+                target=np.float32(a.get("target", 1.0)), smooth=np.float32(a.get("smooth", 0.2)),
+                factor=np.float32(a.get("factor", 1.25)), head=head, block=block)
+            return it[0], live_u, live_l, dead_u, dead_l
+
+        return jax.jit(run), jax.jit(batched_density)
+
+    settings = {"sampler": "latent slice, compiled", "head": head, "block": block, "n_blocks": n_blocks,
+                "adapt": adapt, "n_candidates": n_candidates, "width": width, "rscale": rscale, "n_modes": n_modes,
+                "mode_keys": mode_keys, "mirrors": bool(len(planes))}
     return nested_run(make, likelihood, coordinates, box, n_live, n_delete, seed, dlogz, max_iter, jnp.float32, False,
                       log, settings)

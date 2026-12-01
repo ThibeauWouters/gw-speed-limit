@@ -549,116 +549,95 @@ namespace gwsl {
 // arithmetic as marginalise.
 template <int N>
 GWSL_HD float marginalise_nodes(const Tables& t, const float* moments) {
-    float z_re = moments[0], z_im = moments[1], h = moments[2];
-    float az = sqrtf(z_re * z_re + z_im * z_im);
-    float log_l0 = log_i0(az) - 0.5f * h;
+    // the form of the CPU: each block (detector, amplitude or phase) factorised and solved in turn in double
+    // precision, the factor in packed storage with the reciprocals of its diagonal and the three right-hand sides
+    // solved together
     constexpr int P = N * (N + 1) / 2, PER = 3 * N + P;
-    float u_re = z_re / az, u_im = z_im / az;
-    float r = i1_over_i0(az), r_prime = 1.0f - r / az - r * r;
-    float C0 = r / az, C1 = r_prime;
-    float uvv = 0.0f, uvw = 0.0f, uwv = 0.0f, uww = 0.0f, uvg = 0.0f, uwg = 0.0f, gg = 0.0f, log_diag = 0.0f;
-    float sol[MAX_DETECTORS][3][2][N];        // M^-1 (g, v, w) of the amplitude and phase blocks of each detector
+    const double z_re = moments[0], z_im = moments[1], h = moments[2];
+    const double az = sqrt(z_re * z_re + z_im * z_im);
+    const double log_l0 = log_i0((float)az) - 0.5 * h;
+    const double u_re = z_re / az, u_im = z_im / az;
+    const double r = i1_over_i0((float)az), r_prime = 1.0 - r / az - r * r;
+    double uvv = 0.0, uvw = 0.0, uww = 0.0, uvg = 0.0, uwg = 0.0, gg = 0.0, log_det = 0.0;
+    double xg[2 * MAX_DETECTORS][N], xv[2 * MAX_DETECTORS][N], xw[2 * MAX_DETECTORS][N];
     for (int d = 0; d < t.n_detectors; d++) {
         const float* m = moments + 3 + d * PER;
         const float* gram = m + 3 * N;
-        // the right-hand sides of the amplitude (0) and phase (1) blocks
-        float g[N][2], v[N][2], w[N][2];
-        for (int k = 0; k < N; k++) {
-            float a_re = u_re * m[k] + u_im * m[N + k], a_im = u_re * m[N + k] - u_im * m[k];
-            w[k][0] = a_re;
-            v[k][0] = a_im;
-            g[k][0] = r * a_re - m[2 * N + k];
-            w[k][1] = a_im;
-            v[k][1] = -a_re;
-            g[k][1] = r * a_im;
-        }
-        // the two factors together: they share the Gram matrix and differ in the prior on the diagonal
-        float L[P][2], inv[N][2], prod0 = 1.0f, prod1 = 1.0f;   // a block's product stays in range; all would not
-        for (int i = 0, src = 0; i < N; i++)
-            for (int j = i; j < N; j++, src++) L[j * (j + 1) / 2 + i][0] = L[j * (j + 1) / 2 + i][1] = gram[src];
-        const float* inv_s2 = t.inverse_variances + 2 * d * N;
-        for (int k = 0; k < N; k++) {
-            L[k * (k + 1) / 2 + k][0] += inv_s2[k];
-            L[k * (k + 1) / 2 + k][1] += inv_s2[N + k];
-        }
-        for (int j = 0; j < N; j++) {
-            float s0 = L[j * (j + 1) / 2 + j][0], s1 = L[j * (j + 1) / 2 + j][1];
-            for (int k = 0; k < j; k++) {
-                s0 -= L[j * (j + 1) / 2 + k][0] * L[j * (j + 1) / 2 + k][0];
-                s1 -= L[j * (j + 1) / 2 + k][1] * L[j * (j + 1) / 2 + k][1];
+        for (int part = 0; part < 2; part++) {
+            const int blk = 2 * d + part;
+            double g[N], v[N], w[N], L[P], inv[N];
+            for (int k = 0; k < N; k++) {
+                const double a_re = u_re * m[k] + u_im * m[N + k], a_im = u_re * m[N + k] - u_im * m[k];
+                w[k] = part == 0 ? a_re : a_im;
+                v[k] = part == 0 ? a_im : -a_re;
+                g[k] = part == 0 ? r * a_re - m[2 * N + k] : r * a_im;
             }
-            if (!(s0 > 0.0f) || !(s1 > 0.0f)) return log_l0;
-            float l0 = sqrtf(s0), l1 = sqrtf(s1);
-            inv[j][0] = 1.0f / l0;
-            inv[j][1] = 1.0f / l1;
-            prod0 *= l0;
-            prod1 *= l1;
-            for (int i = j + 1; i < N; i++) {
-                float a0 = L[i * (i + 1) / 2 + j][0], a1 = L[i * (i + 1) / 2 + j][1];
-                for (int k = 0; k < j; k++) {
-                    a0 -= L[i * (i + 1) / 2 + k][0] * L[j * (j + 1) / 2 + k][0];
-                    a1 -= L[i * (i + 1) / 2 + k][1] * L[j * (j + 1) / 2 + k][1];
+            for (int i = 0, src = 0; i < N; i++)
+                for (int j = i; j < N; j++, src++) L[j * (j + 1) / 2 + i] = gram[src];
+            for (int k = 0; k < N; k++) L[k * (k + 1) / 2 + k] += t.inverse_variances[blk * N + k];
+            double det = 1.0;
+            for (int j = 0; j < N; j++) {
+                double a = L[j * (j + 1) / 2 + j];
+                for (int k = 0; k < j; k++) a -= L[j * (j + 1) / 2 + k] * L[j * (j + 1) / 2 + k];
+                if (!(a > 0.0)) return (float)log_l0;
+                const double l = sqrt(a);
+                L[j * (j + 1) / 2 + j] = l;
+                inv[j] = 1.0 / l;
+                det *= l;
+                for (int i = j + 1; i < N; i++) {
+                    double b = L[i * (i + 1) / 2 + j];
+                    for (int k = 0; k < j; k++) b -= L[i * (i + 1) / 2 + k] * L[j * (j + 1) / 2 + k];
+                    L[i * (i + 1) / 2 + j] = b * inv[j];
                 }
-                L[i * (i + 1) / 2 + j][0] = a0 * inv[j][0];
-                L[i * (i + 1) / 2 + j][1] = a1 * inv[j][1];
             }
-        }
-        log_diag += logf(prod0) + logf(prod1);
-        float (*xg)[N] = sol[d][0];
-        float (*xv)[N] = sol[d][1];
-        float (*xw)[N] = sol[d][2];
-        for (int i = 0; i < N; i++)
-            for (int b = 0; b < 2; b++) {
-                float a1 = g[i][b], a2 = v[i][b], a3 = w[i][b];
+            log_det += 2.0 * log(det);
+            for (int i = 0; i < N; i++) {
+                double a1 = g[i], a2 = v[i], a3 = w[i];
                 for (int k = 0; k < i; k++) {
-                    float lk = L[i * (i + 1) / 2 + k][b];
-                    a1 -= lk * xg[b][k];
-                    a2 -= lk * xv[b][k];
-                    a3 -= lk * xw[b][k];
+                    const double lk = L[i * (i + 1) / 2 + k];
+                    a1 -= lk * xg[blk][k];
+                    a2 -= lk * xv[blk][k];
+                    a3 -= lk * xw[blk][k];
                 }
-                xg[b][i] = a1 * inv[i][b];
-                xv[b][i] = a2 * inv[i][b];
-                xw[b][i] = a3 * inv[i][b];
+                xg[blk][i] = a1 * inv[i];
+                xv[blk][i] = a2 * inv[i];
+                xw[blk][i] = a3 * inv[i];
             }
-        for (int i = N - 1; i >= 0; i--)
-            for (int b = 0; b < 2; b++) {
-                float a1 = xg[b][i], a2 = xv[b][i], a3 = xw[b][i];
+            for (int i = N - 1; i >= 0; i--) {
+                double a1 = xg[blk][i], a2 = xv[blk][i], a3 = xw[blk][i];
                 for (int k = i + 1; k < N; k++) {
-                    float lk = L[k * (k + 1) / 2 + i][b];
-                    a1 -= lk * xg[b][k];
-                    a2 -= lk * xv[b][k];
-                    a3 -= lk * xw[b][k];
+                    const double lk = L[k * (k + 1) / 2 + i];
+                    a1 -= lk * xg[blk][k];
+                    a2 -= lk * xv[blk][k];
+                    a3 -= lk * xw[blk][k];
                 }
-                xg[b][i] = a1 * inv[i][b];
-                xv[b][i] = a2 * inv[i][b];
-                xw[b][i] = a3 * inv[i][b];
+                xg[blk][i] = a1 * inv[i];
+                xv[blk][i] = a2 * inv[i];
+                xw[blk][i] = a3 * inv[i];
             }
-        for (int b = 0; b < 2; b++)
             for (int k = 0; k < N; k++) {
-                uvv += v[k][b] * xv[b][k];
-                uvw += v[k][b] * xw[b][k];
-                uwv += w[k][b] * xv[b][k];
-                uww += w[k][b] * xw[b][k];
-                uvg += v[k][b] * xg[b][k];
-                uwg += w[k][b] * xg[b][k];
-                gg += g[k][b] * xg[b][k];
+                gg += g[k] * xg[blk][k];
+                uvv += v[k] * xv[blk][k];
+                uvw += v[k] * xw[blk][k];
+                uww += w[k] * xw[blk][k];
+                uvg += v[k] * xg[blk][k];
+                uwg += w[k] * xg[blk][k];
             }
+        }
     }
-    float K00 = 1.0f - C0 * uvv, K01 = -C0 * uvw, K10 = -C1 * uwv, K11 = 1.0f - C1 * uww;
-    float det_k = K00 * K11 - K01 * K10;
-    float r0 = C0 * uvg, r1 = C1 * uwg;
-    float y0 = (K11 * r0 - K01 * r1) / det_k, y1 = (K00 * r1 - K10 * r0) / det_k;
-    float log_det = t.log_variance_sum + 2.0f * log_diag + logf(fmaxf(det_k, 1e-30f));
-    float g_shift = gg + uvg * y0 + uwg * y1, worst = 0.0f;
-    for (int d = 0; d < t.n_detectors; d++)
-        for (int b = 0; b < 2; b++)
-            for (int k = 0; k < N; k++) {
-                float shift = sol[d][0][b][k] + sol[d][1][b][k] * y0 + sol[d][2][b][k] * y1;
-                worst = fmaxf(worst, fabsf(shift) * t.inverse_sigmas[(2 * d + b) * N + k]);
-            }
-    float out = log_l0 + 0.5f * g_shift - 0.5f * log_det;
-    bool ok = det_k > 0.0f && worst < t.calibration_shift_max && isfinite(out);
-    return ok ? out : log_l0;
+    const double c0 = r / az, c1 = r_prime;
+    const double k00 = 1.0 - c0 * uvv, k01 = -c0 * uvw, k10 = -c1 * uvw, k11 = 1.0 - c1 * uww;
+    const double det_k = k00 * k11 - k01 * k10;
+    const double r0 = c0 * uvg, r1 = c1 * uwg;
+    const double y0 = (k11 * r0 - k01 * r1) / det_k, y1 = (-k10 * r0 + k00 * r1) / det_k;
+    double worst = 0.0;
+    for (int blk = 0; blk < 2 * t.n_detectors; blk++)
+        for (int k = 0; k < N; k++)
+            worst = fmax(worst, fabs(xg[blk][k] + xv[blk][k] * y0 + xw[blk][k] * y1) * t.inverse_sigmas[blk * N + k]);
+    const double out = log_l0 + 0.5 * (gg + uvg * y0 + uwg * y1)
+                     - 0.5 * ((double)t.log_variance_sum + log_det + log(fmax(det_k, 1e-30)));
+    const bool ok = det_k > 0.0 && worst < t.calibration_shift_max && isfinite(out);
+    return (float)(ok ? out : log_l0);
 }
 
 }  // namespace gwsl
