@@ -46,9 +46,43 @@ GWSL_HD CplxT<T> cconj(CplxT<T> a) {
     return {a.re, -a.im};
 }
 
-// exp(i angle)
+#ifndef __CUDA_ARCH__
+// exp(2 pi i j / 1024), j = 0..1023, for phasor_turns
+struct PhasorTable {
+    double c[1024], s[1024];
+    PhasorTable() {
+        for (int j = 0; j < 1024; ++j) {
+            c[j] = cos(2.0 * PI * j / 1024.0);
+            s[j] = sin(2.0 * PI * j / 1024.0);
+        }
+    }
+};
+inline const PhasorTable PHASOR_TABLE;
+
+// exp(2 pi i turns) on the CPU, as the reference design's table_sincos: one rounding by a magic number gives the
+// nearest 1/1024 of a turn (its index in the table from the low bits) and the exact rest x in steps of the table,
+// then a series of degree 4 and 5 in x (error below 1e-18). The turns need |turns| < 2^41.
+inline Complex phasor_turns(double turns) {
+    constexpr double MAGIC = 0x1.8p52;
+    constexpr double STEP = 2.0 * PI / 1024.0, h2 = STEP * STEP, h4 = h2 * h2;
+    const double k = fma(turns, 1024.0, MAGIC);
+    long long bits;
+    __builtin_memcpy(&bits, &k, sizeof bits);
+    const int j = (int)(bits & 1023);
+    const double x = fma(turns, 1024.0, MAGIC - k), x2 = x * x;
+    const double cr = fma(x2, fma(x2, h4 / 24.0, -h2 / 2.0), 1.0);
+    const double sr = x * fma(x2, fma(x2, h4 * STEP / 120.0, -h2 * STEP / 6.0), STEP);
+    return {fma(PHASOR_TABLE.c[j], cr, -PHASOR_TABLE.s[j] * sr), fma(PHASOR_TABLE.c[j], sr, PHASOR_TABLE.s[j] * cr)};
+}
+#endif
+
+// exp(i angle): by the table on the CPU (phasor_turns), by cos and sin on the GPU
 GWSL_HD Complex phasor(double angle) {
+#ifdef __CUDA_ARCH__
     return {cos(angle), sin(angle)};
+#else
+    return phasor_turns(angle * 0.15915494309189533576888376337251436);
+#endif
 }
 
 // x mod 2 pi in [0, 2 pi), as Python's %
