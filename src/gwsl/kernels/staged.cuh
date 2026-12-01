@@ -55,7 +55,8 @@ struct StageTables {
     const float4* bins;                // (n_detectors, 2, places): the bin that starts at the edge, as the reference
                                        // design has it: its part of <d | h> before the detector's factor is
                                        // alpha r_b + beta r_b+1 (alpha, beta complex: the first record), its part of
-                                       // <h | h> U- |r_b|^2 + U+ |r_b+1|^2 + V Re(r_b conj(r_b+1)) (the second)
+                                       // <h | h> U- |r_b|^2 + U+ |r_b+1|^2 + V Re(r_b conj(r_b+1)) (the second, whose
+                                       // last value is 2 pi f of the edge)
     const float4* weights;             // (n_detectors, nodes, places): B-splines j .. j + 3 at bin b, zero beyond
     const int4* ranges;                // (n_detectors, nodes): the bins [lo, hi) in which B-spline j does not vanish
     // the window form, as the reference design has it for many edges a thread: thread l adds its bins' parts into the
@@ -109,6 +110,8 @@ inline bool stage_tables(const Tables& host, StageTablesHost& out) {
     }
     out.bins = take(2 * (size_t)nd * P);
     for (int det = 0; det < nd; det++)
+        for (int place = 0; place < P; place++) d[out.bins + (size_t)(2 * det + 1) * P + place].w = d[out.edges + 2 * P + place].z;
+    for (int det = 0; det < nd; det++)
         for (int b = 0; b < nb; b++) {
             const int place = 32 * (b % s.epl) + b / s.epl;
             // with r0 = (r_b + r_b+1) / 2 and r1 = (r_b+1 - r_b) / width, the bin's terms r0 A0 + r1 A1 and
@@ -121,7 +124,7 @@ inline bool stage_tables(const Tables& host, StageTablesHost& out) {
                             (float)(0.5 * a0i + iw * a1i));
             d[out.bins + (size_t)(2 * det + 1) * P + place] =
                 make_float4((float)(0.25 * B0 - iw * B1 + iw * iw * B2), (float)(0.25 * B0 + iw * B1 + iw * iw * B2),
-                            (float)(0.5 * B0 - 2.0 * iw * iw * B2), 0.0f);
+                            (float)(0.5 * B0 - 2.0 * iw * iw * B2), d[out.edges + 2 * P + place].z);
         }
     out.weights = take(s.calibration ? (size_t)nd * n * P : 0);
     out.ranges = take(s.calibration ? (size_t)nd * n : 0);
@@ -463,8 +466,9 @@ __device__ __forceinline__ void window_gather(const StageTables& s, int d, const
 
 // Edge stage: a warp is a slot
 // WINDOW_FORM: the local basis's sums in the window form (s.window), a separate kernel so that the other form does not
-// carry the window's registers
-template <bool WINDOW_FORM, class G>
+// carry the window's registers. EPL > 0: the edges of a thread are EPL (s.epl), and their values are in registers, as
+// the reference design has them for two (EPL = 0: in the slot's scratch, as it has them for many)
+template <bool WINDOW_FORM, int EPL, class G>
 __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, const StageTables& s, G& g, float* scratch,
                                            int slot, int lane) {
     if (!g.has[slot]) return;
@@ -486,9 +490,10 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
     const float4* edge_a = s.edges;
     const float4* edge_b = s.edges + s.places;
     const float4* edge_c = s.edges + 2 * s.places;
+    const int epl = EPL > 0 ? EPL : s.epl;
+    float2 kept[EPL > 0 ? EPL : 1];                          // EPL > 0: the values of the thread's edges
     float sum = 0.0f;
-#pragma unroll 1
-    for (int j = 0; j < s.epl; j++) {                        // as the reference design: loops, not copies of the body
+    for (int j = 0; j < epl; j++) {
         const int place = 32 * j + lane;
         const float4 a = edge_a[place], b = edge_b[place], e = edge_c[place];
         float amplitude, phase;
@@ -496,7 +501,9 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         if (wp.tidal) nrtidal_fast(wp.model, wa.model, m, p, &amplitude, &phase, merger_ringdown);
         else phenomd_fast(bp, ba, m, p, &amplitude, &phase, merger_ringdown);
         const float dphi = phase - e.y;
-        values[place] = make_float2(amplitude * t.inv_scale * e.x, dphi);
+        const float2 value = make_float2(amplitude * t.inv_scale * e.x, dphi);
+        if (EPL > 0) kept[j] = value;
+        else values[place] = value;
         sum += e.w * dphi;
     }
     PART_MARK(3)
@@ -522,27 +529,30 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         WindowSums window;
         if (WINDOW_FORM) window_zero(window);
         const float4* window_weights = s.window_weights + (size_t)d * s.places * 2;
+        float4 uv = y[s.places + lane];                       // of the bin that starts at the edge; w: 2 pi f of the edge
         float lower_re, lower_im;
-        edge_phasor(values[lane], edge_c[lane].z, dt, &lower_re, &lower_im);
+        edge_phasor(EPL > 0 ? kept[0] : values[lane], uv.w, dt, &lower_re, &lower_im);
         const float next_re = __shfl_down_sync(FULL_WARP, lower_re, 1), next_im = __shfl_down_sync(FULL_WARP, lower_im, 1);
-#pragma unroll 1
-        for (int j = 0; j < s.epl; j++) {
+        for (int j = 0; j < epl; j++) {
             const int place = 32 * j + lane;
+            const float4 ab = y[place], ub = uv;
             float upper_re = next_re, upper_im = next_im;
-            if (j + 1 < s.epl) edge_phasor(values[place + 32], edge_c[place + 32].z, dt, &upper_re, &upper_im);
-            const float4 ab = y[place], uv = y[s.places + place];
+            if (j + 1 < epl) {
+                uv = y[s.places + place + 32];
+                edge_phasor(EPL > 0 ? kept[j + 1 < epl ? j + 1 : 0] : values[place + 32], uv.w, dt, &upper_re, &upper_im);
+            }
             const float b_re = ab.x * lower_re - ab.y * lower_im + ab.z * upper_re - ab.w * upper_im;
             const float b_im = ab.x * lower_im + ab.y * lower_re + ab.z * upper_im + ab.w * upper_re;
-            const float b_h = uv.x * (lower_re * lower_re + lower_im * lower_im)
-                            + uv.y * (upper_re * upper_re + upper_im * upper_im)
-                            + uv.z * (lower_re * upper_re + lower_im * upper_im);
+            const float b_h = ub.x * (lower_re * lower_re + lower_im * lower_im)
+                            + ub.y * (upper_re * upper_re + upper_im * upper_im)
+                            + ub.z * (lower_re * upper_re + lower_im * upper_im);
             y_re += b_re;
             y_im += b_im;
             y_h += b_h;
             if (WINDOW_FORM)
                 window_add(window, window_weights[2 * place], window_weights[2 * place + 1], b_re, b_im, b_h);
             else if (s.calibration)
-                bins[(s.at_once > 1 ? d * s.places : 0) + lane * s.epl + j] = make_float4(b_re, b_im, b_h, 0.0f);
+                bins[(s.at_once > 1 ? d * s.places : 0) + lane * epl + j] = make_float4(b_re, b_im, b_h, 0.0f);
             lower_re = upper_re;
             lower_im = upper_im;
         }
@@ -627,13 +637,13 @@ __device__ __forceinline__ void solve_stage(const Chart& c, const Tables& t, con
 }
 
 // The density of the candidates of a group (g.candidate, g.has) in g.out; every thread of the group calls it
-template <bool WINDOW_FORM, class G>
+template <bool WINDOW_FORM, int EPL, class G>
 __device__ __forceinline__ void evaluate(const Chart& c, const Tables& t, const StageTables& s, G& g, float* scratch,
                                          const SolveLayout& l, int warp, int lane) {
     scalar_stage(c, t, g, warp, lane);
     __syncthreads();
     for (int slot = warp; warp < G::EDGES && slot < G::SLOTS; slot += G::EDGES)
-        edge_stage<WINDOW_FORM>(c, t, s, g, scratch + warp * (slot_scratch_bytes(s) / 4), slot, lane);
+        edge_stage<WINDOW_FORM, EPL>(c, t, s, g, scratch + warp * (slot_scratch_bytes(s) / 4), slot, lane);
     __syncthreads();
     if (warp < l.warps) solve_stage(c, t, s, g, l, warp, lane);
     __syncthreads();
@@ -751,7 +761,7 @@ __device__ __forceinline__ bool any_walking(const G& g) {
 }
 
 // ------------------------------------------------------------------------------------------------- the kernels
-template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES, bool WINDOW_FORM = false>
+template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES, bool WINDOW_FORM = false, int EPL = 0>
 __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
     staged_walkers(Chart c, Tables t, StageTables global_tables, WalkerArgs a) {
     using G = Group<NW, CANDIDATES, EDGE_WARPS>;
@@ -807,7 +817,7 @@ __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
         __syncthreads();
         STAGE_MARK(0)
         for (int slot = warp; warp < G::EDGES && slot < G::SLOTS; slot += G::EDGES)
-            edge_stage<WINDOW_FORM>(c, t, s, g, scratch + warp * (slot_scratch_bytes(s) / 4), slot, lane);
+            edge_stage<WINDOW_FORM, EPL>(c, t, s, g, scratch + warp * (slot_scratch_bytes(s) / 4), slot, lane);
         if (service) {
             for (int pass = 0; pass < (32 / NW < 4 ? 2 : 1); pass++) draw_moves(g, a, stream, made, done, on, w, k);
             if (k == 0) g.ready[w] = made;
@@ -836,7 +846,7 @@ __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
 }
 
 // The density at n points of the cube, a point to a slot
-template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES, bool WINDOW_FORM = false>
+template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES, bool WINDOW_FORM = false, int EPL = 0>
 __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
     staged_density(Chart c, Tables t, StageTables global_tables, const float* u, int n, int d, float* out) {
     using G = Group<NW, CANDIDATES, EDGE_WARPS>;
@@ -857,7 +867,7 @@ __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
         g.has[lane] = inside;
     }
     __syncthreads();
-    evaluate<WINDOW_FORM>(c, t, s, g, scratch, l, warp, lane);
+    evaluate<WINDOW_FORM, EPL>(c, t, s, g, scratch, l, warp, lane);
     if (loads && j < n) out[j] = g.has[lane] ? g.out[lane] : -INFINITY;
 }
 

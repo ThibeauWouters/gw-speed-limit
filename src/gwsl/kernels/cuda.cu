@@ -239,7 +239,8 @@ template <class G, int NW, int C, int E>
 static void launch_walkers(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s,
                            const WalkerArgs& a) {
     const size_t bytes = group_bytes<G>(s);
-    auto kernel = s.window ? staged_walkers<NW, C, E, true> : staged_walkers<NW, C, E, false>;
+    auto kernel = s.window ? staged_walkers<NW, C, E, true> : s.epl == 2 ? staged_walkers<NW, C, E, false, 2>
+                                                                          : staged_walkers<NW, C, E, false>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
     kernel<<<(a.K + NW - 1) / NW, 32 * G::WARPS, bytes, stream>>>(c, t, s, a);
 }
@@ -248,7 +249,8 @@ static void launch_walkers(cudaStream_t stream, const Chart& c, const Tables& t,
 template <class G, int NW, int C, int E>
 static cudaKernelNodeParams walker_node(const StageTables& s, int K, void** args) {
     cudaKernelNodeParams p = {};
-    auto kernel = s.window ? staged_walkers<NW, C, E, true> : staged_walkers<NW, C, E, false>;
+    auto kernel = s.window ? staged_walkers<NW, C, E, true> : s.epl == 2 ? staged_walkers<NW, C, E, false, 2>
+                                                                          : staged_walkers<NW, C, E, false>;
     p.func = (void*)kernel;
     p.gridDim = dim3((K + NW - 1) / NW);
     p.blockDim = dim3(32 * G::WARPS);
@@ -277,7 +279,8 @@ template <class G, int NW, int C>
 static void launch_density(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s, const float* u,
                            int n, int d, float* out) {
     const size_t bytes = group_bytes<G>(s);
-    auto kernel = s.window ? staged_density<NW, C, NW * C, true> : staged_density<NW, C, NW * C, false>;
+    auto kernel = s.window ? staged_density<NW, C, NW * C, true>
+                           : s.epl == 2 ? staged_density<NW, C, NW * C, false, 2> : staged_density<NW, C, NW * C, false>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
     kernel<<<(n + G::SLOTS - 1) / G::SLOTS, 32 * G::WARPS, bytes, stream>>>(c, t, s, u, n, d, out);
 }
