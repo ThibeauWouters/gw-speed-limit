@@ -314,8 +314,117 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
 }
 
 
-// One stage of the sampler of gwsl.latent (latent.h): the bookkeeping and the proposals on the host, and the
-// candidates of each move, for all walkers at once, on the GPU (a warp each)
+
+// ------------------------------------------------------------------------------------------------ the latent sampler
+// The moves of the latent sampler on the GPU: the candidates of a move (a thread per walker, moves.h), their densities
+// (a warp per candidate) and the walkers' choice (a thread per walker), with the same rules and random numbers as the
+// CPU's mover (latent.h). The fits and the walkers cross to the device once an iteration.
+struct LatentDevice {
+    Chart chart;
+    Tables tables;
+    const HalfFits* fits;
+    const int* other;
+    const double* mirrors;
+    float *x, *lx, *cand, *lc, *memory;
+    int *valid, *n_inside;
+    int K, S, d, n_mirrors, n_modes;
+    double width, radius;
+    uint64_t seed;
+};
+
+__global__ void latent_propose(LatentDevice v, char kind, int tick, int it) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= v.K) return;
+    const int S = v.S, d = v.d;
+    const float* x = v.x + (size_t)k * d;
+    float* cand = v.cand + (size_t)k * S * d;
+    int* valid = v.valid + (size_t)k * S;
+    for (int j = 0; j < S; j++) valid[j] = 0;
+    if (kind == 'M') {
+        valid[0] = mirror_candidate(v.seed, tick, it, k, v.chart, v.mirrors, v.n_mirrors, x, d, cand);
+    } else if (kind == 'I') {
+        for (int j = 0; j < S; j++)
+            valid[j] = independence_candidate(v.seed, tick, it, k, j, v.fits[v.other[k]], v.n_modes, d, v.radius,
+                                              cand + (size_t)j * d, v.n_inside + (size_t)k * S + j);
+    } else {
+        bool ok[MAX_CANDIDATES];
+        slice_candidates(v.seed, tick, it, k, S, v.fits[v.other[k]].whole, x, d, v.width, cand, ok);
+        for (int j = 0; j < S; j++) valid[j] = ok[j];
+    }
+}
+
+__global__ void latent_density(LatentDevice v) {
+    const int lane = threadIdx.x % 32;
+    const int row = blockIdx.x * WARPS + threadIdx.x / 32;
+    if (row >= v.K * v.S) return;
+    float value = -INFINITY;
+    if (v.valid[row]) {
+        Workspace ws = workspace(v.tables, v.memory + (size_t)row * workspace_size(v.tables));
+        float p[MAX_DIMENSIONS];
+        for (int a = 0; a < v.d; a++) p[a] = v.cand[(size_t)row * v.d + a];
+        value = warp_density(v.chart, v.tables, p, ws, lane);
+    }
+    if (lane == 0) v.lc[row] = value;
+}
+
+__global__ void latent_accept(LatentDevice v, char kind, int tick, int it, float lstar) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= v.K) return;
+    const int S = v.S, d = v.d;
+    auto take = [&](int j) {
+        for (int a = 0; a < d; a++) v.x[(size_t)k * d + a] = v.cand[((size_t)k * S + j) * d + a];
+        v.lx[k] = v.lc[(size_t)k * S + j];
+    };
+    if (kind == 'M') {
+        if (v.valid[(size_t)k * S] && v.lc[(size_t)k * S] > lstar) take(0);
+    } else if (kind == 'I') {
+        int current = inside_count(v.fits[v.other[k]].modes, v.n_modes, v.x + (size_t)k * d, d, v.radius);
+        for (int j = 0; j < S; j++) {
+            const size_t i = (size_t)k * S + j;
+            const int nj = v.n_inside[i];
+            if (current > 0 && v.valid[i] && v.lc[i] > lstar
+                && (nj <= current || u01(v.seed, 3000 + tick, it, k, j) * nj < current)) {
+                take(j);
+                current = nj;
+            }
+        }
+    } else {
+        for (int j = 0; j < S; j++)
+            if (v.valid[(size_t)k * S + j] && v.lc[(size_t)k * S + j] > lstar) {
+                take(j);
+                break;
+            }
+    }
+}
+
+struct GpuMover {
+    LatentDevice v;
+    cudaStream_t stream;
+    HalfFits* fits_device;
+    int* other_device;
+
+    void start(const HalfFits* fits, const int* other, const float* x0, const float* l0) {
+        cudaMemcpyAsync(fits_device, fits, 2 * sizeof(HalfFits), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(other_device, other, sizeof(int) * v.K, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(v.x, x0, sizeof(float) * v.K * v.d, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(v.lx, l0, sizeof(float) * v.K, cudaMemcpyHostToDevice, stream);
+    }
+
+    void move(char kind, int tick, int it, float lstar) {
+        const int threads = 128, walkers = (v.K + threads - 1) / threads, rows = v.K * v.S;
+        latent_propose<<<walkers, threads, 0, stream>>>(v, kind, tick, it);
+        latent_density<<<(rows + WARPS - 1) / WARPS, 32 * WARPS, 0, stream>>>(v);
+        latent_accept<<<walkers, threads, 0, stream>>>(v, kind, tick, it, lstar);
+    }
+
+    void finish(float* x, float* lx) {
+        cudaMemcpyAsync(x, v.x, sizeof(float) * v.K * v.d, cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(lx, v.lx, sizeof(float) * v.K, cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+    }
+};
+
+// One stage of the sampler of gwsl.latent (latent.h): the bookkeeping and the fits on the host, the moves on the GPU
 static ffi::Error latent_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats u0, Floats l0,
                                     Floats log_x0, ffi::Buffer<ffi::U32> seed_words, Floats chart, Floats mirrors,
                                     Floats edges, Floats widths, Floats bins, Floats detectors, Floats basis,
@@ -350,26 +459,27 @@ static ffi::Error latent_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator s
                      width, rscale, dlogz, (uint32_t)mode_mask, adapt != 0, initial_blocks, min_blocks, target, smooth,
                      factor};
     std::vector<double> planes(planes_f.begin(), planes_f.end());
-    auto take = [&](size_t n) { return scratch.Allocate(sizeof(float) * n, sizeof(float)); };
-    auto points = take((size_t)K * S * d), values = take((size_t)K * S), memory = take((size_t)K * S * workspace_size(t));
-    if (!points || !values || !memory) return ffi::Error::Internal("could not allocate the stage's memory");
-    auto evaluate = [&](const float* candidates, int K_, int S_, char* valid, float* out, int n, float, bool) {
-        // all candidates of the first n of each walker; those not valid are set to -inf after
-        const int rows = K_ * S_;
-        cudaMemcpyAsync(*points, candidates, sizeof(float) * rows * d, cudaMemcpyHostToDevice, stream);
-        density_kernel<<<(rows + WARPS - 1) / WARPS, 32 * WARPS, 0, stream>>>(
-            c, t, static_cast<float*>(*points), rows, d, static_cast<float*>(*memory), static_cast<float*>(*values));
-        cudaMemcpyAsync(out, *values, sizeof(float) * rows, cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
-        for (int i = 0; i < rows; i++)
-            if (i % S_ >= n || !valid[i]) {
-                out[i] = -INFINITY;
-                valid[i] = 0;
-            }
-    };
+    auto take = [&](size_t bytes) { return scratch.Allocate(bytes, 16); };
+    auto fits = take(2 * sizeof(HalfFits)), other = take(sizeof(int) * K), mirrors_d = take(sizeof(double) * (planes.size() + 4));
+    auto x = take(sizeof(float) * K * d), lx = take(sizeof(float) * K), cand = take(sizeof(float) * (size_t)K * S * d);
+    auto lc = take(sizeof(float) * K * S), valid = take(sizeof(int) * K * S), inside = take(sizeof(int) * K * S);
+    auto memory = take(sizeof(float) * (size_t)K * S * workspace_size(t));
+    if (!fits || !other || !mirrors_d || !x || !lx || !cand || !lc || !valid || !inside || !memory)
+        return ffi::Error::Internal("could not allocate the stage's memory");
+    if (!planes.empty())
+        cudaMemcpyAsync(*mirrors_d, planes.data(), sizeof(double) * planes.size(), cudaMemcpyHostToDevice, stream);
+    GpuMover mover;
+    mover.stream = stream;
+    mover.fits_device = static_cast<HalfFits*>(*fits);
+    mover.other_device = static_cast<int*>(*other);
+    mover.v = LatentDevice{c, t, mover.fits_device, mover.other_device, static_cast<double*>(*mirrors_d),
+                           static_cast<float*>(*x), static_cast<float*>(*lx), static_cast<float*>(*cand),
+                           static_cast<float*>(*lc), static_cast<float*>(*memory), static_cast<int*>(*valid),
+                           static_cast<int*>(*inside), K, S, d, (int)planes.size() / 4, n_modes, (double)width,
+                           (double)rscale * sqrt(d + 2.0), seed};
     std::vector<float> dead_u_host((size_t)max_iter * K * d), dead_l_host((size_t)max_iter * K), lu(N * d), ll(N);
-    int n_it = latent_stage(s, c, planes, d, seed, lx0[0], u.data(), l.data(), dead_u_host.data(), dead_l_host.data(),
-                            lu.data(), ll.data(), evaluate);
+    int n_it = latent_stage(s, (int)planes.size() / 4, d, seed, lx0[0], u.data(), l.data(), dead_u_host.data(),
+                            dead_l_host.data(), lu.data(), ll.data(), mover);
     cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
     cudaMemcpyAsync(iterations->typed_data(), &n_it, sizeof(int), cudaMemcpyHostToDevice, stream);
