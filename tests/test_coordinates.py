@@ -67,3 +67,30 @@ def test_the_network_response_sets_the_signal_to_noise_ratio_at_a_fixed_distance
     face_on = network_response(WEIGHTS, GMST, 1.0, 0.3, 0.2, 0.0)
     edge_on = network_response(WEIGHTS, GMST, 1.0, 0.3, 0.2, np.pi / 2)
     assert float(edge_on) < float(face_on)
+
+
+def test_a_mirror_move_is_its_own_inverse_and_keeps_the_strain_of_the_best_plane():
+    from gwsl.coordinates import mirror_planes
+    from gwsl.detectors import detector, response
+
+    coords = SamplingCoordinates(prior(), WEIGHTS, GMST)
+    moves = mirror_planes(list(WEIGHTS), list(WEIGHTS.values()))
+    assert len(moves) >= 2 and np.all(moves[: len(moves) // 2, 3] >= 0) and np.all(moves[len(moves) // 2:, 3] == -1)
+    rng = np.random.default_rng(1)
+    c = {k: jnp.asarray(v) for k, v in coords.sample(rng, 200).items()}
+    for move in moves[moves[:, 3] >= 0]:
+        image, log_j = jax.vmap(lambda x: coords.mirror(x, jnp.asarray(move), 0.5))(c)
+        back, log_j_back = jax.vmap(lambda x: coords.mirror(x, jnp.asarray(move), 0.5))(image)
+        for k in ("zenith", "azimuth", "iota"):
+            assert np.allclose(back[k], c[k], atol=1e-9)
+        d_psi = np.mod(np.asarray(back["psi"] - c["psi"]) + np.pi / 2, np.pi) - np.pi / 2
+        assert np.allclose(d_psi, 0, atol=1e-9) and np.allclose(log_j + log_j_back, 0, atol=1e-9)
+    # the best plane: the image has (F_+, -F_x) close to (F_+, F_x) of the source in both detectors
+    image, _ = jax.vmap(lambda x: coords.mirror(x, jnp.asarray(moves[0]), 0.5))(c)
+    p, q = jax.vmap(coords.to_physical)(c), jax.vmap(coords.to_physical)(image)
+    close = []
+    for name in WEIGHTS:
+        f = jax.vmap(lambda ra, dec, psi: response(detector(name), ra, dec, psi, GMST)[:2])(p["ra"], p["dec"], p["psi"])
+        g = jax.vmap(lambda ra, dec, psi: response(detector(name), ra, dec, psi, GMST)[:2])(q["ra"], q["dec"], q["psi"])
+        close.append(np.mean(np.asarray(f[0] * g[0] - f[1] * g[1])) / np.mean(np.asarray(f[0] ** 2 + f[1] ** 2)))
+    assert min(close) > 0.3

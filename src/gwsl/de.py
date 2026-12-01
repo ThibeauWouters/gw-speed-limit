@@ -116,18 +116,47 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
         A ``gwsl.sampler.Result``. The run is compiled ahead of time, and the compilation is not part of the time of
         the sampling, which includes drawing the initial live points.
     """
-    keys = list(prior.sampled)
-    lo = np.array([box[k][0] for k in keys], float)
-    width = np.array([box[k][1] - box[k][0] for k in keys], float)
-    log_volume = float(np.sum(np.log(width)))
-    d = len(keys)
 
-    def to_coordinates(u):
-        x = jnp.asarray(lo, u.dtype) + jnp.asarray(width, u.dtype) * u
-        return dict(zip(keys, x, strict=True))
+    def make(log_density, chart):
+        return _sampler(log_density, chart.ndim, n_live, n_delete, n_steps, dtype, dlogz=dlogz, max_iter=max_iter,
+                        batch_size=batch_size)
+
+    return nested_run(make, log_likelihood, prior, box, n_live, n_delete, seed, dlogz, max_iter, dtype, double_density,
+                      log, {"sampler": "differential evolution", "n_steps": n_steps})
+
+
+class Chart:
+    """The map between the unit cube of a sampler and the box of the sampling coordinates."""
+
+    def __init__(self, keys, box):
+        self.keys = list(keys)
+        self.ndim = len(self.keys)
+        self.lo = np.array([box[k][0] for k in self.keys], float)
+        self.width = np.array([box[k][1] - box[k][0] for k in self.keys], float)
+        self.log_volume = float(np.sum(np.log(self.width)))
+
+    def to_coordinates(self, u):
+        x = jnp.asarray(self.lo, u.dtype) + jnp.asarray(self.width, u.dtype) * u
+        return dict(zip(self.keys, x, strict=True))
+
+    def to_cube(self, c):
+        x = jnp.stack([c[k] for k in self.keys])
+        return (x - jnp.asarray(self.lo, x.dtype)) / jnp.asarray(self.width, x.dtype)
+
+
+def nested_run(make_sampler, log_likelihood, prior, box, n_live, n_delete, seed, dlogz, max_iter, dtype,
+               double_density, log, settings):
+    """The part of a run that does not depend on the moves of the sampler: the density on the unit cube, the
+    compilation, the initial live points, and the result from the dead and live points. ``make_sampler(log_density,
+    chart)`` returns the compiled loop of the sampler, a function of (key, live points, their densities, ln X_0) whose
+    state ends with the iteration, the live points and their densities, and the dead points and their densities, and
+    the batched density; the other arguments are those of ``de_nested_sampling``, and ``settings`` is recorded in
+    the result."""
+    chart = Chart(prior.sampled, box)
+    d, log_volume = chart.ndim, chart.log_volume
 
     def body(u):
-        c = to_coordinates(u)
+        c = chart.to_coordinates(u)
         if hasattr(log_likelihood, "with_shift"):           # a likelihood that also gives the linear-free shift
             ll, shift = log_likelihood.with_shift(prior.to_physical(c, shift=0.0))
             lp = prior.log_prior(c, shift)
@@ -143,8 +172,7 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
 
     single = dtype == jnp.float32
     with jax.enable_x64(not single):
-        run, density = _sampler(log_density, d, n_live, n_delete, n_steps, dtype, dlogz=dlogz, max_iter=max_iter,
-                                batch_size=batch_size)
+        run, density = make_sampler(log_density, chart)
         key_init, key_run = random.split(random.key(seed))
         t0 = time.perf_counter()
         u = jnp.zeros((4 * n_live, d), dtype)
@@ -171,7 +199,7 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
                                           jnp.asarray(log_x0, dtype)))
     time_sampling = time.perf_counter() - t0
 
-    _, _, _, it, u, logl, dead_u, dead_l = state
+    it, u, logl, dead_u, dead_l = state[-5:]
     it = int(it)
     if it >= max_iter:
         raise RuntimeError(f"the sampler reached its largest number of iterations, {max_iter}")
@@ -189,12 +217,12 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
     if log is not None:
         log(f"{it} iterations, ln Z {log_z:.2f}, {time_sampling:.1f} s")
 
-    coordinates = jax.vmap(to_coordinates)(jnp.asarray(U, jnp.float64))
+    coordinates = jax.vmap(chart.to_coordinates)(jnp.asarray(U, jnp.float64))
     physical = jax.jit(jax.vmap(prior.to_physical))(coordinates)
     log_prior = np.asarray(jax.jit(jax.vmap(prior.log_prior))(coordinates))
     samples = {k: np.asarray(v) for k, v in coordinates.items()}
     samples.update({k: np.asarray(v) for k, v in physical.items() if k not in samples})
-    settings = {"sampler": "differential evolution", "n_live": n_live, "n_delete": n_delete, "n_steps": n_steps,
-                "seed": seed, "dlogz": dlogz, "log_x0": log_x0, "precision": "single" if single else "double"}
+    settings = {**settings, "n_live": n_live, "n_delete": n_delete, "seed": seed, "dlogz": dlogz, "log_x0": log_x0,
+                "precision": "single" if single else "double"}
     return Result(samples, weights / weights.sum(), log_z, float(np.hypot(sims.std(), log_x0_error)), it,
                   time_sampling, time_compile, settings, L - log_prior - log_volume, log_prior)

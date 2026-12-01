@@ -93,6 +93,89 @@ def linear_free_shift(f_centres, weights, f_edges, phase, waveform, f_ref):
     return shift
 
 
+def _antenna(tensor, n, psi):
+    """F_+ and F_x of a detector tensor for Earth-fixed directions n (k, 3) and polarisation angles psi (k,), as
+    ``gwsl.detectors.response``, and the polarisation axis m."""
+    a, b = _sky_frame(n)
+    m = -a * np.sin(psi)[:, None] - b * np.cos(psi)[:, None]
+    k = -a * np.cos(psi)[:, None] + b * np.sin(psi)[:, None]
+    m_d, k_d = m @ tensor, k @ tensor
+    return np.sum(m_d * m, 1) - np.sum(k_d * k, 1), np.sum(m_d * k, 1) + np.sum(k_d * m, 1), m
+
+
+def _sky_frame(n):
+    """The unit vectors of increasing polar angle and azimuth at directions n (..., 3)."""
+    xp = jnp if isinstance(n, jax.Array) else np
+    st = xp.maximum(xp.hypot(n[..., 0], n[..., 1]), 1e-30)
+    cp, sp = n[..., 0] / st, n[..., 1] / st
+    return xp.stack([cp * n[..., 2], sp * n[..., 2], -st], -1), xp.stack([-sp, cp, xp.zeros_like(st)], -1)
+
+
+def mirror_planes(detectors, weights, n_draws=4000, seed=0):
+    """The planes through the centre of the Earth across which the image of a source looks to the network much like
+    the source: the moves between the modes of the sky (and of the polarisation) that a few detectors cannot tell
+    apart.
+
+    The image of a source across a plane has the image of its direction and of its polarisation axis, and the opposite
+    sign of h_x. Its share of the response of the network is the mean over the sky and the polarisation of
+    sum_det w_det (F_+ F_+' - F_x F_x') over the mean of sum_det w_det (F_+^2 + F_x^2), largest for a shift of the
+    polarisation angle of the image. For two or more detectors, the planes are those that hold the baseline of the
+    first two, which keeps the delay between them: the two with the largest share; with three, also the plane of the
+    three sites, which keeps both delays. Planes with a share below 0.3 are left out. For each plane there are two
+    moves: with the shift of the polarisation angle, and with the angle drawn anew (as the best shift depends on the
+    place in the sky).
+
+    Args:
+        detectors: the names of the detectors.
+        weights: the share of each detector in the network (see ``network_weights``).
+
+    Returns:
+        (moves, 4): the unit normal of the plane in Earth-fixed coordinates, and the shift of the polarisation angle,
+        or -1 to draw it anew; empty for one detector.
+    """
+    tensors = [detector(name).tensor for name in detectors]
+    sites = np.stack([detector(name).vertex for name in detectors])
+    w = np.asarray(weights, float)
+    if len(detectors) < 2:
+        return np.zeros((0, 4))
+    rng = np.random.default_rng(seed)
+    n = rng.normal(size=(n_draws, 3))
+    n /= np.linalg.norm(n, axis=1)[:, None]
+    psi = rng.uniform(0, np.pi, n_draws)
+    response = [_antenna(t, n, psi) for t in tensors]
+    norm = sum(wd * np.mean(f[0] ** 2 + f[1] ** 2) for wd, f in zip(w, response, strict=True))
+
+    def share(normal):
+        """The share of the image across a plane, and its best shift of the polarisation angle."""
+        n_image = n - 2 * (n @ normal)[:, None] * normal
+        m = response[0][2]
+        m_image = m - 2 * (m @ normal)[:, None] * normal
+        a, b = _sky_frame(n_image)
+        psi_image = np.arctan2(-np.sum(m_image * a, 1), -np.sum(m_image * b, 1))
+        A = B = 0.0
+        for wd, t, f in zip(w, tensors, response, strict=True):
+            g, g45 = _antenna(t, n_image, psi_image), _antenna(t, n_image, psi_image + np.pi / 4)
+            A += wd * np.mean(f[0] * g[0] - f[1] * g[1])
+            B += wd * np.mean(f[0] * g45[0] - f[1] * g45[1])
+        return np.hypot(A, B) / norm, (0.5 * np.arctan2(B, A)) % np.pi
+
+    baseline = sites[1] - sites[0]
+    baseline /= np.linalg.norm(baseline)
+    e_1 = np.cross(baseline, [0.0, 0.0, 1.0] if abs(baseline[2]) < 0.9 else [1.0, 0.0, 0.0])
+    e_1 /= np.linalg.norm(e_1)
+    e_2 = np.cross(baseline, e_1)
+    angles = np.linspace(0, np.pi, 180, endpoint=False)
+    shares = np.array([share(np.cos(a) * e_1 + np.sin(a) * e_2)[0] for a in angles])
+    peaks = [k for k in np.argsort(-shares) if shares[k] >= shares[k - 1] and shares[k] >= shares[(k + 1) % len(shares)]]
+    normals = [np.cos(angles[k]) * e_1 + np.sin(angles[k]) * e_2 for k in peaks[:2]]
+    if len(detectors) == 3:
+        normal = np.cross(baseline, sites[2] - sites[0])
+        normals.append(normal / np.linalg.norm(normal))
+    rows = [(normal, *share(normal)) for normal in normals]
+    rows = [r for r in rows if r[1] >= 0.3]
+    return np.array([[*normal, shift] for normal, _, shift in rows] + [[*normal, -1.0] for normal, _, _ in rows])
+
+
 class SamplingCoordinates:
     """The prior of an event in the sampling coordinates of this module.
 
@@ -206,6 +289,36 @@ class SamplingCoordinates:
         else:
             inside &= (c["cumchidiff"] > 0) & (c["cumchidiff"] < 1)
         return jnp.where(inside, self.prior.log_prior(b) + log_jacobian, -jnp.inf)
+
+    def mirror(self, c, move, u):
+        """The image of a point across the plane of a mirror move (a row of ``mirror_planes``): the image of the sky
+        direction and of the polarisation, and the opposite sign of h_x (the inclination, or for a precessing waveform
+        theta_JN, reflected about pi / 2, and phi_JL turned by pi). ``u``, uniform in (0, 1), draws the polarisation
+        angle of a move that draws it anew. Returns the image and the log of the Jacobian of the map in the sampling
+        coordinates, which only the polar angle of the sky contributes to."""
+        if self.tidal:
+            raise ValueError("the sky is fixed: no mirror moves")
+        basis = jnp.asarray(self.prior.basis, c["zenith"].dtype)
+        normal, shift = move[:3], move[3]
+        sz, cz = jnp.sin(c["zenith"]), jnp.cos(c["zenith"])
+        n = basis @ jnp.stack([sz * jnp.cos(c["azimuth"]), sz * jnp.sin(c["azimuth"]), cz])
+        a, b = _sky_frame(n)
+        m = -a * jnp.sin(c["psi"]) - b * jnp.cos(c["psi"])
+        n, m = n - 2 * (n @ normal) * normal, m - 2 * (m @ normal) * normal
+        k = basis.T @ n
+        out = dict(c)
+        out["zenith"] = jnp.arccos(jnp.clip(k[2], -1.0, 1.0))
+        out["azimuth"] = jnp.mod(jnp.arctan2(k[1], k[0]), 2 * np.pi)
+        a, b = _sky_frame(n)
+        psi = jnp.mod(jnp.arctan2(-jnp.sum(m * a), -jnp.sum(m * b)) + shift, np.pi)
+        out["psi"] = jnp.where(shift < 0, np.pi * u, psi)
+        if self.precessing:
+            out["cos_theta_jn"] = -c["cos_theta_jn"]
+            out["phi_jl"] = jnp.mod(c["phi_jl"] + np.pi, 2 * np.pi)
+        else:
+            out["iota"] = np.pi - c["iota"]
+        log_jacobian = jnp.log(jnp.abs(sz)) - jnp.log(jnp.maximum(jnp.abs(jnp.sin(out["zenith"])), 1e-30))
+        return out, log_jacobian
 
     def box(self, d_hat_max):
         """The range of each sampling coordinate, for a sampler on a unit cube (``gwsl.de``): that of the prior for
