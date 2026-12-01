@@ -10,8 +10,8 @@
 //   precessing_resolve a thread a row whose solve filled its slots: the set-up again with slots of MAX_CAPACITY nodes
 //                      from a pool (the reference design doubles the slots and calls again; the nodes do not depend on
 //                      the capacity, so the values are the same)
-//   precessing_edges   a thread a (row, edge): the five modes and their twist in mixed precision (xphm/edge32.h), and
-//                      the ratios u in every detector
+//   copr32_kernel      a block a row: the five co-precessing modes of each edge in mixed precision (xphm/edge32.h)
+//   edge32_kernel      a block a row: their twist and the ratios u in every detector
 //   precessing_acc     a block a (row, detector): the harmonics of the bins, the moments of the intervals of the
 //                      calibration spline and the sums
 //   phase_select       a warp a row: ln L on the grid of phases, and the list of the phases within `prune` of the
@@ -47,7 +47,8 @@ struct PrecessingRows {
     int* valid;                       // (max_rows,): the row has a waveform
     double* nodes;                    // (max_rows, 2 PRECESSING_CAPACITY (1 + NODE + NODE_T)): with the SpinTaylor angles
     float* u;                         // (max_rows, n_detectors 5 n_edges 2)
-    float* sums;                      // (max_rows, n_detectors precessing_sums_size)
+    xphm::Cf* hl;                     // (max_rows, n_edges, COPR_STRIDE): the co-precessing modes of the edges
+    float* sums;                      // (max_rows, n_detectors, sums_stride): the aligned record (acct.cuh)
     float* moments;                   // (max_rows, n_detectors, n_nodes - 1, N_MOMENTS): of acct_kernel
     float* grid;                      // (max_rows, n_phase): ln L of each phase
     unsigned short* list;             // (max_rows, n_phase): the phases that take the calibration term
@@ -83,7 +84,8 @@ inline size_t precessing_rows_bytes(const PrecessingTables& t, int max_rows) {
          + up(sizeof(xphm::MassPowers) * max_rows) + up(sizeof(PrecessingExtrinsic) * max_rows)
          + up(sizeof(double) * max_rows) + up(sizeof(int) * max_rows)
          + up(sizeof(double) * precessing_row_nodes(t) * max_rows) + up(sizeof(float) * precessing_row_u(t) * max_rows)
-         + up(sizeof(float) * (size_t)t.n_detectors * precessing_sums_size(t) * max_rows)
+         + up(sizeof(float) * 2 * 6 * (size_t)t.n_edges * max_rows)
+         + up(sizeof(float) * (size_t)t.n_detectors * sums_stride(t) * max_rows)
          + up(sizeof(float) * (size_t)t.n_detectors * precessing_intervals(t) * N_MOMENTS * max_rows)
          + up(sizeof(float) * (size_t)t.n_phase * max_rows) + up(sizeof(unsigned short) * (size_t)t.n_phase * max_rows)
          + up(sizeof(int) * max_rows) + up(sizeof(int) * (max_rows + 1))
@@ -115,8 +117,10 @@ inline PrecessingRows precessing_rows(const PrecessingTables& t, int max_rows, v
     p += up(sizeof(double) * precessing_row_nodes(t) * max_rows);
     r.u = reinterpret_cast<float*>(p);
     p += up(sizeof(float) * precessing_row_u(t) * max_rows);
+    r.hl = reinterpret_cast<xphm::Cf*>(p);
+    p += up(sizeof(float) * 2 * 6 * (size_t)t.n_edges * max_rows);
     r.sums = reinterpret_cast<float*>(p);
-    p += up(sizeof(float) * (size_t)t.n_detectors * precessing_sums_size(t) * max_rows);
+    p += up(sizeof(float) * (size_t)t.n_detectors * sums_stride(t) * max_rows);
     r.moments = reinterpret_cast<float*>(p);
     p += up(sizeof(float) * (size_t)t.n_detectors * precessing_intervals(t) * N_MOMENTS * max_rows);
     r.grid = reinterpret_cast<float*>(p);
@@ -233,11 +237,86 @@ __global__ void precessing_resolve(Chart c, PrecessingTables t, PrecessingRows r
     else out[index[j]] = -INFINITY;
 }
 
-__global__ void precessing_edges_kernel(PrecessingTables t, PrecessingRows r, const int* count) {
-    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    const int j = (int)(i / t.n_edges), e = (int)(i % t.n_edges);
-    if (j >= *count || r.valid[j] != 1) return;
-    precessing_edge32(t, r.waveform[j], r.row32[j], r.extrinsic[j], r.mass[j], e, r.u + precessing_row_u(t) * j);
+// The co-precessing modes of each (row, edge), a block a row with the modes of the row in shared memory (the reference
+// design's copr32_kernel): hl (rows, n_edges, COPR_STRIDE) float pairs, five modes and a pad
+constexpr int COPR_THREADS = 96, EDGE_THREADS = 160, COPR_STRIDE = 6;
+
+__global__ void __launch_bounds__(COPR_THREADS) copr32_kernel(PrecessingTables t, PrecessingRows r, const int* count) {
+    __shared__ xphm::Modes modes;
+    __shared__ xphm::ModesT<float> modes32;     // the single-precision copy, as the reference design's
+    const int j = blockIdx.x;
+    if (j >= *count || r.valid[j] != ROW_VALID) return;
+    const xphm::XPHM& w = r.waveform[j].w;
+    {
+        const double* src = reinterpret_cast<const double*>(&w.modes);
+        double* dst = reinterpret_cast<double*>(&modes);
+        float* dst32 = reinterpret_cast<float*>(&modes32);
+        for (int i = threadIdx.x; i < (int)(sizeof(xphm::Modes) / sizeof(double)); i += blockDim.x) {
+            const double v = src[i];
+            dst[i] = v;
+            dst32[i] = (float)v;
+        }
+    }
+    __syncthreads();
+    const xphm::MassPowers mass = r.mass[j];
+    const double amp0 = w.amp0, mf_cut = w.mf_cut;
+    for (int e = threadIdx.x; e < t.n_edges; e += blockDim.x) {
+        xphm::Cf hl[COPR_STRIDE] = {};
+        precessing_copr32(modes, modes32, amp0, mf_cut, mass, t.powers + xphm::EDGE_POWERS * e, hl);
+        float4* o = reinterpret_cast<float4*>(r.hl + ((size_t)j * t.n_edges + e) * COPR_STRIDE);
+        o[0] = make_float4(hl[0].re, hl[0].im, hl[1].re, hl[1].im);
+        o[1] = make_float4(hl[2].re, hl[2].im, hl[3].re, hl[3].im);
+        o[2] = make_float4(hl[4].re, hl[4].im, 0.f, 0.f);
+    }
+}
+
+// The edges of each row from its modes (copr32_kernel), a block a row (the reference design's edge32_kernel): the head of
+// the angles and the places of the nodes of the row in shared memory, the coefficients of the nodes in device memory
+__global__ void __launch_bounds__(EDGE_THREADS) edge32_kernel(PrecessingTables t, PrecessingRows r, const int* count) {
+    extern __shared__ double edge_shared[];
+    __shared__ xphm::SpinTaylorHead head;
+    __shared__ xphm::Row32 c;
+    __shared__ PrecessingExtrinsic x;
+    __shared__ xphm::MassPowers mass;
+    __shared__ float fp[MAX_DETECTORS], fx[MAX_DETECTORS];
+    const int j = blockIdx.x;
+    if (j >= *count || r.valid[j] != ROW_VALID) return;
+    const xphm::XPHMST& w = r.waveform[j];
+    const bool msa = w.msa;
+    const int n0 = msa ? 0 : w.nodes.count[0], n1 = msa ? 0 : w.nodes.count[1];
+    const bool shared_nodes = n0 <= PRECESSING_CAPACITY && n1 <= PRECESSING_CAPACITY;
+    double* su0 = edge_shared;
+    double* su1 = edge_shared + PRECESSING_CAPACITY;
+    if (!msa) {
+        const double* src = reinterpret_cast<const double*>(&w.head);
+        double* dst = reinterpret_cast<double*>(&head);
+        for (int i = threadIdx.x; i < (int)(sizeof(xphm::SpinTaylorHead) / sizeof(double)); i += blockDim.x) dst[i] = src[i];
+        if (shared_nodes) {
+            for (int i = threadIdx.x; i < n0; i += blockDim.x) su0[i] = w.nodes.u[0][i];
+            for (int i = threadIdx.x; i < n1; i += blockDim.x) su1[i] = w.nodes.u[1][i];
+        }
+    }
+    if (threadIdx.x == 0) {
+        c = r.row32[j];
+        x = r.extrinsic[j];
+        mass = r.mass[j];
+        response32(t, c, x, fp, fx);
+    }
+    __syncthreads();
+    xphm::Nodes nodes = w.nodes;
+    if (!msa && shared_nodes) {
+        nodes.u[0] = su0;
+        nodes.u[1] = su1;
+    }
+    const double mf_cut = w.w.mf_cut;
+    const xphm::Msa* m = msa ? &w.w.msa : nullptr;
+    float* u = r.u + precessing_row_u(t) * j;
+    for (int e = threadIdx.x; e < t.n_edges; e += blockDim.x) {
+        const float4* hp = reinterpret_cast<const float4*>(r.hl + ((size_t)j * t.n_edges + e) * COPR_STRIDE);
+        const float4 a = hp[0], b = hp[1], cc = hp[2];
+        const xphm::Cf hl[5] = {{a.x, a.y}, {a.z, a.w}, {b.x, b.y}, {b.z, b.w}, {cc.x, cc.y}};
+        precessing_twist32(t, head, nodes, m, c, x, fp, fx, mass, mf_cut, hl, e, u);
+    }
 }
 
 // A block a (row, detector); the shared memory holds the harmonics of the bins and the moments of the intervals
@@ -254,9 +333,8 @@ __global__ void __launch_bounds__(ACC_THREADS) precessing_acc(PrecessingTables t
     for (int m = threadIdx.x; m < n_int * N_MOMENTS; m += blockDim.x)
         mom[m] = precessing_moment(t, d, hb, m / N_MOMENTS, m % N_MOMENTS);
     __syncthreads();
-    const int size = precessing_sums_size(t);
-    float* sums = r.sums + ((size_t)j * t.n_detectors + d) * size;
-    for (int i = threadIdx.x; i < size; i += blockDim.x) sums[i] = precessing_sum(t, hb, mom, i);
+    float* sums = r.sums + ((size_t)j * t.n_detectors + d) * sums_stride(t);
+    for (int i = threadIdx.x; i < precessing_sums_size(t); i += blockDim.x) sums[sums_place(t, i)] = precessing_sum(t, hb, mom, i);
 }
 
 // The phases, in the steps of the reference design's many-row back end (its phase_sel, phase_scan, phase_item and
@@ -270,7 +348,7 @@ __global__ void __launch_bounds__(128) phase_select(PrecessingTables t, Precessi
         if (lane == 0) r.list_count[j] = 0;
         return;
     }
-    const int size = precessing_sums_size(t);
+    const int size = sums_stride(t);
     const float* sums = r.sums + (size_t)j * t.n_detectors * size;
     float total[N_HARMONICS];
 #pragma unroll
@@ -324,14 +402,84 @@ __global__ void __launch_bounds__(1024) phase_scan(PrecessingRows r, const int* 
     if (t == 1023) r.list_offset[rows] = part[1023];
 }
 
+// Groups g0 .. g0 + ng - 1 of 7 floats (a constant, then the cosine and sine coefficients of harmonics 1..3) at the phase
+// e, from the 4-float loads that hold them (g0 a multiple of 4: a call starts on a 16-byte boundary)
+__device__ __forceinline__ void item_groups7(const float4* P4, int g0, int ng, const float* e, float* out) {
+    const int i0 = 7 * g0 / 4, i1 = (7 * (g0 + ng) + 3) / 4;
+    float f[28];
+#pragma unroll
+    for (int i = 0; i < 7; ++i)
+        if (i < i1 - i0) {
+            const float4 v = P4[i0 + i];
+            f[4 * i] = v.x;
+            f[4 * i + 1] = v.y;
+            f[4 * i + 2] = v.z;
+            f[4 * i + 3] = v.w;
+        }
+#pragma unroll
+    for (int g = 0; g < 4; ++g)
+        if (g < ng) {
+            const float* a = f + 7 * g;
+            float v = a[0];
+#pragma unroll
+            for (int m = 1; m < 4; ++m) v += a[2 * m - 1] * e[2 * (m - 1)] - a[2 * m] * e[2 * (m - 1) + 1];
+            out[g] = v;
+        }
+}
+
+// The projections of an item at the phase e from the aligned record of its (row, detector), by 4-float loads (as the
+// reference design's XPHM_ITEM_V4); zero beyond n_nodes. FULL: n_nodes is MAX_NODES (the indices are constants)
+template <bool FULL>
+__device__ __forceinline__ void item_projections(const PrecessingTables& t, const float* rec, const float* e, float* z_re,
+                                                 float* z_im, float* hh, float* H) {
+    constexpr int N = MAX_NODES, NP = N * (N + 1) / 2;
+    const int n = FULL ? N : t.n_nodes;
+    const float4* Y4 = reinterpret_cast<const float4*>(rec + 16);
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        float re = 0.f, im = 0.f;
+        if (j < n) {
+            const float4 a = Y4[2 * j], b = Y4[2 * j + 1];
+            const float y[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                re += y[2 * g] * e[2 * g] - y[2 * g + 1] * e[2 * g + 1];
+                im += y[2 * g] * e[2 * g + 1] + y[2 * g + 1] * e[2 * g];
+            }
+        }
+        z_re[j] = re;
+        z_im[j] = im;
+    }
+    float hv[N + 3] = {}, hq[NP + 3] = {};
+#pragma unroll
+    for (int g0 = 0; g0 < N; g0 += 4)
+        if (g0 < n) item_groups7(reinterpret_cast<const float4*>(rec + sums_t0(t)), g0, min(4, n - g0), e, hv + g0);
+    const int np = FULL ? NP : n * (n + 1) / 2;
+#pragma unroll
+    for (int g0 = 0; g0 < NP; g0 += 4)
+        if (g0 < np) item_groups7(reinterpret_cast<const float4*>(rec + sums_q0(t)), g0, min(4, np - g0), e, hq + g0);
+#pragma unroll
+    for (int j = 0; j < N; ++j) hh[j] = j < n ? hv[j] : 0.f;
+    int q = 0;
+#pragma unroll
+    for (int j = 0; j < N; ++j)
+#pragma unroll
+        for (int k = j; k < N; ++k) {
+            float v = 0.f;
+            if (k < n) v = hq[q++];
+            H[k * (k + 1) / 2 + j] = v;
+        }
+}
+
 // A thread an item: the items of row j are (detector, listed phase), D offset[j] .. D offset[j + 1] - 1. A block has
 // a run of consecutive items, which mostly read the same sums.
-__global__ void __launch_bounds__(ITEM_THREADS) phase_item(PrecessingTables t, PrecessingRows r, const int* count) {
+template <bool FULL>
+__global__ void __launch_bounds__(ITEM_THREADS, 6) phase_item(PrecessingTables t, PrecessingRows r, const int* count) {
     const int D = t.n_detectors, rows = *count;
     const long total = (long)r.list_offset[rows] * D;
     const long per = (total + (long)gridDim.x * ITEM_THREADS - 1) / ((long)gridDim.x * ITEM_THREADS);
     const long end = min(total, ((long)blockIdx.x + 1) * per * ITEM_THREADS);
-    const int size = precessing_sums_size(t);
+    const int size = sums_stride(t);
     int j = -1;
     for (long it = (long)blockIdx.x * per * ITEM_THREADS + threadIdx.x; it < end; it += ITEM_THREADS) {
         if (j < 0) {                // the row: the last j with D offset[j] <= it
@@ -347,8 +495,10 @@ __global__ void __launch_bounds__(ITEM_THREADS) phase_item(PrecessingTables t, P
         }
         const int local = (int)(it - (long)r.list_offset[j] * D), n = r.list_count[j];
         const int d = local / n, slot = local - d * n, i = r.list[(size_t)j * t.n_phase + slot];
-        float out[2];
-        calibration_blocks(t, r.sums + ((size_t)j * D + d) * size, d, t.phasors + 8 * i, out);
+        float z_re[MAX_NODES], z_im[MAX_NODES], hh[MAX_NODES], H[MAX_NODES * (MAX_NODES + 1) / 2], out[2];
+        const float* rec = r.sums + ((size_t)j * D + d) * size;
+        item_projections<FULL>(t, rec, t.phasors + 8 * i, z_re, z_im, hh, H);
+        calibration_factor(t, d, z_re, z_im, hh, H, out);
         float* terms = r.terms + (size_t)j * 2 * MAX_DETECTORS * t.n_phase;
         terms[(size_t)(2 * d) * t.n_phase + slot] = out[0];
         terms[(size_t)(2 * d + 1) * t.n_phase + slot] = out[1];
@@ -424,22 +574,23 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
         cudaMemsetAsync(r.pool_next, 0, sizeof(int), stream);
         precessing_resolve<<<(max_rows + 63) / 64, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
     }
-    const long n_edges = (long)max_rows * t.n_edges;
-    precessing_edges_kernel<<<(unsigned)((n_edges + 127) / 128), 128, 0, stream>>>(t, r, count);
+    copr32_kernel<<<max_rows, COPR_THREADS, 0, stream>>>(t, r, count);
+    edge32_kernel<<<max_rows, EDGE_THREADS, sizeof(double) * 2 * PRECESSING_CAPACITY, stream>>>(t, r, count);
     const int n_int = t.n_nodes > 0 ? t.n_nodes - 1 : 0;
     const size_t acc_bytes = sizeof(float) * ((size_t)t.n_bins * N_HARMONICS + (size_t)n_int * N_MOMENTS);
     if (at.constants) {         // the sums of many rows (acct.cuh)
         acct_kernel<<<dim3((max_rows + 31) / 32, n_int * t.n_detectors), ACCT_THREADS, ACCT_SHARED, stream>>>(
             t, at, r.u, count, r.moments);
-        acct_sums<<<dim3(max_rows, t.n_detectors), 128, sizeof(float) * n_int * N_MOMENTS, stream>>>(t, r.moments, count,
-                                                                                                   r.sums);
+        acct_sums<<<dim3(max_rows, t.n_detectors), ACCT_SUMS_THREADS, sizeof(float) * n_int * N_MOMENTS, stream>>>(
+            t, at, r.moments, count, r.sums);
     } else {
         precessing_acc<<<max_rows * t.n_detectors, ACC_THREADS, acc_bytes, stream>>>(t, r, count);
     }
     const unsigned warps = (max_rows + 3) / 4;
     phase_select<<<warps, 128, 0, stream>>>(t, r, count);
     phase_scan<<<1, 1024, 0, stream>>>(r, count);
-    phase_item<<<item_blocks, ITEM_THREADS, 0, stream>>>(t, r, count);
+    if (t.n_nodes == MAX_NODES) phase_item<true><<<item_blocks, ITEM_THREADS, 0, stream>>>(t, r, count);
+    else phase_item<false><<<item_blocks, ITEM_THREADS, 0, stream>>>(t, r, count);
     phase_finish<<<warps, 128, 0, stream>>>(t, r, count, index, out);
 }
 

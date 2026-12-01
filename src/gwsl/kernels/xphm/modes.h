@@ -29,19 +29,21 @@ GWSL_HD Complex term_value(const Term& t) {
 // ripple. Above Mf = 0.3 the mode is zero.
 constexpr double XAS_CUT = 0.3;
 
-struct Mode22 {
-    double t0, phi_ref;                 // the linear term of the phase and the constant that aligns it at f_ref
-    double phase_f1, phase_f2;          // the bounds of the regions of the phase ...
-    double amp_f1, amp_f2;              // ... and of the amplitude
-    double f_ring, f_damp;
-    double phase_ins[12];               // the inspiral phase: sum_k phase_ins[k] s^(k - 5), s = Mf^(1/3) ...
-    double phase_ins_log[3];            // ... plus log Mf (c_5 + c_6 s + c_8 s^3)
-    double phase_int[7];                // the intermediate phase (xas_phase_int)
-    double phase_rd[6];                 // the merger-ringdown phase (xas_phase_rd)
-    double amp_ins[10];                 // the inspiral amplitude: Mf^(-7/6) sum_k amp_ins[k] s^k
-    double amp_int[5];                  // the intermediate amplitude: 1 / (a polynomial in Mf)
-    double amp_rd[3];                   // the ringdown amplitude: Mf^(-7/6) exp(-x g0) g1 / (x^2 + g2), x = Mf - f_ring
+template <class T>
+struct Mode22T {
+    T t0, phi_ref;                      // the linear term of the phase and the constant that aligns it at f_ref
+    T phase_f1, phase_f2;               // the bounds of the regions of the phase ...
+    T amp_f1, amp_f2;                   // ... and of the amplitude
+    T f_ring, f_damp;
+    T phase_ins[12];                    // the inspiral phase: sum_k phase_ins[k] s^(k - 5), s = Mf^(1/3) ...
+    T phase_ins_log[3];                 // ... plus log Mf (c_5 + c_6 s + c_8 s^3)
+    T phase_int[7];                     // the intermediate phase (xas_phase_int)
+    T phase_rd[6];                      // the merger-ringdown phase (xas_phase_rd)
+    T amp_ins[10];                      // the inspiral amplitude: Mf^(-7/6) sum_k amp_ins[k] s^k
+    T amp_int[5];                       // the intermediate amplitude: 1 / (a polynomial in Mf)
+    T amp_rd[3];                        // the ringdown amplitude: Mf^(-7/6) exp(-x g0) g1 / (x^2 + g2), x = Mf - f_ring
 };
+using Mode22 = Mode22T<double>;
 
 GWSL_HD double heaviside(double x) {
     return x > 0.0 ? 1.0 : (x < 0.0 ? 0.0 : 0.5);
@@ -107,21 +109,23 @@ GWSL_HD Term xas_mode22(const Mode22& m, const Powers& x) {
 
 // ------------------------------------------------------------------------------------ the (2, 1), (3, 3), (4, 4) modes
 // h_lm = amplitude exp(i phase), each in three regions of its phase and four of its amplitude
-struct ModeHM {
-    double phase_f_in, phase_f_im;      // the bounds of the regions of the phase
-    double f_ring, f_damp;
-    double phase_ins[12];               // the inspiral phase: sum_k phase_ins[k] t^(k - 5), t = Mf^(1/3) ...
-    double phase_ins_log[3];            // ... plus log Mf (l_0 + l_1 t + l_2 Mf)
-    double phase_int[5];                // the intermediate phase: c0 Mf + c1 log Mf - c2 / Mf - (c4 / 3) / Mf^3 + cl atan
-    double phase_rd[4];                 // the ringdown phase: c1 Mf + c, - a2 / Mf + al atan
-    double phase_shift;                 // the constant that aligns the mode with the (2, 2) mode
-    double amp_f_in, amp_f_im;          // the bounds of the regions of the amplitude
-    double amp_pn[14];                  // the inspiral amplitude: |sum_k amp_pn[k] t^k| (complex coefficients) ...
-    double amp_rho[3];                  // ... plus the pseudo-PN terms t^7, t^8, t^9; all times Mf^(-7/6)
-    double amp_int[8];                  // the intermediate amplitude: Mf^(-7/6) sum_j amp_int[j] Mf^j
-    double rd_numerator, rd_lambda, rd_dfd;   // the ringdown: numerator / (exp(lambda x / dfd) (x^2 + dfd^2))
-    double f_fall, amp_fall, fall_slope;      // above f_fall: amp_fall exp(-slope (Mf - f_fall))
+template <class T>
+struct ModeHMT {
+    T phase_f_in, phase_f_im;           // the bounds of the regions of the phase
+    T f_ring, f_damp;
+    T phase_ins[12];                    // the inspiral phase: sum_k phase_ins[k] t^(k - 5), t = Mf^(1/3) ...
+    T phase_ins_log[3];                 // ... plus log Mf (l_0 + l_1 t + l_2 Mf)
+    T phase_int[5];                     // the intermediate phase: c0 Mf + c1 log Mf - c2 / Mf - (c4 / 3) / Mf^3 + cl atan
+    T phase_rd[4];                      // the ringdown phase: c1 Mf + c, - a2 / Mf + al atan
+    T phase_shift;                      // the constant that aligns the mode with the (2, 2) mode
+    T amp_f_in, amp_f_im;               // the bounds of the regions of the amplitude
+    T amp_pn[14];                       // the inspiral amplitude: |sum_k amp_pn[k] t^k| (complex coefficients) ...
+    T amp_rho[3];                       // ... plus the pseudo-PN terms t^7, t^8, t^9; all times Mf^(-7/6)
+    T amp_int[8];                       // the intermediate amplitude: Mf^(-7/6) sum_j amp_int[j] Mf^j
+    T rd_numerator, rd_lambda, rd_dfd;        // the ringdown: numerator / (exp(lambda x / dfd) (x^2 + dfd^2))
+    T f_fall, amp_fall, fall_slope;           // above f_fall: amp_fall exp(-slope (Mf - f_fall))
 };
+using ModeHM = ModeHMT<double>;
 
 enum { PHASE_C0, PHASE_C1, PHASE_C2, PHASE_C4_3, PHASE_CL };       // ModeHM.phase_int
 enum { RD_C1, RD_C, RD_A2, RD_AL };                                 // ModeHM.phase_rd
@@ -175,28 +179,30 @@ GWSL_HD Term xhm_mode(const ModeHM& m, const Powers& x) {
 // -------------------------------------------------------------------------------------------------- the (3, 2) mode
 // ripple's _compute_32_hlm at one frequency. Below the ringdown the mode is one term; in the ringdown it is the sum of
 // the spheroidal (3, 2) part and the part that the (2, 2) mode mixes into it, each with its mixing coefficient.
-struct Mode32 {
-    double f_in, f_match_in, f_im;      // the end of the inspiral amplitude and phase, the start of the ringdown
-    double amp_norm, pn_gf;
-    double amp_pn[14];                  // the inspiral amplitude: amp_norm Mf^(-7/6) (pn_gf |PN| + pseudo-PN terms)
-    double rho[3], inv_cbrt_f_in;
-    double tf2[10];                     // the inspiral phase: the TaylorF2 terms of the (2, 2) mode ...
-    double sigma[4];                    // ... and its pseudo-PN terms
-    double ins_scale, ins_linear, ins_const;
-    double amp_int[8];                  // the intermediate amplitude: Mf^(-7/6) sum_j amp_int[j] Mf^j
-    double phase_int[7];                // the intermediate phase: c0, cl, c1, c2, c4, c3, const
-    double f_ring, f_damp;              // of the (3, 2) mode
-    double rd_linear, rd_const;         // the ringdown phase shared by both parts
-    double mu22[2];                     // the mixing coefficient of the (2, 2) part (conjugate) ...
-    double a22_f_ring, a22_gamma_r, a22_gamma_d2, a22_gamma_d13;       // ... its amplitude ...
-    double p22_c0, p22_c1, p22_c2, p22_c4_3, p22_cl_fd, p22_f_ring, p22_f_damp, p22_beta0, p22_beta1, p22_inv_eta;
-    double t0, phi_ref;                 // ... and its phase
-    double mu32[2];                     // the mixing coefficient of the spheroidal part (conjugate) ...
-    double f_aux, f_fall;               // ... its amplitude: a cubic below f_aux, a Lorentzian to f_fall, then a fall
-    double aux[4];
-    double lor_numerator, lor_lambda, lor_dfd, amp_fall, fall_slope;
-    double s_phi0, s_alpha0, s_alpha2, s_alpha4, s_alpha_l;            // ... and its phase
+template <class T>
+struct Mode32T {
+    T f_in, f_match_in, f_im;           // the end of the inspiral amplitude and phase, the start of the ringdown
+    T amp_norm, pn_gf;
+    T amp_pn[14];                       // the inspiral amplitude: amp_norm Mf^(-7/6) (pn_gf |PN| + pseudo-PN terms)
+    T rho[3], inv_cbrt_f_in;
+    T tf2[10];                          // the inspiral phase: the TaylorF2 terms of the (2, 2) mode ...
+    T sigma[4];                         // ... and its pseudo-PN terms
+    T ins_scale, ins_linear, ins_const;
+    T amp_int[8];                       // the intermediate amplitude: Mf^(-7/6) sum_j amp_int[j] Mf^j
+    T phase_int[7];                     // the intermediate phase: c0, cl, c1, c2, c4, c3, const
+    T f_ring, f_damp;                   // of the (3, 2) mode
+    T rd_linear, rd_const;              // the ringdown phase shared by both parts
+    T mu22[2];                          // the mixing coefficient of the (2, 2) part (conjugate) ...
+    T a22_f_ring, a22_gamma_r, a22_gamma_d2, a22_gamma_d13;            // ... its amplitude ...
+    T p22_c0, p22_c1, p22_c2, p22_c4_3, p22_cl_fd, p22_f_ring, p22_f_damp, p22_beta0, p22_beta1, p22_inv_eta;
+    T t0, phi_ref;                      // ... and its phase
+    T mu32[2];                          // the mixing coefficient of the spheroidal part (conjugate) ...
+    T f_aux, f_fall;                    // ... its amplitude: a cubic below f_aux, a Lorentzian to f_fall, then a fall
+    T aux[4];
+    T lor_numerator, lor_lambda, lor_dfd, amp_fall, fall_slope;
+    T s_phi0, s_alpha0, s_alpha2, s_alpha4, s_alpha_l;                 // ... and its phase
 };
+using Mode32 = Mode32T<double>;
 
 enum { P32_C0, P32_CL, P32_C1, P32_C2, P32_C4, P32_C3, P32_CONST };  // Mode32.phase_int
 
@@ -272,11 +278,21 @@ GWSL_HD int mode32(const Mode32& m, const Powers& x, Term* terms) {
 }
 
 // The five co-precessing modes of a source
-struct Modes {
-    Mode22 m22;
-    ModeHM m21, m33, m44;
-    Mode32 m32;
+template <class T>
+struct ModesT {
+    Mode22T<T> m22;
+    ModeHMT<T> m21, m33, m44;
+    Mode32T<T> m32;
 };
+using Modes = ModesT<double>;
+
+// The coefficients of the modes in single precision, for the parts of the GPU's edges that take them in single precision
+// (xphm/edge32.h): a conversion for each row, not for each edge (a conversion is double-precision work)
+GWSL_HD void modes_float(const Modes& m, ModesT<float>* f) {
+    const double* a = reinterpret_cast<const double*>(&m);
+    float* b = reinterpret_cast<float*>(f);
+    for (int i = 0; i < (int)(sizeof(Modes) / sizeof(double)); ++i) b[i] = (float)a[i];
+}
 
 // The modes (2, 1), (2, 2), (3, 2), (3, 3), (4, 4) at the frequency of x, as ripple's h_lm with phi0 = 0 (without the
 // sign (-1)^l and the amplitude at the distance of the source)

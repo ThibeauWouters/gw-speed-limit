@@ -644,6 +644,11 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
     for (int e = 0; e < t.n_edges; e++) xphm::edge_powers(f_edges[e], powers.data() + xphm::EDGE_POWERS * e);
     precessing_phasors(t.n_phase, phasors.data());
     std::vector<float> variances((size_t)2 * t.n_detectors * t.n_nodes), pre((size_t)2 * t.n_detectors * PRE);
+    std::vector<double> weights((size_t)t.n_detectors * 5 * t.n_edges * 2);
+    std::vector<float> weights32(weights.size());
+    cudaMemcpyAsync(weights.data(), t.weights, sizeof(double) * weights.size(), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    for (size_t i = 0; i < weights.size(); i++) weights32[i] = (float)weights[i];
     if (t.n_nodes > 0) {
         cudaMemcpyAsync(variances.data(), t.variances, sizeof(float) * variances.size(), cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
@@ -652,7 +657,9 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
     double* p = static_cast<double*>(take(sizeof(double) * powers.size()));
     float* q = static_cast<float*>(take(sizeof(float) * phasors.size()));
     float* v = static_cast<float*>(take(sizeof(float) * pre.size()));
-    if (!p || !q || !v) return false;
+    float* w32 = static_cast<float*>(take(sizeof(float) * weights32.size()));
+    if (!p || !q || !v || !w32) return false;
+    cudaMemcpyAsync(w32, weights32.data(), sizeof(float) * weights32.size(), cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(p, powers.data(), sizeof(double) * powers.size(), cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(q, phasors.data(), sizeof(float) * phasors.size(), cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(v, pre.data(), sizeof(float) * pre.size(), cudaMemcpyHostToDevice, stream);
@@ -660,6 +667,7 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
     t.powers = p;
     t.phasors = q;
     t.pre = v;
+    t.weights32 = w32;
     // the constants of acct_kernel, where phi is the spline basis that its Chebyshev moments assume
     *at = AcctTables{};
     if (t.n_nodes > 1 && !getenv("GWSL_NO_ACCT")) {

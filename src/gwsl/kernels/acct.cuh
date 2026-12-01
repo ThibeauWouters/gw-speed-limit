@@ -466,6 +466,27 @@ __global__ void __launch_bounds__(ACCT_THREADS, 2) acct_kernel(PrecessingTables 
     }
 }
 
+// The sums of a (row, detector) on the GPU, in the reference design's aligned record: the 15 harmonics and a pad, the 8
+// of z S_j of each node, the 7 of G S_j of each node and a pad to 4, the 7 of G S_j S_k of each pair j <= k and a pad to
+// 4 (precessing_sums_size's values, each section on a 16-byte boundary)
+GWSL_HD int sums_t0(const PrecessingTables& t) {
+    return 16 + 8 * t.n_nodes;
+}
+GWSL_HD int sums_q0(const PrecessingTables& t) {
+    return (sums_t0(t) + 7 * t.n_nodes + 3) / 4 * 4;
+}
+GWSL_HD int sums_stride(const PrecessingTables& t) {
+    return t.n_nodes > 0 ? (sums_q0(t) + 7 * n_pairs(t) + 3) / 4 * 4 : 16;
+}
+// The place of value i of precessing_sums_size's layout
+GWSL_HD int sums_place(const PrecessingTables& t, int i) {
+    const int n = t.n_nodes;
+    if (i < N_HARMONICS) return i;
+    if (i < N_HARMONICS + 8 * n) return 16 + (i - N_HARMONICS);
+    if (i < N_HARMONICS + 15 * n) return sums_t0(t) + (i - N_HARMONICS - 8 * n);
+    return sums_q0(t) + (i - N_HARMONICS - 15 * n);
+}
+
 // The sums of each (row, detector) from its moments, as precessing_sum makes them, as the reference design's acc_sums: a
 // thread is a group of up to 4 outputs that read the same coefficients of S_j (or S_j S_k), each coefficient once, over
 // the nonzero coefficients only. Grid (rows, detectors).
@@ -480,9 +501,9 @@ __global__ void __launch_bounds__(ACCT_SUMS_THREADS) acct_sums(PrecessingTables 
     for (int i = threadIdx.x; i < n_int * N_MOMENTS; i += blockDim.x) acct_moments[i] = src[i];
     __syncthreads();
     const float* mom = acct_moments;
-    float* o = sums + ((size_t)j * D + d) * precessing_sums_size(t);
+    float* o = sums + ((size_t)j * D + d) * sums_stride(t);
     const int ty = 4, tz = 2 * n, tg = 2 * n, tq = 2 * np;
-    const int y0 = N_HARMONICS, t0 = y0 + 8 * n, q0 = t0 + 7 * n;
+    const int y0 = 16, t0 = sums_t0(t), q0 = sums_q0(t);
     for (int task = threadIdx.x; task < ty + tz + tg + tq; task += blockDim.x) {
         float s[4] = {0.f, 0.f, 0.f, 0.f};
         if (task < ty) {                    // the sums of 4 harmonics: phi_0 + phi_1 = 1

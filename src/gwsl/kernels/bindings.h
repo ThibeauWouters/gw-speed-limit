@@ -119,6 +119,7 @@ inline PrecessingTables precessing_tables(const Words& doubles, const Floats& fl
     t.powers = nullptr;
     t.phasors = nullptr;
     t.pre = nullptr;
+    t.weights32 = nullptr;
     t.prune = prune;
     t.calibration_shift_max = calibration_shift_max;
     t.spintaylor = {f_min, delta_f, f_top, tol};

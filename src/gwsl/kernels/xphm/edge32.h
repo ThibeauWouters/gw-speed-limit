@@ -83,7 +83,7 @@ struct Term32 {
 };
 
 // xas_mode22 (modes.h)
-GWSL_HD Term32 xas22_32(const Mode22& m, const Fq& x) {
+GWSL_HD Term32 xas22_32(const Mode22& m, const Mode22T<float>& g32, const Fq& x) {
     const double f = x.mf, s = x.t;
     const double cut = heaviside(XAS_CUT - f);
     const double linear = m.t0 * f + m.phi_ref;
@@ -94,11 +94,12 @@ GWSL_HD Term32 xas22_32(const Mode22& m, const Fq& x) {
     const double a_ins = heaviside(m.amp_f1 - f);
     const double a_int = heaviside(f - m.amp_f1) * heaviside(m.amp_f2 - f);
     const double a_rd = heaviside(f - m.amp_f2) * cut;
-    const float dfr = (float)(f - m.f_ring), f_damp = (float)m.f_damp;
+    const float dfr = (float)(f - m.f_ring), f_damp = g32.f_damp;
     double phase = 0.0;
     if (p_ins != 0.0) {
         const double* c = m.phase_ins;
         double p = c[11];
+        #pragma unroll 1
         for (int k = 10; k >= 0; --k) p = p * s + c[k];
         const double* l = m.phase_ins_log;
         phase += p_ins * (p * x.it5 + x.log * (l[0] + s * (l[1] + (s * s) * l[2])));
@@ -115,9 +116,10 @@ GWSL_HD Term32 xas22_32(const Mode22& m, const Fq& x) {
     }
     float amp = 0.f;
     if (a_ins != 0.0) {
-        const double* c = m.amp_ins;
-        float p = (float)c[9];
-        for (int k = 8; k >= 0; --k) p = p * x.tf + (float)c[k];
+        const float* c = g32.amp_ins;
+        float p = c[9];
+        #pragma unroll 1
+        for (int k = 8; k >= 0; --k) p = p * x.tf + c[k];
         amp += (float)a_ins * p * x.m76f;
     }
     if (a_int != 0.0) {
@@ -125,20 +127,21 @@ GWSL_HD Term32 xas22_32(const Mode22& m, const Fq& x) {
         amp += (float)a_int / (float)(d[0] + f * (d[1] + f * (d[2] + f * (d[3] + f * d[4]))));
     }
     if (a_rd != 0.0) {
-        const double* g = m.amp_rd;
-        amp += (float)a_rd * expf(-dfr * (float)g[0]) * (float)g[1] / (dfr * dfr + (float)g[2]) * x.m76f;
+        const float* g = g32.amp_rd;
+        amp += (float)a_rd * expf(-dfr * g[0]) * g[1] / (dfr * dfr + g[2]) * x.m76f;
     }
     return {amp, 0.f, linear + phase};
 }
 
 // xhm_mode (modes.h)
-GWSL_HD Term32 xhm_32(const ModeHM& m, const Fq& x) {
+GWSL_HD Term32 xhm_32(const ModeHM& m, const ModeHMT<float>& g32, const Fq& x) {
     const double Mf = x.mf, t = x.t;
-    const float dfr = (float)(Mf - m.f_ring), f_damp = (float)m.f_damp;
+    const float dfr = (float)(Mf - m.f_ring), f_damp = g32.f_damp;
     double phase;
     if (Mf < m.phase_f_in) {
         const double* c = m.phase_ins;
         double s = c[11];
+        #pragma unroll 1
         for (int q = 10; q >= 0; --q) s = s * t + c[q];
         const double* l = m.phase_ins_log;
         phase = s * x.it5 + x.log * (l[0] + l[1] * t + l[2] * Mf);
@@ -154,75 +157,78 @@ GWSL_HD Term32 xhm_32(const ModeHM& m, const Fq& x) {
     phase += m.phase_shift;
     float amp;
     if (Mf < m.amp_f_in) {
-        const double* c = m.amp_pn;
+        const float* c = g32.amp_pn;
         const float tf = x.tf;
-        float re = (float)c[12], im = (float)c[13];
+        float re = c[12], im = c[13];
+        #pragma unroll 1
         for (int k = 5; k >= 0; --k) {
-            re = re * tf + (float)c[2 * k];
-            im = im * tf + (float)c[2 * k + 1];
+            re = re * tf + c[2 * k];
+            im = im * tf + c[2 * k + 1];
         }
-        const double* r = m.amp_rho;
+        const float* r = g32.amp_rho;
         const float t3 = tf * tf * tf, t7 = t3 * t3 * tf;
-        amp = (sqrtf(re * re + im * im) + (((float)r[2] * tf + (float)r[1]) * tf + (float)r[0]) * t7) * x.m76f;
+        amp = (sqrtf(re * re + im * im) + ((r[2] * tf + r[1]) * tf + r[0]) * t7) * x.m76f;
     } else if (Mf < m.amp_f_im) {
         const double* c = m.amp_int;
         double s = c[7];
+        #pragma unroll 1
         for (int j = 6; j >= 0; --j) s = s * Mf + c[j];
         amp = (float)s * x.m76f;
     } else if (Mf < m.f_fall) {
-        const float dfd = (float)m.rd_dfd;
-        amp = (float)m.rd_numerator / (expf((float)m.rd_lambda * dfr / dfd) * (dfr * dfr + dfd * dfd));
+        const float dfd = g32.rd_dfd;
+        amp = g32.rd_numerator / (expf(g32.rd_lambda * dfr / dfd) * (dfr * dfr + dfd * dfd));
     } else {
-        amp = (float)m.amp_fall * expf(-(float)m.fall_slope * (float)(Mf - m.f_fall));
+        amp = g32.amp_fall * expf(-g32.fall_slope * (float)(Mf - m.f_fall));
     }
     return {amp, 0.f, phase};
 }
 
 // mode32 (modes.h)
-GWSL_HD int m32_32(const Mode32& m, const Fq& x, Term32* terms) {
+GWSL_HD int m32_32(const Mode32& m, const Mode32T<float>& g32, const Fq& x, Term32* terms) {
     const double Mf = x.mf, f13 = x.t, inv = x.inv;
     const float fm76 = x.m76f, Mff = x.mff, f13f = x.tf;
-    auto at32 = [&]() { return (double)atanf((float)(Mf - m.f_ring) / (float)m.f_damp); };
+    auto at32 = [&]() { return (double)atanf((float)(Mf - m.f_ring) / g32.f_damp); };
     if (Mf >= m.f_im) {
         const double shared = m.rd_linear * Mf + m.rd_const;
         const float d22 = (float)(Mf - m.a22_f_ring);
-        const float amp22 = expf(-d22 * (float)m.a22_gamma_r) * (float)m.a22_gamma_d13 / (d22 * d22 + (float)m.a22_gamma_d2);
-        const float a22 = amp22 * (float)m.amp_norm * fm76;
+        const float amp22 = expf(-d22 * g32.a22_gamma_r) * g32.a22_gamma_d13 / (d22 * d22 + g32.a22_gamma_d2);
+        const float a22 = amp22 * g32.amp_norm * fm76;
         double phi22 = 0.0;
         if (Mf < XAS_CUT) {
             const double mrd = m.p22_c0 * Mf + 1.5 * m.p22_c1 * (f13 * f13) - m.p22_c2 * inv - m.p22_c4_3 * (inv * inv * inv)
-                             + m.p22_cl_fd * (double)atanf((float)(Mf - m.p22_f_ring) / (float)m.p22_f_damp);
+                             + m.p22_cl_fd * (double)atanf((float)(Mf - m.p22_f_ring) / g32.p22_f_damp);
             phi22 = m.p22_inv_eta * (mrd + m.p22_beta0 + m.p22_beta1 * Mf);
         }
-        terms[0] = {(float)m.mu22[0] * a22, (float)m.mu22[1] * a22, phi22 + m.t0 * Mf + m.phi_ref + shared};
+        terms[0] = {g32.mu22[0] * a22, g32.mu22[1] * a22, phi22 + m.t0 * Mf + m.phi_ref + shared};
         float amp_lm;
         if (Mf < m.f_aux) {
             amp_lm = (float)(m.aux[0] + Mf * (m.aux[1] + Mf * (m.aux[2] + Mf * m.aux[3])));
         } else if (Mf < m.f_fall) {
-            const float dfr = (float)(Mf - m.f_ring), dfd = (float)m.lor_dfd;
-            amp_lm = (float)m.lor_numerator * expf(-dfr * (float)m.lor_lambda / dfd) / (dfr * dfr + dfd * dfd);
+            const float dfr = (float)(Mf - m.f_ring), dfd = g32.lor_dfd;
+            amp_lm = g32.lor_numerator * expf(-dfr * g32.lor_lambda / dfd) / (dfr * dfr + dfd * dfd);
         } else {
-            amp_lm = (float)m.amp_fall * expf(-(float)m.fall_slope * (float)(Mf - m.f_fall));
+            amp_lm = g32.amp_fall * expf(-g32.fall_slope * (float)(Mf - m.f_fall));
         }
         const double phi_lm = m.s_phi0 + m.s_alpha0 * Mf - m.s_alpha2 * inv - (1.0 / 3.0) * m.s_alpha4 * (inv * inv * inv)
                             + m.s_alpha_l * at32();
-        terms[1] = {(float)m.mu32[0] * amp_lm, (float)m.mu32[1] * amp_lm, phi_lm + shared};
+        terms[1] = {g32.mu32[0] * amp_lm, g32.mu32[1] * amp_lm, phi_lm + shared};
         return 2;
     }
     float amp;
     if (Mf < m.f_in) {
         const float f23 = f13f * f13f, f43 = Mff * f13f, f53 = Mff * f23, f2 = Mff * Mff;
         float pn[14];
-        for (int i = 0; i < 14; ++i) pn[i] = (float)m.amp_pn[i];
+        for (int i = 0; i < 14; ++i) pn[i] = g32.amp_pn[i];
         const float re = pn[0] + f13f * pn[2] + f23 * pn[4] + Mff * pn[6] + f43 * pn[8] + f53 * pn[10] + f2 * pn[12];
         const float im = pn[1] + f13f * pn[3] + f23 * pn[5] + Mff * pn[7] + f43 * pn[9] + f53 * pn[11] + f2 * pn[13];
-        const float xx = Mff / (float)m.f_in, x13 = f13f * (float)m.inv_cbrt_f_in, x2 = xx * xx;
-        const float rescaled = (float)m.pn_gf * sqrtf(re * re + im * im) + (float)m.rho[0] * (x2 * x13)
-                             + (float)m.rho[1] * (x2 * x13 * x13) + (float)m.rho[2] * (x2 * xx);
-        amp = (float)m.amp_norm * fm76 * rescaled;
+        const float xx = Mff / g32.f_in, x13 = f13f * g32.inv_cbrt_f_in, x2 = xx * xx;
+        const float rescaled = g32.pn_gf * sqrtf(re * re + im * im) + g32.rho[0] * (x2 * x13)
+                             + g32.rho[1] * (x2 * x13 * x13) + g32.rho[2] * (x2 * xx);
+        amp = g32.amp_norm * fm76 * rescaled;
     } else {
         const double* c = m.amp_int;
         double poly = c[7];
+        #pragma unroll 1
         for (int j = 6; j >= 0; --j) poly = poly * Mf + c[j];
         amp = fm76 * (float)poly;
     }
@@ -246,8 +252,8 @@ GWSL_HD int m32_32(const Mode32& m, const Fq& x, Term32* terms) {
 }
 
 // The five co-precessing modes of an edge below the cut of the twist (xphm_coprecessing_at)
-GWSL_HD void copr32(const XPHM& w, const Fq& x, Cf* hl) {
-    const float scale = (float)w.amp0 * 0.5f;
+GWSL_HD void copr32(const Modes& modes, const ModesT<float>& g32, double amp0, const Fq& x, Cf* hl) {
+    const float scale = (float)amp0 * 0.5f;
     auto real_value = [](const Term32& t, float s) {
         const Cf z = phasor32(t.phase * INV_2PI);
         const float a = s * t.re;
@@ -255,17 +261,17 @@ GWSL_HD void copr32(const XPHM& w, const Fq& x, Cf* hl) {
     };
     auto value = [](const Term32& t, float s) { return cmul(Cf{s * t.re, s * t.im}, phasor32(t.phase * INV_2PI)); };
     Term32 t32[2];
-    const int n32 = m32_32(w.modes.m32, x, t32);
-    hl[0] = real_value(xhm_32(w.modes.m21, x), scale);
-    hl[1] = real_value(xas22_32(w.modes.m22, x), scale);
+    const int n32 = m32_32(modes.m32, g32.m32, x, t32);
+    hl[0] = real_value(xhm_32(modes.m21, g32.m21, x), scale);
+    hl[1] = real_value(xas22_32(modes.m22, g32.m22, x), scale);
     if (n32 > 1) {
         const Cf a = value(t32[0], -scale), b = value(t32[1], -scale);
         hl[2] = {a.re + b.re, a.im + b.im};
     } else {
         hl[2] = real_value(t32[0], -scale);
     }
-    hl[3] = real_value(xhm_32(w.modes.m33, x), -scale);
-    hl[4] = real_value(xhm_32(w.modes.m44, x), scale);
+    hl[3] = real_value(xhm_32(modes.m33, g32.m33, x), -scale);
+    hl[4] = real_value(xhm_32(modes.m44, g32.m44, x), scale);
 }
 
 // ------------------------------------------------------------------------------------------------------ the angles
@@ -282,7 +288,8 @@ struct Row32 {
     float kappa, hb[3];     // of beta_MRD
     bool off_pi;
     float q0, q1, q2;       // cos^2, sin^2 and sqrt(cos sin) of theta_JN / 2, from the harmonics
-    float c2z, s2z;         // the rotation of the polarisations
+    double c2z_d, s2z_d;    // the rotation of the polarisations
+    double shift, alpha_off;    // of the row of the solve (SpinTaylorRow)
 };
 
 GWSL_HD Row32 row32_of(const XPHMST& w) {
@@ -297,8 +304,10 @@ GWSL_HD Row32 row32_of(const XPHMST& w) {
     r.q0 = (float)cc;
     r.q1 = (float)ss;
     r.q2 = (float)sqrt(cc * ss);
-    r.c2z = (float)w.w.observer.cos_2zeta;
-    r.s2z = (float)w.w.observer.sin_2zeta;
+    r.c2z_d = w.w.observer.cos_2zeta;
+    r.s2z_d = w.w.observer.sin_2zeta;
+    r.shift = w.row.shift;
+    r.alpha_off = w.row.alpha_off;
     return r;
 }
 
@@ -311,9 +320,8 @@ GWSL_HD int node_index_near(const Nodes& n, double u, int side, int j) {
 }
 
 // The SpinTaylor angles of group mp at the angle frequency mf, with u = (pi mf)^(-1/3) and 1 / mf (spintaylor_rotation)
-GWSL_HD Ang32 angles32(const XPHMST& w, const Row32& c, double mf, double u, double inv_mf, int mp) {
-    const SpinTaylorHead& h = w.head;
-    const Nodes& n = w.nodes;
+GWSL_HD Ang32 angles32(const SpinTaylorHead& h, const Nodes& n, const Row32& c, double mf, double u, double inv_mf,
+                       int mp) {
     Ang32 o;
     int side_h = -1, j_h = 0;
     if (mf < h.f_trans) {
@@ -331,7 +339,7 @@ GWSL_HD Ang32 angles32(const XPHMST& w, const Row32& c, double mf, double u, dou
         o.cs = sqrtf(o.c2 * o.s2);
     } else {
         const double i2 = inv_mf * inv_mf;
-        o.z = phasor32((w.row.alpha_off - (h.alpha[0] + i2 * (h.alpha[2] + i2 * h.alpha[1]))) * INV_2PI);
+        o.z = phasor32((c.alpha_off - (h.alpha[0] + i2 * (h.alpha[2] + i2 * h.alpha[1]))) * INV_2PI);
         if (h.flat) {
             const float cb = (float)h.cos_sign;
             o.c2 = fabsf(1.f + cb) * 0.5f;
@@ -348,7 +356,7 @@ GWSL_HD Ang32 angles32(const XPHMST& w, const Row32& c, double mf, double u, dou
         }
     }
     // gamma at mf + shift: u there by its series when shift / mf is small
-    const double d = w.row.shift * inv_mf, mfd = mf + w.row.shift;
+    const double d = c.shift * inv_mf, mfd = mf + c.shift;
     const double ud = d < 0.03 ? u * (1.0 - d * (1.0 / 3 - d * (2.0 / 9 - d * (14.0 / 81 - d * (35.0 / 243)))))
                                : inv_cbrt(PI * mfd);
     const double km = mp * INV_2PI;
