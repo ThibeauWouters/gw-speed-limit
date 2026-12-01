@@ -1,4 +1,5 @@
-"""The compiled IMRPhenomXPHM (src/gwsl/kernels/xphm) against the JAX waveform of gwsl.xphm, in double precision.
+"""The compiled IMRPhenomXPHM (src/gwsl/kernels/xphm) against the JAX waveforms of gwsl.xphm and gwsl.xphm_st, in
+double precision.
 
 The headers are compiled for the CPU with the entry of ``xphm_kernel.cc`` and called with ctypes. The pieces of
 ``gwsl.xphm.mode_pieces`` (the co-precessing modes h and their twist factors t_plus and t_cross) are compared at 200
@@ -15,9 +16,27 @@ rounding of double precision, except at isolated frequencies of a few sources wh
 corrections loses precision (see msa.h): there ripple's angles jump by up to some 1e-7 rad between frequencies a part
 in 1e9 apart, while the kernel's change smoothly.
 
+With the SpinTaylor angles (``gwsl.xphm_st.mode_pieces``, with LAL's grid of gamma) the two integrate the same
+equations in different ways (spintaylor.h), and agree to the error of those integrations, a part in 1e6 typically.
+Two of LAL's rules, which ripple follows, are not the kernel's, and make the larger differences:
+
+- LAL keeps its time samples up to the end of the step of its integrator in which the energy test fails, and the
+  kernel those before the root of the test. Where LAL has one more sample, its end of the inspiral angles, and so the
+  start of their continuation into the merger and ringdown, is 5 to 10% higher in frequency (5 of 200 GW150914-like
+  sources, with mismatches of 6e-6 to 2e-4 against LAL itself; more of the heavy sources).
+- LAL integrates gamma on a grid of frequencies through a spline of alpha between its samples, and the kernel
+  integrates it with the equations. For a few sources the two then differ by a constant of some 5e-4 rad in the twist
+  above the first frequencies past f_ref (mismatches of 1e-9).
+
+Heavy sources take the MSA angles where LAL's SpinTaylor angles cannot be found. The kernel decides this as LAL
+does (checked against LAL's own choice, tests/data/xphm_st_lal_routes.json) for all but a few sources at the
+boundary, where LAL's rule depends on the steps of its integrator; gwsl.xphm_st's rule (fewer than four samples) keeps
+the SpinTaylor angles for some 10% of these sources where LAL takes the MSA angles.
+
 Run with ``pytest -s`` to see the tables.
 """
 import ctypes
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -27,10 +46,10 @@ import numpy as np
 import pytest
 
 jax.config.update("jax_enable_x64", True)
-import jax.numpy as jnp  # noqa: E402
+import jax.numpy as jnp
 
-from gwsl import xphm  # noqa: E402
-from gwsl.ripple_st.waveforms.cbc.IMRPhenomX import initialize_MSA_system  # noqa: E402
+from gwsl import xphm, xphm_st
+from gwsl.ripple_st.waveforms.cbc.IMRPhenomX import initialize_MSA_system
 
 HEADERS = Path(__file__).parents[1] / "src" / "gwsl" / "kernels"
 N_SOURCES = 200
@@ -143,7 +162,7 @@ def test_the_pieces_are_those_of_the_jax_waveform(kernel, points, final_spin_mod
 def test_with_the_exact_elliptic_integral_the_twist_agrees_to_double_precision(kernel, points, final_spin_mod,
                                                                                  monkeypatch):
     ours = kernel_pieces(kernel, points, final_spin_mod)
-    *theirs, ok = jax_pieces(points, final_spin_mod, exact_ellint=True, monkeypatch=monkeypatch)
+    *theirs, _ = jax_pieces(points, final_spin_mod, exact_ellint=True, monkeypatch=monkeypatch)
     e = errors(ours, theirs)
     table(f"against gwsl.xphm.mode_pieces with the exact elliptic integral, PhenomXPFinalSpinMod {final_spin_mod}", e)
     assert max(e["median h_+"], e["median h_x"]) < 1e-10
@@ -156,3 +175,93 @@ def test_the_twist_in_single_precision_is_within_its_rounding(kernel, points):
     e = errors(ours, theirs)
     table("the twist in single precision against double precision", e)
     assert max(e["h_+"], e["h_x"]) < 1e-5
+
+
+# ------------------------------------------------------------------------------------------- the SpinTaylor angles
+F_MIN, DELTA_F, F_MAX, TOL = 20.0, 0.25, 1024.0, 1e-6
+
+
+def kernel_st_pieces(lib, p, tol=TOL):
+    """h, t_plus, t_cross of the kernel with the SpinTaylor angles, each (n, 5, n_f), the route of each source (0:
+    SpinTaylor, 1: MSA, -1: no waveform), and the frequencies of the first of LAL's last samples and of the start of
+    the MRD angles (n, 2) [Hz]."""
+    p, f = np.ascontiguousarray(p, float), np.ascontiguousarray(FREQUENCIES)
+    settings = np.array([F_MIN, DELTA_F, F_MAX, tol])
+    out, route, ends = np.zeros((len(p), 3, 5, len(f), 2)), np.zeros(len(p), np.int32), np.zeros((len(p), 2))
+    lib.xphm_st_pieces_batch(ctypes.c_int(len(p)), p.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(len(f)),
+                             f.ctypes.data_as(ctypes.c_void_p), settings.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(0),
+                             out.ctypes.data_as(ctypes.c_void_p), route.ctypes.data_as(ctypes.c_void_p),
+                             ends.ctypes.data_as(ctypes.c_void_p))
+    z = out[..., 0] + 1j * out[..., 1]
+    return (z[:, 0], z[:, 1], z[:, 2]), route, ends
+
+
+def jax_st_pieces(p):
+    """h, t_plus, t_cross of gwsl.xphm_st.mode_pieces with LAL's grid of gamma, ok, and whether it took the MSA angles."""
+    m_total, eta = p[:, 0] + p[:, 1], p[:, 0] * p[:, 1] / (p[:, 0] + p[:, 1]) ** 2
+    s = xphm_st.settings(F_MIN, F_REF, DELTA_F, F_MAX, 0.999 * m_total.min(), 0.999 * eta.min(), fast=False)
+    f = jnp.asarray(FREQUENCIES)
+    fn = jax.jit(jax.vmap(lambda q: xphm_st.mode_pieces(q[0], q[1], q[2:5], q[5:8], q[8], q[9], q[10], f, F_REF, F_MIN,
+                                                        DELTA_F, return_fallback=True, **s)))
+    return tuple(np.asarray(x) for x in fn(jnp.asarray(p)))
+
+
+def heavy_sources(n, seed=3):
+    """Sources of 300 to 600 solar masses, most of which take the MSA angles at f_ref = 20 Hz."""
+    p = sources(n, seed)
+    p[:, :2] = -np.sort(-np.random.default_rng(seed).uniform(150.0, 300.0, size=(n, 2)), axis=1)
+    return p
+
+
+def per_source(ours, theirs):
+    """The largest relative error of h_+ and h_x of each source."""
+    (h, tp, tx), (h0, tp0, tx0) = ours, theirs
+    out = []
+    for a, b in (((h * tp).sum(1), (h0 * tp0).sum(1)), ((h * tx).sum(1), (h0 * tx0).sum(1))):
+        out.append(np.abs(a - b).max(-1) / np.abs(b).max(-1))
+    return np.maximum(*out)
+
+
+def test_the_spintaylor_pieces_are_those_of_the_jax_waveform(kernel):
+    p = sources(N_SOURCES, seed=2)
+    ours, route, ends = kernel_st_pieces(kernel, p)
+    h, t_plus, t_cross, ok, fallback = jax_st_pieces(p)
+    assert ok.all() and (route == 0).all() and not fallback.any()
+    e = errors(ours, (h, t_plus, t_cross))
+    table(f"against gwsl.xphm_st.mode_pieces (LAL's grid of gamma), {N_SOURCES} sources, tolerance {TOL:g}", e)
+    err = per_source(ours, (h, t_plus, t_cross))
+    # below LAL's last samples, which set the end of the inspiral angles
+    below = FREQUENCIES[None, :] < 0.95 * ends[:, :1]
+    early = per_source(*(tuple(np.where(below[:, None, :], x, 0.0) for x in y) for y in (ours, (h, t_plus, t_cross))))
+    print(f"  sources beyond 1e-4: {np.sum(err > 1e-4)}; quantiles 50, 90, 99%: {np.quantile(err, [0.5, 0.9, 0.99])}")
+    print(f"  below 0.95 of the first of LAL's last samples: largest {early.max():.1e}")
+    assert np.median(err) < 1e-5 and np.mean(err > 1e-4) <= 0.05 and early.max() < 1e-3
+    assert np.all(e["h"][[0, 1, 3, 4]] < 1e-10) and e["h"][2] < 1e-8
+
+
+def test_heavy_sources_take_the_msa_angles_where_lal_does(kernel):
+    lal = json.loads((Path(__file__).parent / "data" / "xphm_st_lal_routes.json").read_text())
+    p, lal_route = np.array(lal["sources"]), np.array(lal["route"])
+    _, route, _ = kernel_st_pieces(kernel, p)
+    print(f"\nheavy sources, LAL's route against the kernel's: LAL fails for {np.sum(lal_route < 0)} (kernel: MSA "
+          f"{np.sum(route[lal_route < 0] == 1)}), SpinTaylor in both {np.sum((lal_route == 0) & (route == 0))}, MSA "
+          f"in both {np.sum((lal_route == 1) & (route == 1))}, different {np.sum((lal_route >= 0) & (route != lal_route))}")
+    assert (route >= 0).all() and (route[lal_route < 0] == 1).all()
+    assert np.sum((lal_route >= 0) & (route != lal_route)) <= 0.02 * len(p)
+
+
+def test_heavy_sources_are_those_of_the_jax_waveform_where_both_take_the_same_angles(kernel):
+    p = heavy_sources(N_SOURCES)
+    ours, route, _ = kernel_st_pieces(kernel, p)
+    h, t_plus, t_cross, ok, fallback = jax_st_pieces(p)
+    assert ok.all() and (route >= 0).all()
+    same = route == fallback.astype(int)
+    print(f"\nheavy sources: {np.sum(route == 1)} of {N_SOURCES} with the MSA angles here, {np.sum(fallback)} in JAX")
+    for name, kind in (("SpinTaylor", 0), ("MSA", 1)):
+        pick = same & (route == kind)
+        assert pick.sum() > 20
+        e = errors(tuple(x[pick] for x in ours), (h[pick], t_plus[pick], t_cross[pick]))
+        table(f"heavy sources with the {name} angles in both, {pick.sum()} sources", e)
+        err = per_source(tuple(x[pick] for x in ours), (h[pick], t_plus[pick], t_cross[pick]))
+        print(f"  quantiles 50, 90, 99%: {np.quantile(err, [0.5, 0.9, 0.99])}")
+        assert np.median(err) < (1e-4 if kind == 0 else 1e-8) and (kind == 0 or err.max() < 1e-6)
