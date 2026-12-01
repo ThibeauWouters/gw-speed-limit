@@ -37,7 +37,8 @@ the third rung does. Within 20 of the largest $\ln \mathcal{L}$:
 
 (the standard deviation of the difference, and its largest absolute value). Marginalised over the calibration, the
 kernel agrees with the single-precision likelihood to the same level, and its linear-free shift is that of the
-coordinates to 2 μs. The tests run on the CPU and on the GPU.
+coordinates to 10 μs (2 μs on the CPU, 5.5 μs on the GPU, where the float32 phases round differently). The tests run on
+the CPU and on the GPU.
 
 ```bash
 gwsl run GW150914 --rung 8 --seeds 1 2 3 --out results
