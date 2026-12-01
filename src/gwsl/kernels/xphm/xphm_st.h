@@ -46,19 +46,6 @@ GWSL_HD bool xphm_st_row(double m1, double m2, const double* chi1, const double*
     return !w->row.msa;
 }
 
-// The parts of xphm_st_modes apart (the GPU): the observer and the amplitude, and the final spin of the modes
-GWSL_HD void xphm_st_observer(double m1, double m2, const double* chi1, const double* chi2, double distance,
-                              double inclination, double phi_ref, double f_ref, XPHMST* w) {
-    const double total = m1 + m2;
-    w->w.m_sec = lal_m_sec(m1, m2);
-    w->w.amp0 = total * MRSUN * total * MTSUN / (distance * MPC);
-    w->w.mf_cut = twist_cut(m1 * m2 / (total * total), chi1[2], chi2[2], w->w.m_sec);
-    const JFrame frame = j_frame(m1, m2, chi1, chi2, phi_ref, inclination, f_ref, false);
-    harmonics(frame.theta_jn, w->w.observer.y);
-    w->w.observer.cos_2zeta = cos(2.0 * frame.zeta);
-    w->w.observer.sin_2zeta = sin(2.0 * frame.zeta);
-}
-
 // The modes and the observer of the SpinTaylor angles, which do not depend on the solve
 GWSL_HD void xphm_st_modes(double m1, double m2, const double* chi1, const double* chi2, double distance,
                            double inclination, double phi_ref, double f_ref, XPHMST* w) {

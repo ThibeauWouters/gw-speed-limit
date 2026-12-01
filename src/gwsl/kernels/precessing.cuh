@@ -4,8 +4,7 @@
 //   precessing_front   a thread a row: the chart, the prior, the linear-free shift and the point, the detectors'
 //                      response, and the set-up of the waveform (with the SpinTaylor angles: the row of the solve)
 //   precessing_solve   a thread a (row, side): the solve of one side of the SpinTaylor equations
-//   precessing_fits    a warp a row, on a side stream beside the solve: the fit record of the modes, and the observer
-//   precessing_modes   a thread a (row, part of the modes), on the side stream
+//   precessing_modes   a thread a row, on a side stream beside the solve: the modes and the observer
 //   precessing_finish  a thread a row: the status of the solve, the end of the inspiral angles, the MRD continuation
 //                      and the table of gamma, or LAL's fallback to the MSA angles
 //   precessing_resolve a thread a row whose solve filled its slots: the set-up again with slots of MAX_CAPACITY nodes
@@ -40,7 +39,6 @@ constexpr int ACC_THREADS = 128, ITEM_THREADS = 64, ITEM_GRID = 16;   // ITEM_GR
 struct PrecessingRows {
     xphm::XPHMST* waveform;           // (max_rows,)
     PrecessingPoint* point;           // (max_rows,)
-    double* fits;                     // (max_rows, fits::FIT_COUNT): the fit record of the modes
     double* tau;                      // (max_rows,): the time of the chart, before the linear-free shift
     float* shift_of;                  // (max_rows, 4): what the shift needs (precessing_point_unshifted)
     int* outside;                     // (max_rows,): the shifted times leave the prior
@@ -85,7 +83,6 @@ GWSL_HD size_t precessing_pool_nodes(const PrecessingTables& t) {
 inline size_t precessing_rows_bytes(const PrecessingTables& t, int max_rows) {
     auto up = [](size_t b) { return (b + 15) / 16 * 16; };
     return up(sizeof(xphm::XPHMST) * max_rows) + up(sizeof(PrecessingPoint) * max_rows) + up(sizeof(double) * max_rows)
-         + up(sizeof(double) * xphm::fits::FIT_COUNT * max_rows)
          + up(sizeof(float) * 4 * max_rows) + up(sizeof(int) * max_rows)
          + up(sizeof(xphm::SideResult) * 2 * max_rows) + up(sizeof(xphm::Row32) * max_rows)
          + up(sizeof(xphm::MassPowers) * max_rows) + up(sizeof(PrecessingExtrinsic) * max_rows)
@@ -108,8 +105,6 @@ inline PrecessingRows precessing_rows(const PrecessingTables& t, int max_rows, v
     p += up(sizeof(xphm::XPHMST) * max_rows);
     r.point = reinterpret_cast<PrecessingPoint*>(p);
     p += up(sizeof(PrecessingPoint) * max_rows);
-    r.fits = reinterpret_cast<double*>(p);
-    p += up(sizeof(double) * xphm::fits::FIT_COUNT * max_rows);
     r.tau = reinterpret_cast<double*>(p);
     p += up(sizeof(double) * max_rows);
     r.shift_of = reinterpret_cast<float*>(p);
@@ -237,33 +232,14 @@ __global__ void precessing_shift_rows(Chart c, PrecessingTables t, PrecessingRow
     precessing_extrinsic(t, p, &r.extrinsic[j]);
 }
 
-// The modes of each row to solve beside the solve, in two launches as the reference design's fits and modes kernels: a
-// warp a row for the fit record (its lanes the plain items, then the remnant) and the observer, then a thread a (row,
-// part of the modes)
-constexpr int FIT_WARPS = 4, MODE_PARTS = 5;
-
-__global__ void __launch_bounds__(32 * FIT_WARPS) precessing_fits(PrecessingTables t, PrecessingRows r, const int* count) {
-    const int lane = threadIdx.x & 31, j = blockIdx.x * FIT_WARPS + (threadIdx.x >> 5);
-    if (j >= *count || r.valid[j] != ROW_SOLVE) return;
-    const PrecessingPoint& p = r.point[j];
-    const xphm::fits::Base b = xphm::base_of(p.m_1, p.m_2, p.chi_1[2], p.chi_2[2]);
-    double* F = r.fits + (size_t)j * xphm::fits::FIT_COUNT;
-    for (int item = lane; item < xphm::fits::N_PLAIN; item += 32) xphm::fits::plain_item(item, b, F);
-    if (lane == 0) {
-        const double fs = r.waveform[j].row.final_spin;
-        xphm::fit_record_tail(b, xphm::FinalSpin{fs, fs}, F);
-    } else if (lane == 1) {
-        xphm::xphm_st_observer(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &r.waveform[j]);
-    }
-}
-
+// The modes and the observer of each row to solve, beside the solve, a thread a row. (In two launches as the reference
+// design's fits and modes kernels, a thread or a warp a row for the fit record, then a thread a part of the modes, they
+// were slower here: the side stream's chain then outlasted the solve.)
 __global__ void precessing_modes(PrecessingTables t, PrecessingRows r, const int* count) {
-    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    const int j = (int)(i / MODE_PARTS), part = (int)(i % MODE_PARTS);
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= *count || r.valid[j] != ROW_SOLVE) return;
     const PrecessingPoint& p = r.point[j];
-    xphm::modes_part(p.m_1, p.m_2, p.chi_1[2], p.chi_2[2], t.f_ref, r.fits + (size_t)j * xphm::fits::FIT_COUNT, part,
-                     &r.waveform[j].w.modes);
+    xphm::xphm_st_modes(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &r.waveform[j]);
 }
 
 // The status of the solve and the end of the inspiral angles, the MRD continuation and the table of gamma of each row (the
@@ -712,14 +688,12 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
             cudaEventRecord(ps.fork, stream);             // the shift, the modes and their values at the edges beside the solve
             cudaStreamWaitEvent(ps.side, ps.fork, 0);
             precessing_shift_rows<<<blocks, 64, 0, ps.side>>>(c, t, r, count);
-            precessing_fits<<<(max_rows + FIT_WARPS - 1) / FIT_WARPS, 32 * FIT_WARPS, 0, ps.side>>>(t, r, count);
-            precessing_modes<<<(unsigned)(((long)max_rows * MODE_PARTS + 63) / 64), 64, 0, ps.side>>>(t, r, count);
+            precessing_modes<<<blocks, 64, 0, ps.side>>>(t, r, count);
             copr32_kernel<<<max_rows, COPR_THREADS, 0, ps.side>>>(t, r, count, COPR_SOLVE);
             cudaEventRecord(ps.join, ps.side);
         } else {
             precessing_shift_rows<<<blocks, 64, 0, stream>>>(c, t, r, count);
-            precessing_fits<<<(max_rows + FIT_WARPS - 1) / FIT_WARPS, 32 * FIT_WARPS, 0, stream>>>(t, r, count);
-            precessing_modes<<<(unsigned)(((long)max_rows * MODE_PARTS + 63) / 64), 64, 0, stream>>>(t, r, count);
+            precessing_modes<<<blocks, 64, 0, stream>>>(t, r, count);
         }
         precessing_solve<<<dim3(blocks, 2), 64, 0, stream>>>(t, r, count);
         if (ps.side) cudaStreamWaitEvent(stream, ps.join, 0);
