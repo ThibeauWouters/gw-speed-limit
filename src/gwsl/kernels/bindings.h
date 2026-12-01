@@ -76,10 +76,10 @@ inline ffi::Error check(const Tables& t, const Floats& params) {
 
 // The tables of the precessing likelihood from the arguments of the call: doubles (as words) holds f_edges (n_edges), the
 // geometry (n_detectors, 13) and the weights of the edges (n_detectors, 5, n_edges, 2); floats holds the widths of the
-// bins, A0, A1 (n_detectors, 5, n_bins, 2), B0, B1, B2 (n_detectors, 5, 5, n_bins, 2), the calibration basis
-// (n_detectors, n_bins, n_nodes) and variances (n_detectors, 2 n_nodes), and the edges, fiducial phase and weights of
-// the linear-free shift (n_edges each); see gwsl.kernels.precessing_binned_likelihood. The phasors of the phase grid
-// are made by the caller (precessing_phasors).
+// bins, A0, A1 (n_detectors, 5, n_bins, 2), B0, B1, B2 (n_detectors, 5, 5, n_bins, 2), the tables of the calibration
+// spline (phi, range, K1, KK; see PrecessingTables) and its variances (n_detectors, 2 n_nodes), and the edges, fiducial
+// phase and weights of the linear-free shift (n_edges each); see gwsl.kernels.precessing_binned_likelihood. The phasors
+// of the phase grid and the powers of f of the edges are made by the caller (precessing_phasors, edge_powers).
 inline PrecessingTables precessing_tables(const Words& doubles, const Floats& floats, const Floats& qnm_ringdown,
                                           const Floats& qnm_damping, int32_t n_detectors, int32_t n_edges,
                                           int32_t n_nodes, int32_t n_phase, int32_t waveform, double f_ref, double gmst,
@@ -106,12 +106,17 @@ inline PrecessingTables precessing_tables(const Words& doubles, const Floats& fl
     t.b0 = t.a1 + D * 5 * B * 2;
     t.b1 = t.b0 + D * 25 * B * 2;
     t.b2 = t.b1 + D * 25 * B * 2;
-    t.basis = t.b2 + D * 25 * B * 2;
-    t.variances = t.basis + D * B * n_nodes;
-    const float* lf = t.variances + D * 2 * n_nodes;
+    const int n = n_nodes, n_int = n > 0 ? n - 1 : 0;
+    t.phi = t.b2 + D * 25 * B * 2;
+    t.range = t.phi + D * B * N_PHI;
+    t.k1 = t.range + D * n;
+    t.kk = t.k1 + n_int * N_PHI * n;
+    t.variances = t.kk + n_int * N_PHI_PAIRS * (n * (n + 1) / 2);
+    const float* lf = t.variances + D * 2 * n;
     t.linear_free = {lf, lf + n_edges, lf + 2 * n_edges,
                      QNMTables{qnm_ringdown.typed_data(), qnm_damping.typed_data(), (int)qnm_ringdown.element_count()},
                      (float)f_ref, df, shift_max};
+    t.powers = nullptr;
     t.phasors = nullptr;
     t.prune = prune;
     t.calibration_shift_max = calibration_shift_max;
@@ -125,9 +130,16 @@ inline ffi::Error check(const PrecessingTables& t, const Words& doubles, const F
         return ffi::Error::InvalidArgument("bad sizes of the precessing tables");
     if ((long)doubles.element_count() != 2 * (E + 13 * D + D * 5 * E * 2))
         return ffi::Error::InvalidArgument("the doubles of the precessing tables have the wrong size");
-    if ((long)floats.element_count() != B + 2 * D * 5 * B * 2 + 3 * D * 25 * B * 2 + D * B * t.n_nodes + D * 2 * t.n_nodes + 3 * E)
+    const long n = t.n_nodes, n_int = n > 0 ? n - 1 : 0;
+    if ((long)floats.element_count() != B + 2 * D * 5 * B * 2 + 3 * D * 25 * B * 2 + D * B * N_PHI + D * n
+                                            + n_int * N_PHI * n + n_int * N_PHI_PAIRS * (n * (n + 1) / 2) + D * 2 * n + 3 * E)
         return ffi::Error::InvalidArgument("the floats of the precessing tables have the wrong size");
     return ffi::Error::Success();
+}
+
+// The powers of f of the edges (xphm::edge_powers)
+inline void precessing_powers(const PrecessingTables& t, double* out) {
+    for (int e = 0; e < t.n_edges; e++) xphm::edge_powers(t.f_edges[e], out + xphm::EDGE_POWERS * e);
 }
 
 // exp(i m phi) for m = 1..4 at the phases 2 pi j / n_phase of the grid, as gwsl.relbin makes them (in double

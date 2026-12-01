@@ -132,9 +132,10 @@ GWSL_HD void twist_mode(const CplxT<T>* z, const HalfPowers<T>& p, const double*
     }
 }
 
-// The precession angles of the modes with m' = 1..4 at one frequency
+// The precession angles of the modes with m' = 1..4 at one frequency: exp(i alpha), epsilon, cos(beta)
 struct Angles {
-    double alpha[4], epsilon[4], cos_beta[4];
+    Complex exp_alpha[4];
+    double epsilon[4], cos_beta[4];
 };
 
 // The observer: the harmonics of the line of sight in the J frame, and the rotation of the polarisations
@@ -149,7 +150,7 @@ GWSL_HD void twist_factors(const Observer& o, const Angles& a, Complex* t_plus, 
     for (int mp = 1; mp <= 4; ++mp) {
         const int j = mp - 1;
         CplxT<T> z[9], hp = {}, hc = {};
-        alpha_powers(CplxT<T>{(T)cos(a.alpha[j]), (T)sin(a.alpha[j])}, z);
+        alpha_powers(CplxT<T>{(T)a.exp_alpha[j].re, (T)a.exp_alpha[j].im}, z);
         const HalfPowers<T> powers = half_powers<T>(a.cos_beta[j]);
         const Complex e = phasor(-mp * a.epsilon[j]);
         auto put = [&](int k) {

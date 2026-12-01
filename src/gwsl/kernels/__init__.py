@@ -178,6 +178,34 @@ class CompiledPrecessingLikelihood:
         self.arrays, self.stage_attributes, self.n_bins, self.linear_free = arrays, stage_attributes, n_bins, linear_free
 
 
+def _spline_tables(f_edges, f_nodes, basis):
+    """The calibration spline of a detector at the centres of the bins as the kernel takes it: the 4 functions phi of
+    the place of each bin in its interval of the spline, the first bin of each interval (and the end of the last), and
+    K1, KK such that the spline is S_bj = sum_m phi_bm K1[i][m][j] and S_bj S_bk = sum_(m <= m') phi_bm phi_bm'
+    KK[i][mm'][jk] (pairs j <= k), checked against the basis of the JAX likelihood."""
+    from ..calibration import _node_matrix
+
+    n = len(f_nodes)
+    centres = 0.5 * (f_edges[1:] + f_edges[:-1])
+    log_nodes = np.linspace(np.log10(f_nodes[0]), np.log10(f_nodes[-1]), n)
+    x = (np.log10(centres) - log_nodes[0]) / (log_nodes[1] - log_nodes[0])
+    interval = np.clip(np.floor(x).astype(int), 0, n - 2)
+    b = x - interval
+    a = 1 - b
+    phi = np.stack([a, b, (a ** 3 - a) / 6, (b ** 3 - b) / 6], 1)
+    m = _node_matrix(n)
+    k1 = np.zeros((n - 1, 4, n))
+    for i in range(n - 1):
+        k1[i, 0, i], k1[i, 1, i + 1], k1[i, 2], k1[i, 3] = 1.0, 1.0, m[i], m[i + 1]
+    products = [(f, g) for f in range(4) for g in range(f, 4)]
+    nodes = [(j, k) for j in range(n) for k in range(j, n)]
+    kk = np.array([[[k1[i, f, j] * k1[i, g, k] + (f != g) * k1[i, g, j] * k1[i, f, k] for j, k in nodes]
+                    for f, g in products] for i in range(n - 1)])
+    if not np.allclose(np.einsum("bm,bmj->bj", phi, k1[interval]), basis, rtol=0, atol=1e-6):
+        raise ValueError("the calibration basis is not the spline of gwsl.calibration at the centres of the bins")
+    return phi, np.searchsorted(interval, np.arange(n)), k1, kk
+
+
 ANGLES = {"IMRPhenomXPHM": 0, "IMRPhenomXPHM_SpinTaylor": 1}    # the waveform attribute of the precessing kernel
 PRUNE = 40.0               # the calibration term is computed at the phases within this of the largest ln L (precessing.h)
 SPINTAYLOR_TOLERANCE = 1e-6
@@ -212,15 +240,18 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, w
             v.append(np.asarray(x[k]))
     pairs = lambda z: np.stack([np.real(z), np.imag(z)], -1)
     doubles = np.concatenate([f_e, np.concatenate(geometry), pairs(np.stack(weights)).ravel()])
-    n_nodes = 0
-    basis, variances = np.zeros(0), np.zeros(0)
+    n_nodes, n_bins = 0, n_edges - 1
+    phi, ranges, k1, kk, variances = (np.zeros((n_det, n_bins, 4)),) + (np.zeros(0),) * 4
     if s["calibration"] is not None:
-        basis = np.stack([s["calibration"][det.name][0] for det in dets])
+        tables = [_spline_tables(f_e, calibration[det.name]["f"], s["calibration"][det.name][0]) for det in dets]
+        phi, ranges = np.stack([t[0] for t in tables]), np.stack([t[1] for t in tables])
+        k1, kk = tables[0][2], tables[0][3]
         variances = np.stack([s["calibration"][det.name][1] for det in dets])
-        n_nodes = basis.shape[-1]
+        n_nodes = k1.shape[-1]
     linear_free = jax_l.linear_free
     floats = np.concatenate([np.diff(f_e).astype(np.float32), *(pairs(np.stack(v)).ravel() for v in a.values()),
-                             *(pairs(np.stack(v)).ravel() for v in b.values()), basis.ravel(), variances.ravel(),
+                             *(pairs(np.stack(v)).ravel() for v in b.values()), phi.ravel(), ranges.ravel(),
+                             k1.ravel(), kk.ravel(), variances.ravel(),
                              np.asarray(linear_free["f_edges"], np.float32), np.asarray(linear_free["phase"], np.float32),
                              _edge_weights(linear_free)])
     arrays = [np.ascontiguousarray(doubles, np.float64).view(np.uint32), np.ascontiguousarray(floats, np.float32),

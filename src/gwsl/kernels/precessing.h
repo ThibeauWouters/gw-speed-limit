@@ -4,18 +4,23 @@
 //
 // The waveform is in double precision (xphm/xphm.h with the MSA angles, or xphm/xphm_st.h with the SpinTaylor
 // angles), and so is the ratio u_k of each mode in each detector to the fiducial's at each edge of the bins; from u_k
-// on, as in the JAX likelihood, everything is in single precision:
+// on, as in the JAX likelihood, everything is in single precision. The computation has four steps:
 //
 //   1. the edges: u_k(f) = (h_k / h'_k) (C_k / C'_k) exp(-2 pi i f (T - T')) kappa / d_L for the five modes, with C_k the
-//      twist as the detector sees it (see gwsl.relbin);
-//   2. the bins: the contributions of each bin to <d | R_a> for the four groups a of modes with the same m', and to the
-//      Gram matrix <R_a | R_b>. The phase phi enters the likelihood as exp(i m' phi), so the Gram matrix enters only
-//      through its harmonics H_k = sum_{b - a = k} <R_a | R_b>, k = 0..3: 15 real values a bin with the four z_a;
-//   3. the sums over the bins, and with calibration their projections on the spline basis of each detector;
-//   4. ln L on the grid of N phases from the harmonics, then, at the phases within `prune` of the largest value, the
-//      Gaussian integral over the calibration of each detector (two Cholesky factorisations of the size of the spline,
-//      the amplitude and the phase), and the sum over the grid. A phase more than `prune` below the largest is
-//      e^(-prune) of it and does not need the calibration term.
+//      twist as the detector sees it (see gwsl.relbin), from the powers of f of each edge made once, with nothing
+//      computed above the cut of the twist (where the modes are zero), and the nodes of the SpinTaylor angles followed
+//      along the edges;
+//   2. the bins: the contributions of each bin to z_a = <d | R_a> for the four groups a of modes with the same m', and
+//      to the Gram matrix <R_a | R_b>. The phase phi enters as exp(i m' phi), so the Gram matrix enters only through
+//      its harmonics G_k = sum_{b - a = k} <R_a | R_b>, k = 0..3 (with G_1..3 counted twice, for their conjugates):
+//      15 real values a bin;
+//   3. the sums: over the bins, and with calibration their projections on the spline of each detector. The spline is a
+//      cubic in each interval between its nodes, S_bj = sum_m phi_m(b) K1[i][m][j] with the four functions phi of the
+//      place of bin b in its interval i, so that a sum of S_j v over the bins is a sum of the moments of v with the
+//      four phi in each interval, and a sum of S_j S_k v one of the moments with the ten products of two phi;
+//   4. the phases: ln L on the grid of N phases from the harmonics, then, at the phases within `prune` of the largest
+//      value (e^(-prune) of it beyond), the Gaussian integral over the calibration of each detector, two Cholesky
+//      factorisations of the size of the spline (the amplitude and the phase), and the sum over the grid.
 #pragma once
 
 #include "likelihood.h"
@@ -65,9 +70,13 @@ struct PrecessingTables {
     const float* b0;                // (n_detectors, 5, 5, n_bins, 2): B0 / kappa^2
     const float* b1;
     const float* b2;
-    const float* basis;             // (n_detectors, n_bins, n_nodes): the calibration spline at the centres of the bins
+    const float* phi;               // (n_detectors, n_bins, 4): the functions of the place of each bin in its interval
+    const float* range;             // (n_detectors, n_nodes): the first bin of each interval, and the end of the last
+    const float* k1;                // (n_nodes - 1, 4, n_nodes): S_bj = sum_m phi_m(b) K1[i][m][j]
+    const float* kk;                // (n_nodes - 1, 10, n_pairs): S_bj S_bk = sum_(m <= m') phi_m phi_m' KK[i][mm'][jk]
     const float* variances;         // (n_detectors, 2 n_nodes): of the amplitude and of the phase at the nodes
     const float* phasors;           // (n_phase, 4, 2): exp(i m phi) at each phase of the grid
+    const double* powers;           // (n_edges, xphm::EDGE_POWERS): the powers of f of each edge
     float prune, calibration_shift_max;
     xphm::SpinTaylorSettings spintaylor;
     LinearFree linear_free;
@@ -78,24 +87,34 @@ struct PrecessingPoint {
     double m_1, m_2, chi_1[3], chi_2[3], iota, d_L, ra, dec, psi, t_c;
 };
 
+constexpr int N_PHI = 4, N_PHI_PAIRS = 10;    // the functions of the place in an interval, and their products
+constexpr int N_MOMENTS = N_PHI * N_HARMONICS + N_PHI_PAIRS * 7;   // the moments of an interval
+
+GWSL_HD int n_pairs(const PrecessingTables& t) {
+    return t.n_nodes * (t.n_nodes + 1) / 2;
+}
+
+// The sums of one detector: the harmonics over the bins (N_HARMONICS); with calibration then the projections of the z_a
+// on the spline (8 a node), those of the G_k (7 a node), and those of the G_k on the products of two nodes j <= k (7 a
+// pair)
+GWSL_HD int precessing_sums_size(const PrecessingTables& t) {
+    return N_HARMONICS + (t.n_nodes > 0 ? 15 * t.n_nodes + 7 * n_pairs(t) : 0);
+}
+
 // The memory of one thread
 struct PrecessingWorkspace {
     float* u;                       // (n_detectors, 5, n_edges, 2)
     float* bins;                    // (n_bins, N_HARMONICS) of one detector
-    float* sums;                    // (n_detectors, N_HARMONICS + 15 n_nodes + 7 n_nodes (n_nodes + 1) / 2)
+    float* moments;                 // (n_nodes - 1, N_MOMENTS) of one detector
+    float* sums;                    // (n_detectors, precessing_sums_size)
     float* log_l;                   // (n_phase,)
     xphm::NodeSlots slots;          // the nodes of the SpinTaylor angles
 };
 
-GWSL_HD int precessing_sums_size(const PrecessingTables& t) {
-    const int n = t.n_nodes;
-    return N_HARMONICS + (n > 0 ? 15 * n + 7 * n * (n + 1) / 2 : 0);
-}
-
 // The floats and doubles of the workspace of one thread
 GWSL_HD int precessing_floats(const PrecessingTables& t) {
-    return t.n_detectors * 5 * t.n_edges * 2 + t.n_bins * N_HARMONICS + t.n_detectors * precessing_sums_size(t)
-         + t.n_phase;
+    return t.n_detectors * 5 * t.n_edges * 2 + t.n_bins * N_HARMONICS + (t.n_nodes > 0 ? (t.n_nodes - 1) * N_MOMENTS : 0)
+         + t.n_detectors * precessing_sums_size(t) + t.n_phase;
 }
 
 GWSL_HD long precessing_doubles(const PrecessingTables& t, int capacity) {
@@ -106,7 +125,8 @@ GWSL_HD PrecessingWorkspace precessing_workspace(const PrecessingTables& t, floa
     PrecessingWorkspace w;
     w.u = f;
     w.bins = w.u + t.n_detectors * 5 * t.n_edges * 2;
-    w.sums = w.bins + t.n_bins * N_HARMONICS;
+    w.moments = w.bins + t.n_bins * N_HARMONICS;
+    w.sums = w.moments + (t.n_nodes > 0 ? (t.n_nodes - 1) * N_MOMENTS : 0);
     w.log_l = w.sums + t.n_detectors * precessing_sums_size(t);
     w.slots = {{d, d + capacity},
                {d + 2 * capacity, d + (2 + xphm::NODE) * capacity},
@@ -158,20 +178,28 @@ GWSL_HD bool precessing_edges(const PrecessingTables& t, const PrecessingPoint& 
         dt[d] = p.t_c + delay - t.geometry[13 * d + 12];
     }
     const double inv_d = 1.0 / p.d_L;
+    const xphm::MassPowers mass = xphm::mass_powers(t.waveform == XPHM_SPINTAYLOR ? st.w.m_sec : msa.m_sec);
+    xphm::EdgeState state;
+    if (t.waveform == XPHM_SPINTAYLOR) state = xphm::xphm_st_edges(st);
     for (int e = 0; e < t.n_edges; e++) {
         const double f = t.f_edges[e];
+        const double* powers = t.powers + xphm::EDGE_POWERS * e;
         xphm::Complex h[xphm::N_MODES], tp[xphm::N_MODES], tx[xphm::N_MODES];
-        if (t.waveform == XPHM_SPINTAYLOR) xphm::xphm_st_pieces(st, f, h, tp, tx);
-        else xphm::xphm_pieces(msa, f, h, tp, tx);
+        const bool below = t.waveform == XPHM_SPINTAYLOR ? xphm::xphm_st_edge(st, &state, powers, h, tp, tx)
+                                                         : xphm::xphm_edge(msa, mass, powers, h, tp, tx);
         for (int d = 0; d < t.n_detectors; d++) {
             const xphm::Complex rotation = xphm::phasor(-2.0 * M_PI * f * dt[d]);
             for (int k = 0; k < xphm::N_MODES; k++) {
+                float* out = ws.u + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e);
+                if (!below) {
+                    out[0] = out[1] = 0.0f;
+                    continue;
+                }
                 const double* w = t.weights + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e);
                 const xphm::Complex c = {f_plus[d] * tp[k].re + f_cross[d] * tx[k].re,
                                          f_plus[d] * tp[k].im + f_cross[d] * tx[k].im};
                 const xphm::Complex v = xphm::cmul(xphm::cmul(xphm::cmul(h[k], c), xphm::Complex{w[0] * inv_d, w[1] * inv_d}),
                                                    rotation);
-                float* out = ws.u + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e);
                 out[0] = (float)v.re;
                 out[1] = (float)v.im;
             }
@@ -186,7 +214,7 @@ GWSL_HD int mode_group(int k) {
     return k == 0 ? 0 : (k <= 2 ? 1 : k - 1);
 }
 
-// The harmonics of bin b of detector d: Re z_a, Im z_a (a = 0..3), H_0, then Re H_k, Im H_k (k = 1..3)
+// The harmonics of bin b of detector d: Re z_a, Im z_a (a = 0..3), G_0, then Re 2 G_k, Im 2 G_k (k = 1..3)
 GWSL_HD void precessing_bin(const PrecessingTables& t, const PrecessingWorkspace& ws, int d, int b, float* out) {
     const int E = t.n_edges, B = t.n_bins;
     const float inv_width = 1.0f / t.widths[b];
@@ -232,103 +260,150 @@ GWSL_HD void precessing_bin(const PrecessingTables& t, const PrecessingWorkspace
             if (dk == 0) {
                 out[8] += s[0];
             } else {
-                out[7 + 2 * dk] += s[0];
-                out[8 + 2 * dk] += s[1];
+                out[7 + 2 * dk] += 2.0f * s[0];
+                out[8 + 2 * dk] += 2.0f * s[1];
             }
         }
 }
 
 // ------------------------------------------------------------------------------------------- step 3: the sums
-// The sums of detector d: the harmonics over the bins (N_HARMONICS); with calibration then, for each node j, the
-// projections of z_a (8) and of the harmonics of H (7) on the spline, and for each pair of nodes j <= k those of H (7)
+// The sums of detector d (precessing_sums_size), through the moments of each interval of the spline
 GWSL_HD void precessing_sums(const PrecessingTables& t, const PrecessingWorkspace& ws, int d, float* out) {
-    const int n = t.n_nodes, size = precessing_sums_size(t);
-    for (int i = 0; i < size; i++) out[i] = 0.0f;
-    for (int b = 0; b < t.n_bins; b++) {
-        float* h = ws.bins + (size_t)b * N_HARMONICS;
-        precessing_bin(t, ws, d, b, h);
-        for (int c = 0; c < N_HARMONICS; c++) out[c] += h[c];
-        if (n == 0) continue;
-        const float* s = t.basis + ((size_t)d * t.n_bins + b) * n;
-        float* y = out + N_HARMONICS;
-        float* q = y + 15 * n;
-        for (int j = 0; j < n; j++) {
-            for (int c = 0; c < 8; c++) y[15 * j + c] += s[j] * h[c];
-            for (int c = 0; c < 7; c++) y[15 * j + 8 + c] += s[j] * h[8 + c];
+    const int B = t.n_bins, n = t.n_nodes, n_int = n - 1;
+    float* hb = ws.bins;
+    for (int b = 0; b < B; b++) precessing_bin(t, ws, d, b, hb + (size_t)b * N_HARMONICS);
+    if (n == 0) {
+        for (int c = 0; c < N_HARMONICS; c++) {
+            float s = 0.0f;
+            for (int b = 0; b < B; b++) s += hb[(size_t)b * N_HARMONICS + c];
+            out[c] = s;
         }
-        for (int j = 0, r = 0; j < n; j++)
-            for (int k = j; k < n; k++, r++) {
-                const float sjk = s[j] * s[k];
-                for (int c = 0; c < 7; c++) q[7 * r + c] += sjk * h[8 + c];
+        return;
+    }
+    // the moments of each interval: of the harmonics with each phi, and of the G_k with each product of two phi
+    const float* phi = t.phi + (size_t)d * B * N_PHI;
+    const float* range = t.range + (size_t)d * n;
+    float* mom = ws.moments;
+    for (int iv = 0; iv < n_int; iv++) {
+        const int b0 = (int)range[iv], b1 = (int)range[iv + 1];
+        float* m = mom + (size_t)iv * N_MOMENTS;
+        for (int r = 0; r < N_MOMENTS; r++) {
+            float s = 0.0f;
+            if (r < N_PHI * N_HARMONICS) {
+                const int f = r / N_HARMONICS, c = r % N_HARMONICS;
+                for (int b = b0; b < b1; b++) s += phi[b * N_PHI + f] * hb[(size_t)b * N_HARMONICS + c];
+            } else {
+                const int c = 8 + (r - N_PHI * N_HARMONICS) % 7;
+                int f = 0, rest = (r - N_PHI * N_HARMONICS) / 7;
+                while (rest >= N_PHI - f) rest -= N_PHI - f++;
+                const int f2 = f + rest;
+                for (int b = b0; b < b1; b++) s += phi[b * N_PHI + f] * phi[b * N_PHI + f2] * hb[(size_t)b * N_HARMONICS + c];
             }
+            m[r] = s;
+        }
+    }
+    // the sums from the moments: phi_0 + phi_1 = 1 gives the plain sums; K1 the projections on the nodes; KK those on
+    // the pairs of nodes
+    const int y = N_HARMONICS, tt = y + 8 * n, qq = tt + 7 * n, size = precessing_sums_size(t);
+    for (int i = 0; i < size; i++) {
+        float s = 0.0f;
+        if (i < y) {
+            for (int iv = 0; iv < n_int; iv++) s += mom[iv * N_MOMENTS + i] + mom[iv * N_MOMENTS + N_HARMONICS + i];
+        } else if (i < qq) {
+            const bool z = i < tt;
+            const int q = z ? i - y : i - tt, per = z ? 8 : 7, j = q / per, c = (z ? 0 : 8) + q % per;
+            for (int iv = 0; iv < n_int; iv++)
+                for (int f = 0; f < N_PHI; f++)
+                    s += t.k1[(iv * N_PHI + f) * n + j] * mom[iv * N_MOMENTS + f * N_HARMONICS + c];
+        } else {
+            const int q = (i - qq) / 7, c = (i - qq) % 7;
+            for (int iv = 0; iv < n_int; iv++)
+                for (int p = 0; p < N_PHI_PAIRS; p++)
+                    s += t.kk[(iv * N_PHI_PAIRS + p) * n_pairs(t) + q] * mom[iv * N_MOMENTS + N_PHI * N_HARMONICS + p * 7 + c];
+        }
+        out[i] = s;
     }
 }
 
 // --------------------------------------------------------------------------------------------- step 4: the phases
-// Re(sum_a z_a e_a) - (H_0 + 2 Re sum_k H_k e_k) / 2 at the phase with exp(i m phi) = e[m - 1]
+// Re(sum_a z_a e_a) - (G_0 + Re sum_k 2 G_k e_k) / 2 at the phase with exp(i m phi) = e[m - 1]
 GWSL_HD float phase_value(const float* h, const float* e) {
     float v = -0.5f * h[8];
     for (int a = 0; a < 4; a++) v += h[2 * a] * e[2 * a] - h[2 * a + 1] * e[2 * a + 1];
-    for (int k = 1; k < 4; k++) v -= h[7 + 2 * k] * e[2 * (k - 1)] - h[8 + 2 * k] * e[2 * (k - 1) + 1];
+    for (int k = 1; k < 4; k++) v -= 0.5f * (h[7 + 2 * k] * e[2 * (k - 1)] - h[8 + 2 * k] * e[2 * (k - 1) + 1]);
     return v;
 }
 
-// The calibration term of detector d at the phase e (gwsl.calibration.phase_terms), 0 where the expansion is not
-// valid
+// The calibration term of detector d at the phase e (gwsl.calibration.phase_terms), with the matrices packed as lower
+// triangles; 0 where the expansion is not valid
 GWSL_HD float calibration_term(const PrecessingTables& t, const float* sums, int d, const float* e) {
     const int n = t.n_nodes;
-    const float* y = sums + N_HARMONICS;
-    const float* q = y + 15 * n;
-    float z_re[MAX_NODES], z_im[MAX_NODES], hh[MAX_NODES], h[MAX_NODES * MAX_NODES];
+    const float* Y = sums + N_HARMONICS;
+    const float* T = Y + 8 * n;
+    const float* Q = T + 7 * n;
+    float z_re[MAX_NODES], z_im[MAX_NODES], hh[MAX_NODES], H[MAX_NODES * (MAX_NODES + 1) / 2];
     for (int j = 0; j < n; j++) {
-        const float* yj = y + 15 * j;
         float re = 0.0f, im = 0.0f;
         for (int a = 0; a < 4; a++) {
-            re += yj[2 * a] * e[2 * a] - yj[2 * a + 1] * e[2 * a + 1];
-            im += yj[2 * a] * e[2 * a + 1] + yj[2 * a + 1] * e[2 * a];
+            const float yr = Y[j * 8 + 2 * a], yi = Y[j * 8 + 2 * a + 1];
+            re += yr * e[2 * a] - yi * e[2 * a + 1];
+            im += yr * e[2 * a + 1] + yi * e[2 * a];
         }
         z_re[j] = re;
         z_im[j] = im;
-        float v = yj[8];
-        for (int k = 1; k < 4; k++) v += 2.0f * (yj[7 + 2 * k] * e[2 * (k - 1)] - yj[8 + 2 * k] * e[2 * (k - 1) + 1]);
+        float v = T[j * 7];
+        for (int k = 1; k < 4; k++) v += T[j * 7 + 2 * k - 1] * e[2 * (k - 1)] - T[j * 7 + 2 * k] * e[2 * (k - 1) + 1];
         hh[j] = v;
     }
-    for (int j = 0, r = 0; j < n; j++)
-        for (int k = j; k < n; k++, r++) {
-            const float* qr = q + 7 * r;
-            float v = qr[0];
-            for (int m = 1; m < 4; m++) v += 2.0f * (qr[2 * m - 1] * e[2 * (m - 1)] - qr[2 * m] * e[2 * (m - 1) + 1]);
-            h[j * n + k] = h[k * n + j] = v;
+    for (int j = 0, q = 0; j < n; j++)
+        for (int k = j; k < n; k++, q++) {
+            float v = Q[q * 7];
+            for (int m = 1; m < 4; m++) v += Q[q * 7 + 2 * m - 1] * e[2 * (m - 1)] - Q[q * 7 + 2 * m] * e[2 * (m - 1) + 1];
+            H[k * (k + 1) / 2 + j] = v;
         }
-    float out = 0.0f;
-    bool ok = true;
+    float term = 0.0f;
+    bool good = true;
     for (int block = 0; block < 2; block++) {
         const float* s2 = t.variances + (size_t)d * 2 * n + block * n;
-        float l[MAX_NODES * MAX_NODES], g[MAX_NODES], x[MAX_NODES];
-        for (int i = 0; i < n * n; i++) l[i] = h[i];
+        float L[MAX_NODES * (MAX_NODES + 1) / 2], x[MAX_NODES], shift[MAX_NODES];
+        for (int i = 0; i < n * (n + 1) / 2; i++) L[i] = H[i];
         for (int j = 0; j < n; j++) {
-            l[j * n + j] += 1.0f / s2[j];
-            g[j] = block == 0 ? z_re[j] - hh[j] : -z_im[j];
+            L[j * (j + 1) / 2 + j] += 1.0f / s2[j];
+            x[j] = block == 0 ? z_re[j] - hh[j] : -z_im[j];
         }
-        if (!cholesky(l, n)) return 0.0f;
+        bool positive = true;
+        for (int j = 0; j < n; j++) {
+            float s = L[j * (j + 1) / 2 + j];
+            for (int k = 0; k < j; k++) s -= L[j * (j + 1) / 2 + k] * L[j * (j + 1) / 2 + k];
+            positive = positive && s > 0.0f;
+            s = sqrtf(fmaxf(s, 1e-30f));
+            L[j * (j + 1) / 2 + j] = s;
+            const float is = 1.0f / s;
+            for (int r = j + 1; r < n; r++) {
+                float v = L[r * (r + 1) / 2 + j];
+                for (int k = 0; k < j; k++) v -= L[r * (r + 1) / 2 + k] * L[j * (j + 1) / 2 + k];
+                L[r * (r + 1) / 2 + j] = v * is;
+            }
+        }
+        good = good && positive;
         float quad = 0.0f, log_det = 0.0f, log_s2 = 0.0f;
-        for (int i = 0; i < n; i++) {           // x = L^-1 g
-            float v = g[i];
-            for (int k = 0; k < i; k++) v -= l[i * n + k] * x[k];
-            x[i] = v / l[i * n + i];
-            quad += x[i] * x[i];
-            log_det += logf(l[i * n + i]);
-            log_s2 += logf(s2[i]);
+        for (int r = 0; r < n; r++) {       // x = L^-1 g
+            float v = x[r];
+            for (int k = 0; k < r; k++) v -= L[r * (r + 1) / 2 + k] * x[k];
+            x[r] = v / L[r * (r + 1) / 2 + r];
+            quad += x[r] * x[r];
+            log_det += logf(L[r * (r + 1) / 2 + r]);
+            log_s2 += logf(s2[r]);
         }
-        out += 0.5f * quad - log_det - 0.5f * log_s2;
-        for (int i = n - 1; i >= 0; i--) {      // the shift L^-T x, against the bound of the expansion
-            float v = x[i];
-            for (int k = i + 1; k < n; k++) v -= l[k * n + i] * x[k];
-            x[i] = v / l[i * n + i];
-            ok = ok && fabsf(x[i]) / sqrtf(s2[i]) < t.calibration_shift_max;
+        term += 0.5f * quad - log_det - 0.5f * log_s2;
+        for (int r = n - 1; r >= 0; r--) {  // the shift L^-T x, against the bound of the expansion
+            float v = x[r];
+            for (int k = r + 1; k < n; k++) v -= L[k * (k + 1) / 2 + r] * shift[k];
+            shift[r] = v / L[r * (r + 1) / 2 + r];
+            if (!(fabsf(shift[r]) * (1.0f / sqrtf(s2[r])) < t.calibration_shift_max)) good = false;
         }
     }
-    return ok && out == out && fabsf(out) < INFINITY ? out : 0.0f;
+    return good && term == term && fabsf(term) < INFINITY ? term : 0.0f;
 }
 
 // The log likelihood of a point; -inf where it has no waveform
@@ -352,8 +427,10 @@ GWSL_HD float precessing_log_likelihood(const PrecessingTables& t, const Precess
         const float keep = top - t.prune;
         for (int i = 0; i < t.n_phase; i++) {
             if (!(ws.log_l[i] > keep)) continue;
+            float add = 0.0f;
             for (int d = 0; d < t.n_detectors; d++)
-                ws.log_l[i] += calibration_term(t, ws.sums + (size_t)d * size, d, t.phasors + 8 * i);
+                add += calibration_term(t, ws.sums + (size_t)d * size, d, t.phasors + 8 * i);
+            ws.log_l[i] += add;
         }
         top = -INFINITY;
         for (int i = 0; i < t.n_phase; i++) top = fmaxf(top, ws.log_l[i]);

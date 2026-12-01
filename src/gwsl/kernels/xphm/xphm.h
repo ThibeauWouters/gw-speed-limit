@@ -98,18 +98,23 @@ GWSL_HD double mode_sign(int k) {
     return k == 2 || k == 3 ? -1.0 : 1.0;
 }
 
-// The co-precessing modes h_k at the frequency f [Hz] (zero above the cut of the twist); and the Mf of the angles
+// The co-precessing modes h_k at the powers x of Mf, below the cut of the twist
+GWSL_HD void xphm_coprecessing_at(const XPHM& w, const Powers& x, Complex* h) {
+    modes_at(w.modes, x, h);
+    for (int k = 0; k < N_MODES; ++k) {
+        const double s = mode_sign(k) * w.amp0 / 2.0;
+        h[k] = {s * h[k].re, s * h[k].im};
+    }
+}
+
+// The co-precessing modes h_k at the frequency f [Hz] (zero above the cut of the twist)
 GWSL_HD void xphm_coprecessing(const XPHM& w, double f, Complex* h) {
     const double Mf = f * w.m_sec;
     if (!(Mf <= w.mf_cut)) {
         for (int k = 0; k < N_MODES; ++k) h[k] = {0.0, 0.0};
         return;
     }
-    modes_at(w.modes, powers_of(Mf), h);
-    for (int k = 0; k < N_MODES; ++k) {
-        const double s = mode_sign(k) * w.amp0 / 2.0;
-        h[k] = {s * h[k].re, s * h[k].im};
-    }
+    xphm_coprecessing_at(w, powers_of(Mf), h);
 }
 
 // The pieces at the frequency f [Hz]: h, t_plus, t_cross, each N_MODES values
@@ -118,8 +123,62 @@ GWSL_HD void xphm_pieces(const XPHM& w, double f, Complex* h, Complex* t_plus, C
     xphm_coprecessing(w, f, h);
     const double Mf = f * w.m_sec;
     Angles a;
-    for (int j = 0; j < 4; ++j) msa_angles(w.msa, Mf, j + 1, &a.alpha[j], &a.epsilon[j], &a.cos_beta[j]);
+    for (int j = 0; j < 4; ++j) {
+        double alpha;
+        msa_angles(w.msa, Mf, j + 1, &alpha, &a.epsilon[j], &a.cos_beta[j]);
+        a.exp_alpha[j] = phasor(alpha);
+    }
     twist_factors<T>(w.observer, a, t_plus, t_cross);
+}
+
+// ------------------------------------------------------------------------------------------------- along the edges
+// The likelihood evaluates the pieces at the same frequencies (the edges of its bins) for every source: the powers of
+// f that the modes need are made once for each edge, and those of Mf from them and the powers of the total mass of a
+// source, without a cube root or a logarithm for each edge.
+constexpr int EDGE_POWERS = 6;      // f, f^(1/3), f^(-1/3), log f, 1 / f, f^(-7/6)
+
+GWSL_HD void edge_powers(double f, double* p) {
+    const double t = cbrt(f);
+    p[0] = f;
+    p[1] = t;
+    p[2] = 1.0 / t;
+    p[3] = log(f);
+    p[4] = 1.0 / f;
+    p[5] = 1.0 / (f * sqrt(t));
+}
+
+struct MassPowers {
+    double m, third, inv_third, log, inv, m76;  // M, M^(1/3), M^(-1/3), log M, 1 / M, M^(-7/6) [s]
+};
+
+GWSL_HD MassPowers mass_powers(double m_sec) {
+    const double t = cbrt(m_sec);
+    return {m_sec, t, 1.0 / t, log(m_sec), 1.0 / m_sec, 1.0 / (m_sec * sqrt(t))};
+}
+
+// The powers of Mf at an edge, and (Mf)^(-1/3)
+GWSL_HD Powers edge_powers_of_mf(const MassPowers& m, const double* p, double* inv_third) {
+    *inv_third = p[2] * m.inv_third;
+    return {p[0] * m.m, p[1] * m.third, p[3] + m.log, p[4] * m.inv, p[5] * m.m76};
+}
+
+// The pieces at an edge with powers p of f; false (and nothing computed) above the cut of the twist, where the modes
+// are zero
+template <class T = double>
+GWSL_HD bool xphm_edge(const XPHM& w, const MassPowers& m, const double* p, Complex* h, Complex* t_plus,
+                       Complex* t_cross) {
+    double inv_third;
+    const Powers x = edge_powers_of_mf(m, p, &inv_third);
+    if (!(x.mf <= w.mf_cut)) return false;
+    xphm_coprecessing_at(w, x, h);
+    Angles a;
+    for (int j = 0; j < 4; ++j) {
+        double alpha;
+        msa_angles(w.msa, x.mf, j + 1, &alpha, &a.epsilon[j], &a.cos_beta[j]);
+        a.exp_alpha[j] = phasor(alpha);
+    }
+    twist_factors<T>(w.observer, a, t_plus, t_cross);
+    return true;
 }
 
 }  // namespace xphm

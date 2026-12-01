@@ -95,6 +95,7 @@ struct PrecessingDensity {
     const Chart& chart;
     PrecessingTables t;
     std::vector<float> phasors;
+    std::vector<double> powers;
     struct State {
         std::vector<float> floats;
         std::vector<double> doubles;
@@ -104,9 +105,12 @@ struct PrecessingDensity {
             ws = precessing_workspace(p.t, floats.data(), doubles.data(), xphm::MAX_CAPACITY);
         }
     };
-    PrecessingDensity(const Chart& c, const PrecessingTables& tables) : chart(c), t(tables), phasors(8 * t.n_phase) {
+    PrecessingDensity(const Chart& c, const PrecessingTables& tables)
+        : chart(c), t(tables), phasors(8 * t.n_phase), powers(xphm::EDGE_POWERS * t.n_edges) {
         precessing_phasors(t.n_phase, phasors.data());
+        precessing_powers(t, powers.data());
         t.phasors = phasors.data();
+        t.powers = powers.data();
     }
     float operator()(State& st, const float* u) const { return precessing_log_density(chart, t, u, st.ws); }
 };

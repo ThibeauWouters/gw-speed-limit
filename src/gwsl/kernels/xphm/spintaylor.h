@@ -1066,5 +1066,87 @@ GWSL_HD void spintaylor_angles(const SpinTaylorRow& row, const SpinTaylorHead& h
     *epsilon = -(gamma_F(h, n, mf + row.shift, ud) - h.F_ref) + row.eps0;
 }
 
+// ------------------------------------------------------------------------- the angles along increasing frequencies
+// The likelihood evaluates the angles at the edges of its bins in increasing order: a cursor keeps the node of the last
+// place of each side, so that the next is found by a step or two rather than a search, and l and G are evaluated
+// without the derivatives of l. The node is the one that node_index gives.
+struct NodeCursor {
+    int side[2];
+};
+
+GWSL_HD NodeCursor node_cursor(const Nodes& n) {
+    return {{n.count[0] - 1, 0}};
+}
+
+struct NodeValue {
+    double l[3], g, s;
+};
+
+GWSL_HD NodeValue node_value(const Nodes& n, double u, NodeCursor* cursor) {
+    const int side = u > n.u_ref ? 0 : 1;
+    const double* nu = n.u[side];
+    const int count = n.count[side];
+    int j = cursor->side[side];
+    if (j >= count) j = count - 1;
+    if (side == 0) {
+        while (j > 0 && nu[j] > u) --j;
+        while (j + 1 < count && nu[j + 1] <= u) ++j;
+    } else {
+        while (j + 1 < count && nu[j + 1] >= u) ++j;
+        while (j > 0 && nu[j] < u) --j;
+    }
+    cursor->side[side] = j;
+    const double* q = n.c[side] + (long)j * NODE;
+    const double th = (u - nu[j]) * q[0];
+    NodeValue r;
+    r.s = q[1];
+    for (int i = 0; i < 3; ++i) {
+        const double* a = q + 2 + 5 * i;
+        r.l[i] = a[0] + th * (a[1] + th * (a[2] + th * (a[3] + th * a[4])));
+    }
+    const double* a = q + 17;
+    r.g = a[0] + th * (a[1] + th * (a[2] + th * (a[3] + th * a[4])));
+    return r;
+}
+
+// The cursors of the angles of a mode with m': one for alpha and cos(beta), one for gamma (at mf + shift)
+struct AngleCursor {
+    NodeCursor angles, gamma;
+};
+
+// exp(i alpha), cos(beta) and epsilon at the angle frequency mf, with u = (pi mf)^(-1/3) and 1 / mf from the caller:
+// spintaylor_angles with exp(i alpha) from the direction of (l_x, l_y) (no arctangent) and the angle of l in gamma in
+// single precision
+GWSL_HD void spintaylor_rotation(const SpinTaylorRow& row, const SpinTaylorHead& h, const Nodes& n, double mf, double u,
+                                 double inv_mf, Complex alpha_offset, AngleCursor* cursor, Complex* exp_alpha,
+                                 double* cos_beta, double* epsilon) {
+    if (mf < h.f_trans) {
+        const NodeValue p = node_value(n, u, &cursor->angles);
+        const double r2 = p.l[0] * p.l[0] + p.l[1] * p.l[1];
+        if (r2 > 0.0) {
+            const double ir = 1.0 / sqrt(r2);
+            *exp_alpha = cmul(Complex{p.l[0] * ir, p.l[1] * ir}, alpha_offset);
+        } else {
+            *exp_alpha = alpha_offset;
+        }
+        *cos_beta = p.l[2];
+    } else {
+        *exp_alpha = phasor(alpha_mrd(h, inv_mf) + row.alpha_off);
+        *cos_beta = cos_beta_mrd(h, row.kappa, mf, inv_mf);
+    }
+    const double d = row.shift * inv_mf;
+    const double ud = d < 0.03 ? u * (1.0 - d * (1.0 / 3 - d * (2.0 / 9 - d * (14.0 / 81 - d * (35.0 / 243)))))
+                               : inv_cbrt(PI * (mf + row.shift));
+    double F;
+    if (mf + row.shift <= h.f_switch) {
+        const NodeValue p = node_value(n, ud, &cursor->gamma);
+        F = p.g - p.s * (double)atan2f((float)p.l[1], (float)p.l[0]);
+    } else {
+        const double i1 = PI * (ud * ud * ud);
+        F = h.F_switch - mrd_integral(h, i1 * i1);
+    }
+    *epsilon = -(F - h.F_ref) + row.eps0;
+}
+
 }  // namespace xphm
 }  // namespace gwsl

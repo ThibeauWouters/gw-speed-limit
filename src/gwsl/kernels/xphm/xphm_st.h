@@ -86,9 +86,48 @@ GWSL_HD void xphm_st_pieces(const XPHMST& w, double f, Complex* h, Complex* t_pl
     xphm_coprecessing(w.w, f, h);
     const double Mf = f * w.w.m_sec;
     Angles a;
-    for (int j = 0; j < 4; ++j)     // the angles of a mode with m' are those of the orbital frequency 2 Mf / m'
-        spintaylor_angles(w.row, w.head, w.nodes, Mf * (2.0 / (j + 1)), &a.alpha[j], &a.cos_beta[j], &a.epsilon[j]);
+    for (int j = 0; j < 4; ++j) {   // the angles of a mode with m' are those of the orbital frequency 2 Mf / m'
+        double alpha;
+        spintaylor_angles(w.row, w.head, w.nodes, Mf * (2.0 / (j + 1)), &alpha, &a.cos_beta[j], &a.epsilon[j]);
+        a.exp_alpha[j] = phasor(alpha);
+    }
     twist_factors<T>(w.w.observer, a, t_plus, t_cross);
+}
+
+// The state of a source along the edges of the likelihood (xphm_edge): the cursors of the nodes of each m'
+struct EdgeState {
+    MassPowers mass;
+    Complex alpha_offset;
+    AngleCursor cursor[4];
+};
+
+GWSL_HD EdgeState xphm_st_edges(const XPHMST& w) {
+    EdgeState s;
+    s.mass = mass_powers(w.w.m_sec);
+    s.alpha_offset = phasor(w.row.alpha_off);
+    for (int j = 0; j < 4; ++j) s.cursor[j] = {node_cursor(w.nodes), node_cursor(w.nodes)};
+    return s;
+}
+
+// The pieces at the next edge, with powers p of f (see xphm_edge)
+template <class T = double>
+GWSL_HD bool xphm_st_edge(const XPHMST& w, EdgeState* s, const double* p, Complex* h, Complex* t_plus,
+                          Complex* t_cross) {
+    if (w.msa) return xphm_edge<T>(w.w, s->mass, p, h, t_plus, t_cross);
+    double inv_third;
+    const Powers x = edge_powers_of_mf(s->mass, p, &inv_third);
+    if (!(x.mf <= w.w.mf_cut)) return false;
+    xphm_coprecessing_at(w.w, x, h);
+    // (2 pi / m')^(-1/3): u at the angle frequency 2 Mf / m' from (Mf)^(-1/3)
+    constexpr double scale[4] = {0.5419260701392891, 0.6827840632552957, 0.781592641796772, 0.8602540138280996};
+    Angles a;
+    for (int j = 0; j < 4; ++j) {
+        const double mp = j + 1;
+        spintaylor_rotation(w.row, w.head, w.nodes, x.mf * (2.0 / mp), scale[j] * inv_third, x.inv * (0.5 * mp),
+                            s->alpha_offset, &s->cursor[j], &a.exp_alpha[j], &a.cos_beta[j], &a.epsilon[j]);
+    }
+    twist_factors<T>(w.w.observer, a, t_plus, t_cross);
+    return true;
 }
 
 }  // namespace xphm
