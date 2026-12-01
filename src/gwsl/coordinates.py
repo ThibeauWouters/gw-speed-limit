@@ -72,25 +72,49 @@ def linear_free_shift(f_centres, weights, f_edges, phase, waveform, f_ref):
         waveform: the name of the model in ``gwsl.waveforms.AMPLITUDE_PHASE``.
         f_ref: the reference frequency [Hz].
     """
-    model = AMPLITUDE_PHASE[waveform]
     w = (np.asarray(weights) / np.sum(weights)).astype(np.float32)
     x = np.asarray(f_centres, np.float32)
     x_c = x - np.sum(w * x)
     norm = np.float32(np.sum(w * x_c ** 2))
-    f_e, phase = np.asarray(f_edges, np.float32), np.asarray(phase, np.float32)
+    # the slope is sum_b w_b x_b d_b / norm / (2 pi), with the products and the factor in single precision, as XLA
+    # folds them when they are constants (1 / norm times 1 / (2 pi)), which keeps the shift bit for bit that of a
+    # function compiled for each fiducial
+    factor = (np.float32(1) / norm) * (np.float32(1) / np.float32(2 * np.pi))
+    return LinearFreeShift(w * x_c, factor, np.asarray(f_edges, np.float32), np.asarray(phase, np.float32), waveform,
+                           f_ref)
 
-    def shift(p):
+
+class LinearFreeShift:
+    """The linear-free time shift of a fiducial (see ``linear_free_shift``), as a function of the intrinsic
+    parameters. It is a pytree whose leaves are the tables of the fiducial, so that a compiled function that takes it
+    as an argument serves every fiducial with the same number of bins, waveform and f_ref.
+
+    Args:
+        weights: the weight of each bin in the slope, w_b (f_b - mean f), in single precision.
+        factor: 1 / (2 pi sum_b w_b (f_b - mean f)^2), in single precision.
+        f_edges, phase: the edges of the bins [Hz] and the phase of the fiducial there, in single precision.
+        waveform, f_ref: as for ``linear_free_shift``.
+    """
+
+    def __init__(self, weights, factor, f_edges, phase, waveform, f_ref):
+        self.weights, self.factor, self.f_edges, self.phase = weights, factor, f_edges, phase
+        self.waveform, self.f_ref = waveform, f_ref
+
+    def __call__(self, p):
+        model = AMPLITUDE_PHASE[self.waveform]
         dtype = jnp.result_type(*p.values())
         with jax.enable_x64(False), warnings.catch_warnings():
             warnings.filterwarnings("ignore", "Explicitly requested dtype float64")
-            _, psi = model(f_e, {k: jnp.asarray(v, jnp.float32) for k, v in p.items()}, f_ref)
-            d = psi - phase
+            _, psi = model(self.f_edges, {k: jnp.asarray(v, jnp.float32) for k, v in p.items()}, self.f_ref)
+            d = psi - self.phase
             d = 0.5 * (d[1:] + d[:-1])
-            b = jnp.sum(w * x_c * d) / norm
-            out = jnp.clip(b / (2 * np.pi), -SHIFT_MAX, SHIFT_MAX)
+            out = jnp.clip(jnp.sum(self.weights * d) * self.factor, -SHIFT_MAX, SHIFT_MAX)
         return out.astype(dtype)
 
-    return shift
+
+jax.tree_util.register_pytree_node(
+    LinearFreeShift, lambda s: ((s.weights, s.factor, s.f_edges, s.phase), (s.waveform, s.f_ref)),
+    lambda aux, leaves: LinearFreeShift(*leaves, *aux))
 
 
 def _antenna(tensor, n, psi):
@@ -197,6 +221,11 @@ class SamplingCoordinates:
         if not isinstance(prior, (Prior, TidalPrior)):
             raise NotImplementedError(f"no sampling coordinates for {type(prior).__name__}")
         self.prior, self.weights, self.gmst, self.shift = prior, weights, gmst, shift
+        self._layout()
+
+    def _layout(self):
+        """What follows from the kind of prior: the coordinates and how they map to those of the prior."""
+        prior = self.prior
         self.tidal = isinstance(prior, TidalPrior)
         self.precessing = isinstance(prior, PrecessingPrior)
         self.time = "t_c" if self.tidal else "t_det"
@@ -346,5 +375,23 @@ class SamplingCoordinates:
     def sample(self, rng, n):
         """Draw n points from the prior, in the sampling coordinates."""
         b = self.prior.sample(rng, n)
-        c = jax.jit(jax.vmap(self.from_prior))({k: jnp.asarray(v) for k, v in b.items()})
+        c = _from_prior_many(self, {k: jnp.asarray(v) for k, v in b.items()})
         return {k: np.asarray(v) for k, v in c.items()}
+
+
+# The sampling coordinates are a pytree of the prior, the weights of the detectors, the sidereal time and the shift, so
+# that their maps compile once for all the stages and events of the same kind (see ``gwsl.prior``).
+def _unflatten(_, leaves):
+    out = object.__new__(SamplingCoordinates)
+    out.prior, out.weights, out.gmst, out.shift = leaves
+    out._layout()
+    return out
+
+
+jax.tree_util.register_pytree_node(SamplingCoordinates, lambda c: ((c.prior, c.weights, c.gmst, c.shift), None),
+                                   _unflatten)
+
+
+@jax.jit
+def _from_prior_many(coordinates, b):
+    return jax.vmap(coordinates.from_prior)(b)

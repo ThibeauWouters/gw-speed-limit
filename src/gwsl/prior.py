@@ -14,7 +14,8 @@ deformabilities of the two stars are sampled in addition. Where the dataset does
 the prior is the one published with the LVK analysis (``PUBLISHED``).
 """
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from functools import lru_cache
 
 import jax
 import jax.numpy as jnp
@@ -86,6 +87,18 @@ def lvk_bounds(priors, trigger_time):
                   t_c=(time["minimum"] - trigger_time, time["maximum"] - trigger_time))
 
 
+@lru_cache
+def _sky_frame(detectors):
+    """The first detector, and the basis of the sky coordinates about the line from the second detector to the first
+    (see ``Prior``)."""
+    first = detector(detectors[0])
+    baseline = first.vertex - detector(detectors[1]).vertex
+    e_z = baseline / np.linalg.norm(baseline)
+    e_x = np.cross([0.0, 0.0, 1.0], e_z)
+    e_x /= np.linalg.norm(e_x)
+    return first, np.stack([e_x, np.cross(e_z, e_x), e_z], axis=1)
+
+
 class Prior:
     """The prior of an event in the sampled coordinates, and the map from them to the physical parameters.
 
@@ -100,13 +113,8 @@ class Prior:
     """
 
     def __init__(self, bounds, detectors, gmst):
-        self.bounds, self.gmst = bounds, gmst
-        self.first = detector(detectors[0])
-        baseline = self.first.vertex - detector(detectors[1]).vertex
-        e_z = baseline / np.linalg.norm(baseline)
-        e_x = np.cross([0.0, 0.0, 1.0], e_z)
-        e_x /= np.linalg.norm(e_x)
-        self.basis = np.stack([e_x, np.cross(e_z, e_x), e_z], axis=1)
+        self.bounds, self.gmst, self.detectors = bounds, gmst, tuple(detectors)
+        self.first, self.basis = _sky_frame(self.detectors)
         delay = np.linalg.norm(self.first.vertex) / 299792458.0
         self.box = {"M_c": bounds.M_c, "q": (bounds.q_min, 1.0), "chi_1": (-bounds.a_max, bounds.a_max),
                     "chi_2": (-bounds.a_max, bounds.a_max), "d_L": bounds.d_L, "iota": (0.0, np.pi),
@@ -123,7 +131,6 @@ class Prior:
         m_1, m_2 = component_masses(bounds.M_c[1], bounds.q_min)[0], component_masses(bounds.M_c[0], bounds.q_min)[1]
         if m_2 < 1 or m_1 > 1000:
             raise NotImplementedError("the constraint 1 <= m_2 <= m_1 <= 1000 cuts into the prior of this event")
-        self._log_prior_many = jax.jit(jax.vmap(self.log_prior))
         self.sampled, self.periodic = SAMPLED, PERIODIC
 
     def sky(self, zenith, azimuth):
@@ -176,7 +183,7 @@ class Prior:
             c["azimuth"], c["psi"] = 2 * np.pi * u["azimuth"], np.pi * u["psi"]
             lo, hi = self.box["t_det"]
             c["t_det"] = lo + u["t_det"] * (hi - lo)
-            ok = np.isfinite(np.asarray(self._log_prior_many({k: jnp.asarray(v) for k, v in c.items()})))
+            ok = np.isfinite(np.asarray(_log_prior_many(self, {k: jnp.asarray(v) for k, v in c.items()})))
             for k in SAMPLED:
                 out[k].extend(c[k][ok])
         return {k: np.array(v[:n]) for k, v in out.items()}
@@ -347,7 +354,58 @@ class PrecessingPrior(Prior):
             c["psi"] = np.pi * u["psi"]
             lo, hi = self.box["t_det"]
             c["t_det"] = lo + u["t_det"] * (hi - lo)
-            ok = np.isfinite(np.asarray(self._log_prior_many({k: jnp.asarray(v) for k, v in c.items()})))
+            ok = np.isfinite(np.asarray(_log_prior_many(self, {k: jnp.asarray(v) for k, v in c.items()})))
             for k in self.sampled:
                 out[k].extend(c[k][ok])
         return {k: np.array(v[:n]) for k, v in out.items()}
+
+
+# The priors are pytrees whose leaves are the numbers of an event (the ranges, the sidereal time, the normalisations),
+# and whose structure is what fixes the code (the class, the detectors, the sampled coordinates). A compiled function
+# that takes a prior as an argument is then compiled once for all the events of the same kind, rather than once for
+# each prior, as it would be if the numbers were constants of the function.
+
+def _pytree(cls, numbers, layout):
+    """Register a class of prior as a pytree, with the attributes ``numbers`` as its leaves and ``layout`` as its
+    static structure; the first detector and the basis of the sky follow from the detectors."""
+
+    def flatten(p):
+        aux = tuple(_frozen(getattr(p, k)) for k in layout)
+        return [getattr(p, k) for k in numbers], aux
+
+    def unflatten(aux, leaves):
+        p = object.__new__(cls)
+        for k, v in zip(layout, aux, strict=True):
+            setattr(p, k, _thawed(v))
+        for k, v in zip(numbers, leaves, strict=True):
+            setattr(p, k, v)
+        if "detectors" in layout:
+            p.first, p.basis = _sky_frame(p.detectors)
+        return p
+
+    jax.tree_util.register_pytree_node(cls, flatten, unflatten)
+
+
+def _frozen(x):
+    if isinstance(x, dict):
+        return ("dict", tuple(x.items()))
+    return ("list", tuple(x)) if isinstance(x, list) else ("value", x)
+
+
+def _thawed(x):
+    kind, v = x
+    return dict(v) if kind == "dict" else list(v) if kind == "list" else v
+
+
+jax.tree_util.register_pytree_node(Bounds, lambda b: ([getattr(b, f.name) for f in fields(b)], None),
+                                   lambda _, leaves: Bounds(*leaves))
+_NORMS = ["log_norm_q", "log_norm_M_c", "log_norm_d_L", "log_norm_t"]
+_pytree(Prior, ["bounds", "gmst", "box", *_NORMS], ["detectors", "sampled", "periodic"])
+_pytree(PrecessingPrior, ["bounds", "gmst", "box", *_NORMS], ["detectors", "sampled", "periodic"])
+_pytree(TidalPrior, ["bounds", "lambda_max", "ra", "dec", "box", "log_norm"], ["sampled", "periodic"])
+
+
+@jax.jit
+def _log_prior_many(prior, c):
+    """The log prior density of a batch of points, compiled once for all the priors of the same kind."""
+    return jax.vmap(prior.log_prior)(c)
