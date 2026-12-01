@@ -22,7 +22,8 @@ The computation of a point is split into four steps, each a loop over independen
 edges of the bins, the bins of each detector, the sums over the bins that the marginalisation over the calibration
 needs, and the marginalisation itself. On the CPU (`cpu.cc`), the points are spread over threads, each of which runs
 the steps in turn. On the GPU (`gpu/aligned.cu`), each point has a warp of 32 threads, which share the items of each
-step. The two use the same source for every step, such that the CPU and the GPU compute the same thing.
+step. Both run the steps of `likelihood/aligned.h`, such that the CPU and the GPU compute the same thing. (The
+density of the samplers of the twelfth rung has a form of its own on each device, see rung 12.)
 
 ## Check
 

@@ -3,7 +3,7 @@
 # src/gwsl/kernels/__init__.py; scripts/build_kernels.sh builds them into a folder of its own.
 #
 #   GWSL_NATIVE    ON (default): the CPU library for the CPU of this machine (-march=native); OFF for a library that
-#                  runs on any x86-64 (or ARM) CPU, a little slower
+#                  runs on any CPU of its architecture, possibly slower
 #   GWSL_CUDA      AUTO (default): the GPU library if nvcc is found; ON: required; OFF: not built
 #
 # The architectures of the GPU library are those of CMAKE_CUDA_ARCHITECTURES or of the environment variable CUDAARCHS,
