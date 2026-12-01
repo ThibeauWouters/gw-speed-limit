@@ -9,6 +9,7 @@
 
 #include "bindings.h"
 #include "density.h"
+#include "latent.h"
 #include "stage.h"
 
 namespace gwsl {
@@ -312,6 +313,74 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
     return ffi::Error::Success();
 }
 
+
+// One stage of the sampler of gwsl.latent (latent.h): the bookkeeping and the proposals on the host, and the
+// candidates of each move, for all walkers at once, on the GPU (a warp each)
+static ffi::Error latent_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats u0, Floats l0,
+                                    Floats log_x0, ffi::Buffer<ffi::U32> seed_words, Floats chart, Floats mirrors,
+                                    Floats edges, Floats widths, Floats bins, Floats detectors, Floats basis,
+                                    Floats variances, Floats qnm_ringdown, Floats qnm_damping, float f_ref, float df,
+                                    float gmst, float inv_scale, float shift_max, float calibration_shift_max,
+                                    int32_t waveform, int32_t n_delete, int32_t n_candidates, int32_t n_modes,
+                                    int32_t n_blocks, int32_t max_iter, int32_t mode_mask, int32_t adapt, float width,
+                                    float rscale, float dlogz, float initial_blocks, float min_blocks, float target,
+                                    float smooth, float factor, std::string_view head, std::string_view block,
+                                    ffi::ResultBuffer<ffi::S32> iterations, ffi::ResultBuffer<ffi::F32> live_u,
+                                    ffi::ResultBuffer<ffi::F32> live_l, ffi::ResultBuffer<ffi::F32> dead_u,
+                                    ffi::ResultBuffer<ffi::F32> dead_l) {
+    Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
+                      inv_scale, shift_max, calibration_shift_max, waveform);
+    ffi::Error error = device_tables(stream, scratch, t);
+    if (error.failure()) return error;
+    const int N = (int)u0.dimensions()[0], d = (int)u0.dimensions()[1], K = n_delete, S = n_candidates;
+    std::vector<float> chart_host(CHART_SIZE), u(N * d), l(N), lx0(1), planes_f(mirrors.element_count());
+    uint32_t words[2];
+    cudaMemcpyAsync(chart_host.data(), chart.typed_data(), sizeof(float) * CHART_SIZE, cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(u.data(), u0.typed_data(), sizeof(float) * N * d, cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(l.data(), l0.typed_data(), sizeof(float) * N, cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(lx0.data(), log_x0.typed_data(), sizeof(float), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(words, seed_words.typed_data(), sizeof(words), cudaMemcpyDeviceToHost, stream);
+    if (!planes_f.empty())
+        cudaMemcpyAsync(planes_f.data(), mirrors.typed_data(), sizeof(float) * planes_f.size(), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    Chart c = chart_from(chart_host.data());
+    if (d != c.n_dimensions) return ffi::Error::InvalidArgument("bad sizes");
+    const uint64_t seed = ((uint64_t)words[0] << 32) | words[1];
+    LatentSettings s{N, n_delete, n_candidates, n_modes, max_iter, std::string(head), std::string(block), n_blocks,
+                     width, rscale, dlogz, (uint32_t)mode_mask, adapt != 0, initial_blocks, min_blocks, target, smooth,
+                     factor};
+    std::vector<double> planes(planes_f.begin(), planes_f.end());
+    auto take = [&](size_t n) { return scratch.Allocate(sizeof(float) * n, sizeof(float)); };
+    auto points = take((size_t)K * S * d), values = take((size_t)K * S), memory = take((size_t)K * S * workspace_size(t));
+    if (!points || !values || !memory) return ffi::Error::Internal("could not allocate the stage's memory");
+    auto evaluate = [&](const float* candidates, int K_, int S_, char* valid, float* out, int n, float, bool) {
+        // all candidates of the first n of each walker; those not valid are set to -inf after
+        const int rows = K_ * S_;
+        cudaMemcpyAsync(*points, candidates, sizeof(float) * rows * d, cudaMemcpyHostToDevice, stream);
+        density_kernel<<<(rows + WARPS - 1) / WARPS, 32 * WARPS, 0, stream>>>(
+            c, t, static_cast<float*>(*points), rows, d, static_cast<float*>(*memory), static_cast<float*>(*values));
+        cudaMemcpyAsync(out, *values, sizeof(float) * rows, cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        for (int i = 0; i < rows; i++)
+            if (i % S_ >= n || !valid[i]) {
+                out[i] = -INFINITY;
+                valid[i] = 0;
+            }
+    };
+    std::vector<float> dead_u_host((size_t)max_iter * K * d), dead_l_host((size_t)max_iter * K), lu(N * d), ll(N);
+    int n_it = latent_stage(s, c, planes, d, seed, lx0[0], u.data(), l.data(), dead_u_host.data(), dead_l_host.data(),
+                            lu.data(), ll.data(), evaluate);
+    cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+    cudaMemcpyAsync(iterations->typed_data(), &n_it, sizeof(int), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(live_u->typed_data(), lu.data(), sizeof(float) * N * d, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(live_l->typed_data(), ll.data(), sizeof(float) * N, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(dead_u->typed_data(), dead_u_host.data(), sizeof(float) * dead_u_host.size(), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(dead_l->typed_data(), dead_l_host.data(), sizeof(float) * dead_l_host.size(), cudaMemcpyHostToDevice, stream);
+    cudaStreamSynchronize(stream);
+    return ffi::Error::Success();
+}
+
 }  // namespace gwsl
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_likelihood_cuda, gwsl::likelihood_cuda,
@@ -374,4 +443,52 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_density_cuda, gwsl::density_cuda,
                                   .Attr<float>("shift_max")
                                   .Attr<float>("calibration_shift_max")
                                   .Attr<int32_t>("waveform")
+                                  .Ret<gwsl::Floats>());
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_latent_stage_cuda, gwsl::latent_stage_cuda,
+                              xla::ffi::Ffi::Bind()
+                                  .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
+                                  .Ctx<xla::ffi::ScratchAllocator>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<xla::ffi::Buffer<xla::ffi::U32>>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Arg<gwsl::Floats>()
+                                  .Attr<float>("f_ref")
+                                  .Attr<float>("df")
+                                  .Attr<float>("gmst")
+                                  .Attr<float>("inv_scale")
+                                  .Attr<float>("shift_max")
+                                  .Attr<float>("calibration_shift_max")
+                                  .Attr<int32_t>("waveform")
+                                  .Attr<int32_t>("n_delete")
+                                  .Attr<int32_t>("n_candidates")
+                                  .Attr<int32_t>("n_modes")
+                                  .Attr<int32_t>("n_blocks")
+                                  .Attr<int32_t>("max_iter")
+                                  .Attr<int32_t>("mode_mask")
+                                  .Attr<int32_t>("adapt")
+                                  .Attr<float>("width")
+                                  .Attr<float>("rscale")
+                                  .Attr<float>("dlogz")
+                                  .Attr<float>("initial_blocks")
+                                  .Attr<float>("min_blocks")
+                                  .Attr<float>("target")
+                                  .Attr<float>("smooth")
+                                  .Attr<float>("factor")
+                                  .Attr<std::string_view>("head")
+                                  .Attr<std::string_view>("block")
+                                  .Ret<xla::ffi::Buffer<xla::ffi::S32>>()
+                                  .Ret<gwsl::Floats>()
+                                  .Ret<gwsl::Floats>()
+                                  .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>());
