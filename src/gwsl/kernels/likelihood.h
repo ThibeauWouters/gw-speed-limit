@@ -13,6 +13,11 @@
 // gwsl.relbin.float32_binned_likelihood, gwsl.coordinates.linear_free_shift and gwsl.calibration.marginal.
 #pragma once
 
+#include <cmath>
+#include <cstring>
+#include <utility>
+#include <vector>
+
 #include "nrtidal.h"
 
 namespace gwsl {
@@ -99,13 +104,15 @@ struct Waveform {
     bool tidal;
 };
 
+// PARTS: the parts of the set-up to compute (phenomd.h)
+template <int PARTS = BOTH_PARTS>
 GWSL_HD Waveform setup_waveform(const Tables& t, const float* p) {
     Waveform w;
     w.tidal = t.waveform == IMRPHENOMD_NRTIDALV2;
     if (w.tidal)
-        w.model = nrtidal_setup(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_1], p[LAMBDA_2], t.f_ref, t.df, t.qnm);
+        w.model = nrtidal_setup<PARTS>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_1], p[LAMBDA_2], t.f_ref, t.df, t.qnm);
     else
-        w.model.bbh = phenomd_setup(p[M_C], p[Q], p[CHI_1], p[CHI_2], t.f_ref, t.df, t.qnm);
+        w.model.bbh = phenomd_setup<PARTS>(p[M_C], p[Q], p[CHI_1], p[CHI_2], t.f_ref, t.df, t.qnm);
     return w;
 }
 
@@ -164,13 +171,21 @@ GWSL_HD float linear_free_shift(const Tables& t, float sum) {
     return fminf(fmaxf(s, -t.shift_max), t.shift_max);
 }
 
-GWSL_HD Extrinsic extrinsic(const Tables& t, const float* p, float shift) {
+// The extrinsic values without the responses, and the sidereal time of the responses (extrinsic)
+GWSL_HD Extrinsic extrinsic_scalars(const float* p, float shift) {
     Extrinsic x;
     x.t_c = p[T_C] + shift;
     x.cos_iota = cosf(p[IOTA]);
     x.plus = 0.5f * (1.0f + x.cos_iota * x.cos_iota);
     x.inv_distance = 1.0f / p[D_L];
-    float gmst = t.gmst + OMEGA_EARTH * x.t_c;
+    return x;
+}
+
+GWSL_HD float response_gmst(const Tables& t, const Extrinsic& x) { return t.gmst + OMEGA_EARTH * x.t_c; }
+
+GWSL_HD Extrinsic extrinsic(const Tables& t, const float* p, float shift) {
+    Extrinsic x = extrinsic_scalars(p, shift);
+    float gmst = response_gmst(t, x);
     for (int d = 0; d < t.n_detectors; d++) x.response[d] = response(t, d, p[RA], p[DEC], p[PSI], gmst);
     return x;
 }
@@ -466,6 +481,19 @@ GWSL_HD void sin_cos(float x, float* s, float* c) {
     *c = ((q + 1) & 2) ? -cc : cc;
 }
 
+// The contributions of a bin to <d | h> (Re, Im) and to <h | h>, from its summary data y (7 values), its 1 / width, the
+// ratio to the fiducial at its edges (lower, upper) with their phasors, and the detector's factor f and |f|^2
+GWSL_HD void bin_terms(const float* y, float inv_width, float lower_re, float lower_im, float upper_re, float upper_im,
+                       float f_re, float f_im, float f2, float* out) {
+    const float r0r = 0.5f * (upper_re + lower_re), r0i = 0.5f * (upper_im + lower_im);
+    const float r1r = (upper_re - lower_re) * inv_width, r1i = (upper_im - lower_im) * inv_width;
+    const float s_re = r0r * y[0] - r0i * y[1] + r1r * y[2] - r1i * y[3];
+    const float s_im = r0r * y[1] + r0i * y[0] + r1r * y[3] + r1i * y[2];
+    out[0] = f_re * s_re - f_im * s_im;
+    out[1] = f_re * s_im + f_im * s_re;
+    out[2] = f2 * (y[4] * (r0r * r0r + r0i * r0i) + 2.0f * y[5] * (r0r * r1r + r0i * r1i) + y[6] * (r1r * r1r + r1i * r1i));
+}
+
 // The bins of every detector (step 2) in the form for one thread: the phasor of each edge once for each detector, in
 // a loop that vectorises, then the bins. scratch holds 2 n_edges floats.
 inline void bins_by_detector(const Tables& t, const Extrinsic& x, const float* edges, float* scratch, float* out) {
@@ -487,18 +515,9 @@ inline void bins_by_detector(const Tables& t, const Extrinsic& x, const float* e
         const float* y = t.bins + 7 * d * stride;
         float* o = out + 3 * d * stride;
 #pragma omp simd
-        for (int b = 0; b < nb; b++) {
-            const float iw = t.powers[N_POWERS * b + POW_INV_WIDTH];
-            const float r0r = 0.5f * (re[b + 1] + re[b]), r0i = 0.5f * (im[b + 1] + im[b]);
-            const float r1r = (re[b + 1] - re[b]) * iw, r1i = (im[b + 1] - im[b]) * iw;
-            const float* yb = y + 7 * b;
-            const float s_re = r0r * yb[0] - r0i * yb[1] + r1r * yb[2] - r1i * yb[3];
-            const float s_im = r0r * yb[1] + r0i * yb[0] + r1r * yb[3] + r1i * yb[2];
-            o[3 * b] = f_re * s_re - f_im * s_im;
-            o[3 * b + 1] = f_re * s_im + f_im * s_re;
-            o[3 * b + 2] = f2 * (yb[4] * (r0r * r0r + r0i * r0i) + 2.0f * yb[5] * (r0r * r1r + r0i * r1i)
-                                 + yb[6] * (r1r * r1r + r1i * r1i));
-        }
+        for (int b = 0; b < nb; b++)
+            bin_terms(y + 7 * b, t.powers[N_POWERS * b + POW_INV_WIDTH], re[b], im[b], re[b + 1], im[b + 1], f_re, f_im,
+                      f2, o + 3 * b);
     }
 }
 
@@ -767,6 +786,292 @@ GWSL_HD float block_worst(const Tables& t, int blk, const float* xg, const float
     for (int k = 0; k < N; k++)
         worst = fmaxf(worst, fabsf(xg[k] + xv[k] * y0 + xw[k] * y1) * t.inverse_sigmas[blk * N + k]);
     return worst;
+}
+
+}  // namespace gwsl
+
+namespace gwsl {
+
+// ------------------------------------------------------------------------------ the calibration in a local basis
+// The spline basis S of the calibration (gwsl.calibration.spline_basis: bilby's not-a-knot cubic spline through the
+// values at n nodes equally spaced in log f) is S = B A^-1, where B are the n cubic B-splines on the knots at the nodes
+// without the second and the second-to-last (four times at each end), and A is B at the nodes. In the coefficients
+// c = A^-1 x of the B-splines, four functions do not vanish in a bin, so the sums over the bins of a detector are a band
+// of width 3, and so is each block of the marginal (marginalise_nodes) in these coordinates:
+//     D = B^T H B + A^T Sigma^-1 A = A^T M A,
+// with A a band of width 2 and the right-hand sides mapped by A^T. Then g^T M^-1 g = g_B^T D^-1 g_B, ln det M =
+// ln det D - 2 ln |det A|, and the shift of the node values, whose size the validity bound checks, is x = A D^-1 g_B.
+constexpr int BAND = 4;             // the B-splines that do not vanish at a frequency
+constexpr int LOCAL_SUMS = 8;       // the sums of a B-spline j: B^T z (Re, Im), B^T h, (unused), (B^T H B)_(j, j .. j + 3)
+
+struct LocalCalibration {
+    std::vector<int> first;         // (n_detectors, n_bins): the first B-spline that does not vanish in the bin
+    std::vector<float> weights;     // (n_detectors, n_bins, BAND): the B-splines first .. first + 3 at the bin
+    float precision[MAX_DETECTORS][2][MAX_NODES][BAND];   // A^T Sigma^-1 A of each block: (j, j + k), k = 0 .. 3
+    float node_map[MAX_DETECTORS][2][MAX_NODES][5];       // A_(k, k - 2 .. k + 2) / sigma_k
+    float log_variance_sum;         // ln det Sigma - 2 n_blocks ln |det A|
+};
+
+// The cubic B-splines at x that do not vanish there (the last interval includes its end; x outside the knots
+// extrapolates the end intervals, as the spline does); returns the first of them
+inline int bsplines_at(const double* knots, int n, double x, double* out) {
+    int mu = 3;
+    while (mu < n - 1 && x >= knots[mu + 1]) mu++;
+    out[0] = 1.0;
+    for (int d = 1; d <= 3; d++) {                 // de Boor's recursion
+        double saved = 0.0;
+        for (int r = 0; r < d; r++) {
+            double right = knots[mu + r + 1] - x, left = x - knots[mu + 1 + r - d], q = out[r] / (right + left);
+            out[r] = saved + right * q;
+            saved = left * q;
+        }
+        out[d] = saved;
+    }
+    return mu - 3;
+}
+
+// The tables of the local basis from those of the likelihood (on the host, after finish_tables); false if the basis
+// of the tables is not such a spline (then the node basis is used)
+inline bool local_calibration(const Tables& t, LocalCalibration& out) {
+    const int n = t.n_nodes, nb = t.n_active - 1;
+    if (n < 5 || n > MAX_NODES) return false;
+    double knots[MAX_NODES + 4], A[MAX_NODES][MAX_NODES] = {}, values[BAND];
+    for (int i = 0; i < 4; i++) {
+        knots[i] = 0.0;
+        knots[n + i] = (double)(n - 1);
+    }
+    for (int i = 4; i < n; i++) knots[i] = (double)(i - 2);
+    for (int k = 0; k < n; k++) {                  // the nodes are at 0 .. n - 1 in these units
+        int j0 = bsplines_at(knots, n, (double)k, values);
+        for (int i = 0; i < BAND; i++) A[k][j0 + i] = values[i];
+        for (int j = 0; j < n; j++)
+            if ((j < k - 2 || j > k + 2) && A[k][j] != 0.0) return false;
+    }
+    out.first.assign((size_t)t.n_detectors * t.n_bins, 0);
+    out.weights.assign((size_t)t.n_detectors * t.n_bins * BAND, 0.0f);
+    for (int d = 0; d < t.n_detectors; d++)
+        for (int b = 0; b < nb; b++) {
+            const float* s = t.basis + ((size_t)d * t.n_bins + b) * n;
+            double x = 0.0, B[MAX_NODES];
+            for (int k = 0; k < n; k++) x += (double)k * (double)s[k];      // the spline through the node numbers
+            int j0 = bsplines_at(knots, n, x, values);
+            for (int j = 0; j < n; j++) {
+                B[j] = 0.0;
+                for (int k = 0; k < n; k++) B[j] += (double)s[k] * A[k][j];
+                bool inside = j >= j0 && j < j0 + BAND;
+                if (!inside && std::fabs(B[j]) > 1e-5) return false;
+                if (inside && std::fabs(B[j] - values[j - j0]) > 1e-5) return false;
+            }
+            out.first[(size_t)d * t.n_bins + b] = j0;
+            for (int i = 0; i < BAND; i++) out.weights[((size_t)d * t.n_bins + b) * BAND + i] = (float)B[j0 + i];
+        }
+    double log_variances = 0.0;
+    std::memset(out.precision, 0, sizeof(out.precision));
+    std::memset(out.node_map, 0, sizeof(out.node_map));
+    for (int d = 0; d < t.n_detectors; d++)
+        for (int part = 0; part < 2; part++) {
+            const float* s2 = t.variances + (2 * d + part) * n;
+            for (int j = 0; j < n; j++)
+                for (int l = j; l < n; l++) {
+                    double p = 0.0;
+                    for (int k = 0; k < n; k++) p += A[k][l] * A[k][j] / (double)s2[k];
+                    if (l - j < BAND) out.precision[d][part][j][l - j] = (float)p;
+                    else if (p != 0.0) return false;
+                }
+            for (int k = 0; k < n; k++) {
+                log_variances += std::log((double)s2[k]);
+                for (int i = 0; i < 5; i++) {
+                    int j = k - 2 + i;
+                    out.node_map[d][part][k][i] = (j >= 0 && j < n) ? (float)(A[k][j] / std::sqrt((double)s2[k])) : 0.0f;
+                }
+            }
+        }
+    double log_det = 0.0;                          // ln |det A|, by elimination with partial pivoting
+    for (int c = 0; c < n; c++) {
+        int p = c;
+        for (int r = c + 1; r < n; r++)
+            if (std::fabs(A[r][c]) > std::fabs(A[p][c])) p = r;
+        if (A[p][c] == 0.0) return false;
+        for (int j = 0; j < n; j++) std::swap(A[c][j], A[p][j]);
+        log_det += std::log(std::fabs(A[c][c]));
+        for (int r = c + 1; r < n; r++) {
+            double f = A[r][c] / A[c][c];
+            for (int j = c; j < n; j++) A[r][j] -= f * A[c][j];
+        }
+    }
+    out.log_variance_sum = (float)(log_variances - 2.0 * (2 * t.n_detectors) * log_det);
+    return true;
+}
+
+// The factorisation and the solves of one block (detector, amplitude or phase) of the marginal in the local basis, as
+// block_solve in the node basis: sums are the detector's LOCAL_SUMS sums of each B-spline, precision the block's band of
+// A^T Sigma^-1 A (N x BAND); xg, xv, xw receive D^-1 (g, v, w)
+template <int N>
+GWSL_HD BlockSums band_solve(const float* sums, const float* precision, int part, float r, float u_re, float u_im,
+                             float* xg, float* xv, float* xw) {
+    float g[N], v[N], w[N], L[N][BAND], inv[N];    // L[j][k]: the element (j + k, j) of the factor
+    for (int k = 0; k < N; k++) {
+        const float* m = sums + LOCAL_SUMS * k;
+        float a_re = u_re * m[0] + u_im * m[1], a_im = u_re * m[1] - u_im * m[0];
+        w[k] = part == 0 ? a_re : a_im;
+        v[k] = part == 0 ? a_im : -a_re;
+        g[k] = part == 0 ? r * a_re - m[2] : r * a_im;
+        for (int i = 0; i < BAND; i++) L[k][i] = m[4 + i] + precision[BAND * k + i];
+    }
+    BlockSums s = {0, 0, 0, 0, 0, 0, 0, 0, true};
+    float prod = 1.0f;
+    for (int j = 0; j < N; j++) {
+        float a = L[j][0];
+        for (int k = (j > 3 ? j - 3 : 0); k < j; k++) a -= L[k][j - k] * L[k][j - k];
+        if (!(a > 0.0f)) {
+            s.positive = false;
+            a = 1.0f;
+        }
+        float l = sqrtf(a);
+        L[j][0] = l;
+        inv[j] = 1.0f / l;
+        prod *= l;
+        for (int i = j + 1; i < N && i < j + BAND; i++) {
+            float b = L[j][i - j];
+            for (int k = (i > 3 ? i - 3 : 0); k < j; k++) b -= L[k][i - k] * L[k][j - k];
+            L[j][i - j] = b * inv[j];
+        }
+    }
+    s.log_diag = logf(prod);
+    for (int i = 0; i < N; i++) {
+        float a1 = g[i], a2 = v[i], a3 = w[i];
+        for (int k = (i > 3 ? i - 3 : 0); k < i; k++) {
+            float lk = L[k][i - k];
+            a1 -= lk * xg[k];
+            a2 -= lk * xv[k];
+            a3 -= lk * xw[k];
+        }
+        xg[i] = a1 * inv[i];
+        xv[i] = a2 * inv[i];
+        xw[i] = a3 * inv[i];
+    }
+    for (int i = N - 1; i >= 0; i--) {
+        float a1 = xg[i], a2 = xv[i], a3 = xw[i];
+        for (int k = i + 1; k < N && k < i + BAND; k++) {
+            float lk = L[i][k - i];
+            a1 -= lk * xg[k];
+            a2 -= lk * xv[k];
+            a3 -= lk * xw[k];
+        }
+        xg[i] = a1 * inv[i];
+        xv[i] = a2 * inv[i];
+        xw[i] = a3 * inv[i];
+    }
+    for (int k = 0; k < N; k++) {
+        s.uvv += v[k] * xv[k];
+        s.uvw += v[k] * xw[k];
+        s.uwv += w[k] * xv[k];
+        s.uww += w[k] * xw[k];
+        s.uvg += v[k] * xg[k];
+        s.uwg += w[k] * xg[k];
+        s.gg += g[k] * xg[k];
+    }
+    return s;
+}
+
+// A block's part of the validity bound: the largest shift of its node values, x = A D^-1 (g + U y), in prior sigmas
+template <int N>
+GWSL_HD float band_worst(const float* node_map, const float* xg, const float* xv, const float* xw, float y0, float y1) {
+    float c[N], worst = 0.0f;
+    for (int j = 0; j < N; j++) c[j] = xg[j] + xv[j] * y0 + xw[j] * y1;
+    for (int k = 0; k < N; k++) {
+        float x = 0.0f;
+        for (int i = 0; i < 5; i++) {
+            int j = k - 2 + i;
+            if (j >= 0 && j < N) x += node_map[5 * k + i] * c[j];
+        }
+        worst = fmaxf(worst, fabsf(x));
+    }
+    return worst;
+}
+
+// The log likelihood from z = sum <d | h>, sum <h | h> and the sums of the blocks (BlockSums, in the order of the
+// detectors, amplitude then phase), as marginalise_nodes; worst(y0, y1) gives the largest node shift of all blocks
+struct MarginalTerms {
+    float log_l0, y0, y1, out;
+    bool ok;                        // the expansion holds, apart from the validity bound
+};
+
+GWSL_HD MarginalTerms marginal_terms(float z_re, float z_im, float h, const BlockSums* blocks, int n_blocks,
+                                     float log_variance_sum) {
+    MarginalTerms m;
+    const float az = sqrtf(z_re * z_re + z_im * z_im);
+    m.log_l0 = log_i0(az) - 0.5f * h;
+    const float r = i1_over_i0(az), r_prime = 1.0f - r / az - r * r;
+    float uvv = 0.0f, uvw = 0.0f, uwv = 0.0f, uww = 0.0f, uvg = 0.0f, uwg = 0.0f, gg = 0.0f, log_diag = 0.0f;
+    bool positive = true;
+    for (int i = 0; i < n_blocks; i++) {
+        uvv += blocks[i].uvv;
+        uvw += blocks[i].uvw;
+        uwv += blocks[i].uwv;
+        uww += blocks[i].uww;
+        uvg += blocks[i].uvg;
+        uwg += blocks[i].uwg;
+        gg += blocks[i].gg;
+        log_diag += blocks[i].log_diag;
+        positive = positive && blocks[i].positive;
+    }
+    const float C0 = r / az, C1 = r_prime;
+    const float K00 = 1.0f - C0 * uvv, K01 = -C0 * uvw, K10 = -C1 * uwv, K11 = 1.0f - C1 * uww;
+    const float det_k = K00 * K11 - K01 * K10;
+    const float r0 = C0 * uvg, r1 = C1 * uwg;
+    m.y0 = (K11 * r0 - K01 * r1) / det_k;
+    m.y1 = (K00 * r1 - K10 * r0) / det_k;
+    const float log_det = log_variance_sum + 2.0f * log_diag + logf(fmaxf(det_k, 1e-30f));
+    m.out = m.log_l0 + 0.5f * (gg + uvg * m.y0 + uwg * m.y1) - 0.5f * log_det;
+    m.ok = positive && det_k > 0.0f && isfinite(m.out);
+    return m;
+}
+
+// The sums of the local basis of one detector over its bins (n_active - 1 of them), from the bins' contributions (3
+// values each, as bins_by_detector gives them): out holds n_nodes x LOCAL_SUMS values
+inline void local_sums(const Tables& t, const LocalCalibration& local, int d, const float* bins, float* out) {
+    for (int i = 0; i < t.n_nodes * LOCAL_SUMS; i++) out[i] = 0.0f;
+    for (int b = 0; b < t.n_active - 1; b++) {
+        const float* y = bins + 3 * ((size_t)d * t.n_bins + b);
+        const int j0 = local.first[(size_t)d * t.n_bins + b];
+        const float* wb = &local.weights[((size_t)d * t.n_bins + b) * BAND];
+        for (int i = 0; i < BAND; i++) {
+            float* o = out + LOCAL_SUMS * (j0 + i);
+            const float hs = wb[i] * y[2];
+            o[0] += wb[i] * y[0];
+            o[1] += wb[i] * y[1];
+            o[2] += hs;
+            for (int k = 0; i + k < BAND; k++) o[4 + k] += hs * wb[i + k];
+        }
+    }
+}
+
+// The marginal in the local basis on one thread, from the bins (a check of the GPU's form, which computes the same
+// sums and blocks on many threads)
+template <int N>
+inline float marginalise_local(const Tables& t, const LocalCalibration& local, const float* bins) {
+    float z_re = 0.0f, z_im = 0.0f, h = 0.0f;
+    for (int d = 0; d < t.n_detectors; d++)
+        for (int b = 0; b < t.n_active - 1; b++) {
+            z_re += bins[3 * (d * t.n_bins + b)];
+            z_im += bins[3 * (d * t.n_bins + b) + 1];
+            h += bins[3 * (d * t.n_bins + b) + 2];
+        }
+    const float az = sqrtf(z_re * z_re + z_im * z_im), r = i1_over_i0(az);
+    float sums[MAX_NODES * LOCAL_SUMS], xg[2 * MAX_DETECTORS][N], xv[2 * MAX_DETECTORS][N], xw[2 * MAX_DETECTORS][N];
+    BlockSums blocks[2 * MAX_DETECTORS];
+    for (int d = 0; d < t.n_detectors; d++) {
+        local_sums(t, local, d, bins, sums);
+        for (int part = 0; part < 2; part++)
+            blocks[2 * d + part] = band_solve<N>(sums, &local.precision[d][part][0][0], part, r, z_re / az, z_im / az,
+                                                 xg[2 * d + part], xv[2 * d + part], xw[2 * d + part]);
+    }
+    MarginalTerms m = marginal_terms(z_re, z_im, h, blocks, 2 * t.n_detectors, local.log_variance_sum);
+    float worst = 0.0f;
+    for (int i = 0; i < 2 * t.n_detectors; i++)
+        worst = fmaxf(worst, band_worst<N>(&local.node_map[i / 2][i % 2][0][0], xg[i], xv[i], xw[i], m.y0, m.y1));
+    return m.ok && worst < t.calibration_shift_max ? m.out : m.log_l0;
 }
 
 }  // namespace gwsl

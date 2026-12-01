@@ -38,13 +38,18 @@ struct NRTidal {
     float spin;              // the 3.5PN spin-squared and spin-cubed terms of the phase, times 3 / (128 eta)
 };
 
+// PARTS: the parts of the set-up to compute (phenomd.h)
+template <int PARTS = BOTH_PARTS>
 GWSL_HD NRTidal nrtidal_setup(float M_c, float q, float chi_1, float chi_2, float lambda_1, float lambda_2, float f_ref,
                               float df, const QNMTables& qnm) {
+    constexpr bool PHASE = PARTS & PHASE_PART, AMPLITUDE = PARTS & AMPLITUDE_PART;
     NRTidal w;
-    float quad_1, oct_1, quad_2, oct_2;
-    quadrupole_octupole(lambda_1, &quad_1, &oct_1);
-    quadrupole_octupole(lambda_2, &quad_2, &oct_2);
-    w.bbh = phenomd_setup(M_c, q, chi_1, chi_2, f_ref, df, qnm, quad_1 - 1.0f, quad_2 - 1.0f);
+    float quad_1 = 1.0f, oct_1 = 1.0f, quad_2 = 1.0f, oct_2 = 1.0f;     // the amplitude does not read them
+    if (PHASE) {
+        quadrupole_octupole(lambda_1, &quad_1, &oct_1);
+        quadrupole_octupole(lambda_2, &quad_2, &oct_2);
+    }
+    w.bbh = phenomd_setup<PARTS>(M_c, q, chi_1, chi_2, f_ref, df, qnm, quad_1 - 1.0f, quad_2 - 1.0f);
     float m_1 = w.bbh.m_1, m_2 = w.bbh.m_2, M = m_1 + m_2;
     float X1 = m_1 / M, X2 = m_2 / M;
     w.kappa = (3.0f / 13.0f) * ((1.0f + 12.0f * X2 / X1) * powf(X1, 5.0f) * lambda_1
@@ -53,21 +58,25 @@ GWSL_HD NRTidal nrtidal_setup(float M_c, float q, float chi_1, float chi_2, floa
     float m1_s = m_1 * MTSUN, m2_s = m_2 * MTSUN, M_s = m1_s + m2_s;
     w.X1 = m1_s / M_s;
     w.X2 = m2_s / M_s;
-    // the merger frequency (eq. 11 of 1804.02235)
-    float k = w.kappa;
-    float Q_0 = 0.3586f * powf(m1_s / m2_s, -0.5f);
-    float m_omega = Q_0 * (1.0f + 3.35411203e-2f * k + 4.31460284e-5f * k * k)
-                  / (1.0f + 7.54224145e-2f * k + 2.23626859e-4f * k * k);
-    w.f_merger = m_omega / (M * MTSUN) / (2.0f * PI);
-    w.amplitude_0 = 2.0f * sqrtf(5.0f / (64.0f * PI)) * M * MRSUN * M * MTSUN / MPC_M * 2.0f * sqrtf(PI / 5.0f);
-    float x1 = w.X1, x2 = w.X2, x1s = x1 * x1, x2s = x2 * x2;
-    float c1s = chi_1 * chi_1, c2s = chi_2 * chi_2, dq_1 = quad_1 - 1.0f, dq_2 = quad_2 - 1.0f;
-    float do_1 = oct_1 - 1.0f, do_2 = oct_2 - 1.0f;
-    float ss = -400.0f * PI * dq_1 * c1s * x1s - 400.0f * PI * dq_2 * c2s * x2s;
-    float sss = 10.0f * ((x1s + 308.0f / 3.0f * x1) * chi_1 + (x2s - 89.0f / 3.0f * x2) * chi_2) * dq_1 * x1s * c1s
-              + 10.0f * ((x2s + 308.0f / 3.0f * x2) * chi_2 + (x1s - 89.0f / 3.0f * x1) * chi_1) * dq_2 * x2s * c2s
-              - 440.0f * do_1 * x1 * x1s * c1s * chi_1 - 440.0f * do_2 * x2 * x2s * c2s * chi_2;
-    w.spin = 3.0f / (128.0f * w.bbh.eta) * (ss + sss);
+    if (AMPLITUDE) {
+        // the merger frequency (eq. 11 of 1804.02235)
+        float k = w.kappa;
+        float Q_0 = 0.3586f * powf(m1_s / m2_s, -0.5f);
+        float m_omega = Q_0 * (1.0f + 3.35411203e-2f * k + 4.31460284e-5f * k * k)
+                      / (1.0f + 7.54224145e-2f * k + 2.23626859e-4f * k * k);
+        w.f_merger = m_omega / (M * MTSUN) / (2.0f * PI);
+        w.amplitude_0 = 2.0f * sqrtf(5.0f / (64.0f * PI)) * M * MRSUN * M * MTSUN / MPC_M * 2.0f * sqrtf(PI / 5.0f);
+    }
+    if (PHASE) {
+        float x1 = w.X1, x2 = w.X2, x1s = x1 * x1, x2s = x2 * x2;
+        float c1s = chi_1 * chi_1, c2s = chi_2 * chi_2, dq_1 = quad_1 - 1.0f, dq_2 = quad_2 - 1.0f;
+        float do_1 = oct_1 - 1.0f, do_2 = oct_2 - 1.0f;
+        float ss = -400.0f * PI * dq_1 * c1s * x1s - 400.0f * PI * dq_2 * c2s * x2s;
+        float sss = 10.0f * ((x1s + 308.0f / 3.0f * x1) * chi_1 + (x2s - 89.0f / 3.0f * x2) * chi_2) * dq_1 * x1s * c1s
+                  + 10.0f * ((x2s + 308.0f / 3.0f * x2) * chi_2 + (x1s - 89.0f / 3.0f * x1) * chi_1) * dq_2 * x2s * c2s
+                  - 440.0f * do_1 * x1 * x1s * c1s * chi_1 - 440.0f * do_2 * x2 * x2s * c2s * chi_2;
+        w.spin = 3.0f / (128.0f * w.bbh.eta) * (ss + sss);
+    }
     return w;
 }
 
@@ -99,25 +108,31 @@ GWSL_HD void nrtidal_amplitude_phase(const NRTidal& w, float f, float* amplitude
 
 namespace gwsl {
 
-// nrtidal_amplitude_phase in the fast form of phenomd.h: x = (pi M f)^(2/3) = v^2 from the powers
-GWSL_HD void nrtidal_fast(const NRTidal& w, const MassPowers& m, const float* p, float* amplitude, float* phase) {
+// nrtidal_amplitude_phase in the fast form of phenomd.h: x = (pi M f)^(2/3) = v^2 from the powers; the phase from the
+// phase part of the set-up (w), the amplitude from the amplitude part (wa), which may be the same
+GWSL_HD void nrtidal_fast(const NRTidal& w, const NRTidal& wa, const MassPowers& m, const float* p, float* amplitude,
+                          float* phase, bool merger_ringdown = true) {
     float a_bbh, phase_bbh;
-    phenomd_fast(w.bbh, m, p, &a_bbh, &phase_bbh);
+    phenomd_fast(w.bbh, wa.bbh, m, p, &a_bbh, &phase_bbh, merger_ringdown);
     const float v = m.pi_m13 * p[POW_F13], log_v = (m.log_pi_m + p[POW_LOG_F]) / 3.0f;
     const float x = v * v, x_32 = x * v, x_52 = x_32 * x, x4 = x * x * x * x;
     const float x_289 = poly_exp(2.89f * 2.0f * log_v), x_134 = x * x * x * sqrtf(v);
     const float poly = (1.0f + 4.157407407407407f * x + 2519.111111111111f * x_289) / (1.0f + 13477.8073677f * x4);
-    const float a_tidal = -9.0f * w.kappa * x_134 * poly * w.amplitude_0;
-    const float f = p[POW_F], f_end = 1.2f * w.f_merger;
-    const float taper = f < w.f_merger ? 1.0f
+    const float a_tidal = -9.0f * wa.kappa * x_134 * poly * wa.amplitude_0;
+    const float f = p[POW_F], f_end = 1.2f * wa.f_merger;
+    const float taper = f < wa.f_merger ? 1.0f
                       : (f > f_end ? 0.0f
-                                   : 1.0f - 1.0f / (poly_exp((f_end - w.f_merger) / (f - w.f_merger)
-                                                             + (f_end - w.f_merger) / (f - f_end)) + 1.0f));
+                                   : 1.0f - 1.0f / (poly_exp((f_end - wa.f_merger) / (f - wa.f_merger)
+                                                             + (f_end - wa.f_merger) / (f - f_end)) + 1.0f));
     *amplitude = taper * (a_bbh + a_tidal);
     const float num = 1.0f - 12.615214237993088f * x + 19.0537346970349f * x_32 - 21.166863146081035f * x * x
                     + 90.55082156324926f * x_52 - 60.25357801943598f * x * x * x;
     const float den = 1.0f - 15.111207827736678f * x + 22.195327350624694f * x_32 + 8.064109635305156f * x * x;
     *phase = phase_bbh + w.kappa * 2.4375f / (w.X1 * w.X2) * x_52 * (num / den) - w.spin * x;
+}
+
+GWSL_HD void nrtidal_fast(const NRTidal& w, const MassPowers& m, const float* p, float* amplitude, float* phase) {
+    nrtidal_fast(w, w, m, p, amplitude, phase);
 }
 
 }  // namespace gwsl

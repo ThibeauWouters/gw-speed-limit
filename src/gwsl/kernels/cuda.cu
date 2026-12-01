@@ -5,11 +5,13 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "bindings.h"
 #include "density.h"
 #include "stage.h"
+#include "staged.cuh"
 
 namespace gwsl {
 
@@ -179,30 +181,92 @@ __global__ void evolve_kernel(Chart c, Tables t, int K, int d, int n_steps, int 
 
 
 // The tables of the device: the values that finish_tables computes, from host copies, and the powers of f on the
-// device (in memory from XLA's scratch)
-static ffi::Error device_tables(cudaStream_t stream, ffi::ScratchAllocator& scratch, Tables& t) {
+// device (in memory from XLA's scratch); with stage, also the tables of the staged form (staged.cuh), if they can be
+// made (*staged)
+static ffi::Error device_tables(cudaStream_t stream, ffi::ScratchAllocator& scratch, Tables& t,
+                                StageTables* stage = nullptr, bool* staged = nullptr) {
     std::vector<float> edges(4 * t.n_edges), widths(t.n_bins), variances(2 * t.n_detectors * t.n_nodes);
+    std::vector<float> bins, basis;
     cudaMemcpyAsync(edges.data(), t.edges, sizeof(float) * edges.size(), cudaMemcpyDeviceToHost, stream);
     cudaMemcpyAsync(widths.data(), t.widths, sizeof(float) * widths.size(), cudaMemcpyDeviceToHost, stream);
     if (!variances.empty())
         cudaMemcpyAsync(variances.data(), t.variances, sizeof(float) * variances.size(), cudaMemcpyDeviceToHost, stream);
+    if (stage) {
+        bins.resize((size_t)7 * t.n_detectors * t.n_bins);
+        basis.resize((size_t)t.n_detectors * t.n_bins * t.n_nodes);
+        cudaMemcpyAsync(bins.data(), t.bins, sizeof(float) * bins.size(), cudaMemcpyDeviceToHost, stream);
+        if (!basis.empty())
+            cudaMemcpyAsync(basis.data(), t.basis, sizeof(float) * basis.size(), cudaMemcpyDeviceToHost, stream);
+    }
     cudaStreamSynchronize(stream);
     Tables host = t;
     host.edges = edges.data();
     host.widths = widths.data();
     host.variances = variances.data();
+    host.bins = bins.data();
+    host.basis = basis.data();
     finish_tables(host);
     std::vector<float> powers((size_t)t.n_edges * N_POWERS);
     fill_powers(host, powers.data());
-    auto device_powers = scratch.Allocate(sizeof(float) * powers.size(), sizeof(float));
-    if (!device_powers.has_value()) return ffi::Error::Internal("could not allocate the powers");
-    cudaMemcpyAsync(*device_powers, powers.data(), sizeof(float) * powers.size(), cudaMemcpyHostToDevice, stream);
+    StageTablesHost stage_host;
+    const bool made = stage && stage_tables(host, stage_host);
+    const size_t n_powers = (powers.size() + 3) / 4, n_stage = made ? stage_host.data.size() : 0;
+    auto memory = scratch.Allocate(sizeof(float4) * (n_powers + n_stage), sizeof(float4));
+    if (!memory.has_value()) return ffi::Error::Internal("could not allocate the tables");
+    float4* base = static_cast<float4*>(*memory);
+    cudaMemcpyAsync(base, powers.data(), sizeof(float) * powers.size(), cudaMemcpyHostToDevice, stream);
+    if (made) {
+        cudaMemcpyAsync(base + n_powers, stage_host.data.data(), sizeof(float4) * n_stage, cudaMemcpyHostToDevice, stream);
+        stage_pointers(stage_host, base + n_powers);
+        *stage = stage_host.t;
+    }
+    if (staged) *staged = made;
     host.edges = t.edges;
     host.widths = t.widths;
     host.variances = t.variances;
-    host.powers = static_cast<float*>(*device_powers);
+    host.bins = t.bins;
+    host.basis = t.basis;
+    host.powers = reinterpret_cast<float*>(base);
     t = host;
     return ffi::Error::Success();
+}
+
+// The sizes of the groups of the staged form (walkers, candidates of a walker), in the order of preference: the first
+// whose shared memory the GPU has
+enum { GROUP_TREE, GROUP_SINGLE, GROUP_SMALL, N_GROUPS };
+
+static int choose_group(const StageTables& s) {
+    int device = 0, limit = 0;
+    cudaGetDevice(&device);
+    cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (group_bytes<5, 3>(s) <= (size_t)limit) return GROUP_TREE;
+    if (group_bytes<5, 1>(s) <= (size_t)limit) return GROUP_SINGLE;
+    if (group_bytes<3, 1>(s) <= (size_t)limit) return GROUP_SMALL;
+    return -1;
+}
+
+template <int NW, int C>
+static void launch_walkers(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s,
+                           const WalkerArgs& a) {
+    const size_t bytes = group_bytes<NW, C>(s);
+    cudaFuncSetAttribute(staged_walkers<NW, C>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+    staged_walkers<NW, C><<<(a.K + NW - 1) / NW, 32 * (NW * C + 1), bytes, stream>>>(c, t, s, a);
+}
+
+static void walkers(int group, cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s,
+                    const WalkerArgs& a) {
+    if (group == GROUP_TREE) launch_walkers<5, 3>(stream, c, t, s, a);
+    else if (group == GROUP_SINGLE) launch_walkers<5, 1>(stream, c, t, s, a);
+    else launch_walkers<3, 1>(stream, c, t, s, a);
+}
+
+template <int NW, int C>
+static void launch_density(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s, const float* u,
+                           int n, int d, float* out) {
+    const size_t bytes = group_bytes<NW, C>(s);
+    constexpr int SLOTS = NW * C;
+    cudaFuncSetAttribute(staged_density<NW, C>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+    staged_density<NW, C><<<(n + SLOTS - 1) / SLOTS, 32 * (SLOTS + 1), bytes, stream>>>(c, t, s, u, n, d, out);
 }
 
 
@@ -224,18 +288,28 @@ static ffi::Error density_cuda(cudaStream_t stream, ffi::ScratchAllocator scratc
                                int32_t waveform, ffi::ResultBuffer<ffi::F32> out) {
     Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
                       inv_scale, shift_max, calibration_shift_max, waveform);
-    ffi::Error error = device_tables(stream, scratch, t);
+    StageTables stage;
+    bool staged = false;
+    ffi::Error error = device_tables(stream, scratch, t, &stage, &staged);
     if (error.failure()) return error;
+    const int group = staged && !getenv("GWSL_WARP_STAGE") ? choose_group(stage) : -1;
     std::vector<float> chart_host(CHART_SIZE);
     cudaMemcpyAsync(chart_host.data(), chart.typed_data(), sizeof(float) * CHART_SIZE, cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
     Chart c = chart_from(chart_host.data());
     const int n = (int)points.dimensions()[0], d = (int)points.dimensions()[1];
     if (n == 0) return ffi::Error::Success();
-    auto memory = scratch.Allocate(sizeof(float) * (size_t)n * workspace_size(t), sizeof(float));
-    if (!memory.has_value()) return ffi::Error::Internal("could not allocate the workspace");
-    density_kernel<<<(n + WARPS - 1) / WARPS, 32 * WARPS, 0, stream>>>(c, t, points.typed_data(), n, d,
-                                                                      static_cast<float*>(*memory), out->typed_data());
+    if (group == GROUP_TREE) {
+        launch_density<5, 3>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
+    } else if (group >= 0) {
+        launch_density<5, 1>(stream, c, t, stage, points.typed_data(), n, d, out->typed_data());
+    } else {
+        auto memory = scratch.Allocate(sizeof(float) * (size_t)n * workspace_size(t), sizeof(float));
+        if (!memory.has_value()) return ffi::Error::Internal("could not allocate the workspace");
+        density_kernel<<<(n + WARPS - 1) / WARPS, 32 * WARPS, 0, stream>>>(c, t, points.typed_data(), n, d,
+                                                                          static_cast<float*>(*memory),
+                                                                          out->typed_data());
+    }
     cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
     return ffi::Error::Success();
@@ -252,8 +326,11 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
                                 ffi::ResultBuffer<ffi::F32> dead_l) {
     Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
                       inv_scale, shift_max, calibration_shift_max, waveform);
-    ffi::Error error = device_tables(stream, scratch, t);
+    StageTables stage;
+    bool staged = false;
+    ffi::Error error = device_tables(stream, scratch, t, &stage, &staged);
     if (error.failure()) return error;
+    const int group = staged && !getenv("GWSL_WARP_STAGE") ? choose_group(stage) : -1;
     const int N = (int)u0.dimensions()[0], d = (int)u0.dimensions()[1], K = n_delete, H = (N - K) / 2;
     // the inputs on the host
     std::vector<float> chart_host(CHART_SIZE), u(N * d), l(N), lx0(1);
@@ -279,10 +356,17 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
         cudaMemcpyAsync(*start_l, it.start_l, sizeof(float) * H, cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(*donors, it.donors, sizeof(float) * H * d, cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(*start, it.start, sizeof(int) * K, cudaMemcpyHostToDevice, stream);
-        evolve_kernel<<<(K + WARPS - 1) / WARPS, 32 * WARPS, 0, stream>>>(
-            c, t, K, d, n_steps, it.n_pairs, it.lstar, seed, it.index, static_cast<float*>(*starts),
-            static_cast<float*>(*start_l), static_cast<float*>(*donors), static_cast<int*>(*start),
-            static_cast<float*>(*memory), static_cast<float*>(*out_u), static_cast<float*>(*out_l));
+        if (group >= 0) {
+            WalkerArgs a{K, d, n_steps, it.n_pairs, it.index, it.lstar, seed, static_cast<float*>(*starts),
+                         static_cast<float*>(*start_l), static_cast<float*>(*donors), static_cast<int*>(*start),
+                         static_cast<float*>(*out_u), static_cast<float*>(*out_l)};
+            walkers(group, stream, c, t, stage, a);
+        } else {
+            evolve_kernel<<<(K + WARPS - 1) / WARPS, 32 * WARPS, 0, stream>>>(
+                c, t, K, d, n_steps, it.n_pairs, it.lstar, seed, it.index, static_cast<float*>(*starts),
+                static_cast<float*>(*start_l), static_cast<float*>(*donors), static_cast<int*>(*start),
+                static_cast<float*>(*memory), static_cast<float*>(*out_u), static_cast<float*>(*out_l));
+        }
         cudaMemcpyAsync(u_new, *out_u, sizeof(float) * K * d, cudaMemcpyDeviceToHost, stream);
         cudaMemcpyAsync(l_new, *out_l, sizeof(float) * K, cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
@@ -290,6 +374,7 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
 #ifdef GWSL_PROFILE
     unsigned long long zero[8] = {0};
     cudaMemcpyToSymbol(profile_cycles, zero, sizeof(zero));
+    cudaMemcpyToSymbol(stage_cycles, zero, sizeof(unsigned long long) * 4);
 #endif
     int n_it = de_stage(N, d, K, max_iter, dlogz, seed, lx0[0], u.data(), l.data(), dead_u_host.data(),
                         dead_l_host.data(), lu.data(), ll.data(), evolve);
@@ -298,6 +383,9 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
     cudaMemcpyFromSymbol(cycles, profile_cycles, sizeof(cycles));
     fprintf(stderr, "profile (cycles of warp 0s, summed): chart %llu set-up %llu edges %llu bins %llu moments %llu marginal %llu\n",
             cycles[0], cycles[1], cycles[2], cycles[3], cycles[4], cycles[5]);
+    cudaMemcpyFromSymbol(cycles, stage_cycles, sizeof(unsigned long long) * 4);
+    fprintf(stderr, "staged (group %d, first group): scalar %llu edges %llu solve %llu cycles in %llu rounds\n", group,
+            cycles[0], cycles[1], cycles[2], cycles[3]);
 #endif
     cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));

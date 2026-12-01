@@ -229,11 +229,17 @@ GWSL_HD void component_masses(float M_c, float q, float* m_1, float* m_2) {
     *m_1 = M - *m_2;
 }
 
+// The parts of the set-up: the fields that the phase of the waveform reads, and those that its amplitude reads (the
+// GPU sets the two parts up on different threads; the fields of the other part are then left unset)
+enum { PHASE_PART = 1, AMPLITUDE_PART = 2, BOTH_PARTS = 3 };
+
 // Set up the waveform for its parameters. df is the spacing of the first two frequencies at which the waveform is
 // evaluated, which sets where the amplitude is cut, as in ripple. dq_1 and dq_2 are the quadrupole parameters of the
-// two bodies minus one (zero for black holes; see nrtidal.h).
+// two bodies minus one (zero for black holes; see nrtidal.h). PARTS: the parts of the set-up to compute.
+template <int PARTS = BOTH_PARTS>
 GWSL_HD PhenomD phenomd_setup(float M_c, float q, float chi_1, float chi_2, float f_ref, float df, const QNMTables& qnm,
                               float dq_1 = 0.0f, float dq_2 = 0.0f) {
+    constexpr bool PHASE = PARTS & PHASE_PART, AMPLITUDE = PARTS & AMPLITUDE_PART;
     PhenomD w;
     float m_1, m_2;
     component_masses(M_c, q, &m_1, &m_2);
@@ -250,7 +256,8 @@ GWSL_HD PhenomD phenomd_setup(float M_c, float q, float chi_1, float chi_2, floa
     float seta = sqrtf(fabsf(1.0f - 4.0f * eta));
     float chi_pn = 0.5f * (chi_1 + chi_2) * (1.0f - 76.0f * eta / 113.0f) + seta * 0.5f * (chi_1 - chi_2);
     float x = chi_pn - 1.0f;
-    for (int i = 0; i < 19; i++) {
+    // the amplitude reads c[0] to c[6], the phase c[5] to c[18]
+    for (int i = AMPLITUDE ? 0 : 5; i < (PHASE ? 19 : 7); i++) {
         const float* t = COEFFICIENTS[i];
         w.c[i] = t[0] + t[1] * eta + x * (t[2] + t[3] * eta + t[4] * eta2) + x * x * (t[5] + t[6] * eta + t[7] * eta2)
                + x * x * x * (t[8] + t[9] * eta + t[10] * eta2);
@@ -258,60 +265,64 @@ GWSL_HD PhenomD phenomd_setup(float M_c, float q, float chi_1, float chi_2, floa
 
     // the TaylorF2 phase
     float m1M = m1_s / M_s, m2M = m2_s / M_s;
-    // the quadrupole-monopole terms (TaylorF2's 4PNQM2SO + 4PNQM2S at 2PN and 6PNQM2S at 3PN)
-    w.quadrupole[0] = (-720.0f / 9.6f * m1M * m1M + 240.0f / 9.6f * m1M * m1M) * dq_1 * chi_1 * chi_1
-                    + (-720.0f / 9.6f * m2M * m2M + 240.0f / 9.6f * m2M * m2M) * dq_2 * chi_2 * chi_2;
-    w.quadrupole[1] = (4703.5f / 8.4f + 2935.0f / 6.0f * m1M - 120.0f * m1M * m1M) * m1M * m1M * dq_1 * chi_1 * chi_1
-                    + (4703.5f / 8.4f + 2935.0f / 6.0f * m2M - 120.0f * m2M * m2M) * m2M * m2M * dq_2 * chi_2 * chi_2;
-    float* p = w.phi;
-    p[PHI2] = 5.0f * (74.3f / 8.4f + 11.0f * eta) / 9.0f;
-    p[PHI3] = -16.0f * PI + (m1M * (25.0f + 38.0f / 3.0f * m1M) * chi_1 + m2M * (25.0f + 38.0f / 3.0f * m2M) * chi_2);
-    p[PHI4] = 5.0f * (3058.673f / 7.056f + 5429.0f / 7.0f * eta + 617.0f * eta2) / 72.0f
-            + (247.0f / 4.8f * eta) * chi_1 * chi_2 + (-721.0f / 4.8f * eta) * chi_1 * chi_2
-            + ((-720.0f / 9.6f * m1M * m1M) + (1.0f / 9.6f * m1M * m1M)) * chi_1 * chi_1
-            + ((-720.0f / 9.6f * m2M * m2M) + (1.0f / 9.6f * m2M * m2M)) * chi_2 * chi_2
-            + ((240.0f / 9.6f * m1M * m1M) + (-7.0f / 9.6f * m1M * m1M)) * chi_1 * chi_1
-            + ((240.0f / 9.6f * m2M * m2M) + (-7.0f / 9.6f * m2M * m2M)) * chi_2 * chi_2;
-    float s5 = (-m1M * (1391.5f / 8.4f - m1M * (1.0f - m1M) * 10.0f / 3.0f
-                        + m1M * (1276.0f / 8.1f + m1M * (1.0f - m1M) * 170.0f / 9.0f))) * chi_1
-             + (-m2M * (1391.5f / 8.4f - m2M * (1.0f - m2M) * 10.0f / 3.0f
-                        + m2M * (1276.0f / 8.1f + m2M * (1.0f - m2M) * 170.0f / 9.0f))) * chi_2;
-    p[PHI5] = 5.0f / 9.0f * (772.9f / 8.4f - 13.0f * eta) * PI + s5;
-    p[PHI5_LOG] = (5.0f / 3.0f) * (772.9f / 8.4f - 13.0f * eta) * PI + 3.0f * s5;
-    p[PHI6] = (11583.231236531f / 4.694215680f - 640.0f / 3.0f * PI * PI - 684.8f / 2.1f * EULER_GAMMA)
-            + eta * (-15737.765635f / 3.048192f + 225.5f / 1.2f * PI * PI) + eta2 * 76.055f / 1.728f
-            - eta3 * 127.825f / 1.296f + (-684.8f / 2.1f) * logf(4.0f)
-            + (PI * m1M * (1490.0f / 3.0f + m1M * 260.0f)) * chi_1 + (PI * m2M * (1490.0f / 3.0f + m2M * 260.0f)) * chi_2;
-    p[PHI6_LOG] = -684.8f / 2.1f;
-    p[PHI7] = PI * (770.96675f / 2.54016f + 378.515f / 1.512f * eta - 740.45f / 7.56f * eta2)
-            + (m1M * (-17097.8035f / 4.8384f + eta * 28764.25f / 6.72f + eta2 * 47.35f / 1.44f
-                      + m1M * (-7189.233785f / 1.524096f + eta * 458.555f / 3.024f - eta2 * 534.5f / 7.2f))) * chi_1
-            + (m2M * (-17097.8035f / 4.8384f + eta * 28764.25f / 6.72f + eta2 * 47.35f / 1.44f
-                      + m2M * (-7189.233785f / 1.524096f + eta * 458.555f / 3.024f - eta2 * 534.5f / 7.2f))) * chi_2;
+    if (PHASE) {
+        // the quadrupole-monopole terms (TaylorF2's 4PNQM2SO + 4PNQM2S at 2PN and 6PNQM2S at 3PN)
+        w.quadrupole[0] = (-720.0f / 9.6f * m1M * m1M + 240.0f / 9.6f * m1M * m1M) * dq_1 * chi_1 * chi_1
+                        + (-720.0f / 9.6f * m2M * m2M + 240.0f / 9.6f * m2M * m2M) * dq_2 * chi_2 * chi_2;
+        w.quadrupole[1] = (4703.5f / 8.4f + 2935.0f / 6.0f * m1M - 120.0f * m1M * m1M) * m1M * m1M * dq_1 * chi_1 * chi_1
+                        + (4703.5f / 8.4f + 2935.0f / 6.0f * m2M - 120.0f * m2M * m2M) * m2M * m2M * dq_2 * chi_2 * chi_2;
+        float* p = w.phi;
+        p[PHI2] = 5.0f * (74.3f / 8.4f + 11.0f * eta) / 9.0f;
+        p[PHI3] = -16.0f * PI + (m1M * (25.0f + 38.0f / 3.0f * m1M) * chi_1 + m2M * (25.0f + 38.0f / 3.0f * m2M) * chi_2);
+        p[PHI4] = 5.0f * (3058.673f / 7.056f + 5429.0f / 7.0f * eta + 617.0f * eta2) / 72.0f
+                + (247.0f / 4.8f * eta) * chi_1 * chi_2 + (-721.0f / 4.8f * eta) * chi_1 * chi_2
+                + ((-720.0f / 9.6f * m1M * m1M) + (1.0f / 9.6f * m1M * m1M)) * chi_1 * chi_1
+                + ((-720.0f / 9.6f * m2M * m2M) + (1.0f / 9.6f * m2M * m2M)) * chi_2 * chi_2
+                + ((240.0f / 9.6f * m1M * m1M) + (-7.0f / 9.6f * m1M * m1M)) * chi_1 * chi_1
+                + ((240.0f / 9.6f * m2M * m2M) + (-7.0f / 9.6f * m2M * m2M)) * chi_2 * chi_2;
+        float s5 = (-m1M * (1391.5f / 8.4f - m1M * (1.0f - m1M) * 10.0f / 3.0f
+                            + m1M * (1276.0f / 8.1f + m1M * (1.0f - m1M) * 170.0f / 9.0f))) * chi_1
+                 + (-m2M * (1391.5f / 8.4f - m2M * (1.0f - m2M) * 10.0f / 3.0f
+                            + m2M * (1276.0f / 8.1f + m2M * (1.0f - m2M) * 170.0f / 9.0f))) * chi_2;
+        p[PHI5] = 5.0f / 9.0f * (772.9f / 8.4f - 13.0f * eta) * PI + s5;
+        p[PHI5_LOG] = (5.0f / 3.0f) * (772.9f / 8.4f - 13.0f * eta) * PI + 3.0f * s5;
+        p[PHI6] = (11583.231236531f / 4.694215680f - 640.0f / 3.0f * PI * PI - 684.8f / 2.1f * EULER_GAMMA)
+                + eta * (-15737.765635f / 3.048192f + 225.5f / 1.2f * PI * PI) + eta2 * 76.055f / 1.728f
+                - eta3 * 127.825f / 1.296f + (-684.8f / 2.1f) * logf(4.0f)
+                + (PI * m1M * (1490.0f / 3.0f + m1M * 260.0f)) * chi_1 + (PI * m2M * (1490.0f / 3.0f + m2M * 260.0f)) * chi_2;
+        p[PHI6_LOG] = -684.8f / 2.1f;
+        p[PHI7] = PI * (770.96675f / 2.54016f + 378.515f / 1.512f * eta - 740.45f / 7.56f * eta2)
+                + (m1M * (-17097.8035f / 4.8384f + eta * 28764.25f / 6.72f + eta2 * 47.35f / 1.44f
+                          + m1M * (-7189.233785f / 1.524096f + eta * 458.555f / 3.024f - eta2 * 534.5f / 7.2f))) * chi_1
+                + (m2M * (-17097.8035f / 4.8384f + eta * 28764.25f / 6.72f + eta2 * 47.35f / 1.44f
+                          + m2M * (-7189.233785f / 1.524096f + eta * 458.555f / 3.024f - eta2 * 534.5f / 7.2f))) * chi_2;
+    }
 
     // the inspiral amplitude
     float sp1 = 1.0f + seta, c12 = chi_1 * chi_1, c22 = chi_2 * chi_2;
-    float* A = w.A;
-    A[2] = ((-969.0f + 1804.0f * eta) * powf(PI, 2.0f / 3.0f)) / 672.0f;
-    A[3] = ((chi_1 * (81.0f * sp1 - 44.0f * eta) + chi_2 * (81.0f - 81.0f * seta - 44.0f * eta)) * PI) / 48.0f;
-    A[4] = ((-27312085.0f - 10287648.0f * c22 - 10287648.0f * c12 * sp1 + 10287648.0f * c22 * seta
-             + 24.0f * (-1975055.0f + 857304.0f * c12 - 994896.0f * chi_1 * chi_2 + 857304.0f * c22) * eta
-             + 35371056.0f * eta2) * powf(PI, 4.0f / 3.0f)) / 8.128512e6f;
-    A[5] = (powf(PI, 5.0f / 3.0f)
-            * (chi_2 * (-285197.0f * (-1.0f + seta) + 4.0f * (-91902.0f + 1579.0f * seta) * eta - 35632.0f * eta2)
-               + chi_1 * (285197.0f * sp1 - 4.0f * (91902.0f + 1579.0f * seta) * eta - 35632.0f * eta2)
-               + 42840.0f * (-1.0f + 4.0f * eta) * PI)) / 32256.0f;
-    A[6] = -((PI * PI)
-             * (-336.0f * (-3248849057.0f + 2943675504.0f * c12 - 3339284256.0f * chi_1 * chi_2 + 2943675504.0f * c22)
-                    * eta2
-                - 324322727232.0f * eta3
-                - 7.0f * (-177520268561.0f + 107414046432.0f * c22 + 107414046432.0f * c12 * sp1
-                          - 107414046432.0f * c22 * seta
-                          + 11087290368.0f * (chi_1 + chi_2 + chi_1 * seta - chi_2 * seta) * PI)
-                + 12.0f * eta * (-545384828789.0f - 176491177632.0f * chi_1 * chi_2 + 202603761360.0f * c22
-                                 + 77616.0f * c12 * (2610335.0f + 995766.0f * seta) - 77287373856.0f * c22 * seta
-                                 + 5841690624.0f * (chi_1 + chi_2) * PI + 21384760320.0f * (PI * PI))))
-           / 6.0085960704e10f;
+    if (AMPLITUDE) {
+        float* A = w.A;
+        A[2] = ((-969.0f + 1804.0f * eta) * powf(PI, 2.0f / 3.0f)) / 672.0f;
+        A[3] = ((chi_1 * (81.0f * sp1 - 44.0f * eta) + chi_2 * (81.0f - 81.0f * seta - 44.0f * eta)) * PI) / 48.0f;
+        A[4] = ((-27312085.0f - 10287648.0f * c22 - 10287648.0f * c12 * sp1 + 10287648.0f * c22 * seta
+                 + 24.0f * (-1975055.0f + 857304.0f * c12 - 994896.0f * chi_1 * chi_2 + 857304.0f * c22) * eta
+                 + 35371056.0f * eta2) * powf(PI, 4.0f / 3.0f)) / 8.128512e6f;
+        A[5] = (powf(PI, 5.0f / 3.0f)
+                * (chi_2 * (-285197.0f * (-1.0f + seta) + 4.0f * (-91902.0f + 1579.0f * seta) * eta - 35632.0f * eta2)
+                   + chi_1 * (285197.0f * sp1 - 4.0f * (91902.0f + 1579.0f * seta) * eta - 35632.0f * eta2)
+                   + 42840.0f * (-1.0f + 4.0f * eta) * PI)) / 32256.0f;
+        A[6] = -((PI * PI)
+                 * (-336.0f * (-3248849057.0f + 2943675504.0f * c12 - 3339284256.0f * chi_1 * chi_2 + 2943675504.0f * c22)
+                        * eta2
+                    - 324322727232.0f * eta3
+                    - 7.0f * (-177520268561.0f + 107414046432.0f * c22 + 107414046432.0f * c12 * sp1
+                              - 107414046432.0f * c22 * seta
+                              + 11087290368.0f * (chi_1 + chi_2 + chi_1 * seta - chi_2 * seta) * PI)
+                    + 12.0f * eta * (-545384828789.0f - 176491177632.0f * chi_1 * chi_2 + 202603761360.0f * c22
+                                     + 77616.0f * c12 * (2610335.0f + 995766.0f * seta) - 77287373856.0f * c22 * seta
+                                     + 5841690624.0f * (chi_1 + chi_2) * PI + 21384760320.0f * (PI * PI))))
+               / 6.0085960704e10f;
+    }
 
     // the remnant: final spin, radiated energy and the quasi-normal modes
     float S = (chi_1 * m1_s * m1_s + chi_2 * m2_s * m2_s) / (M_s * M_s), S2 = S * S, S3 = S2 * S;
@@ -340,28 +351,32 @@ GWSL_HD PhenomD phenomd_setup(float M_c, float q, float chi_1, float chi_2, floa
                       : fabsf(w.f_ringdown + (w.f_damping * (-1.0f + sqrtf(1.0f - g2 * g2)) * g3) / g2);
 
     // the phase: C1 matching at f1 and f2
-    float Mf1 = w.f1 * M_s, Mf2 = w.f2 * M_s;
-    float d_ins, d_int;
-    float phi_ins = inspiral_phase(w, Mf1, &d_ins);
-    float phi_int = intermediate_phase(w, Mf1, &d_int);
-    w.beta_1 = d_ins - d_int;
-    w.beta_0 = phi_ins - w.beta_1 * Mf1 - phi_int;
-    float d_rd;
-    phi_int = intermediate_phase(w, Mf2, &d_int) + w.beta_1 * Mf2;
-    float phi_rd = ringdown_phase(w, Mf2, &d_rd);
-    w.alpha_1 = (d_int + w.beta_1) - d_rd;
-    w.alpha_0 = phi_int + w.beta_0 - w.alpha_1 * Mf2 - phi_rd;
+    if (PHASE) {
+        float Mf1 = w.f1 * M_s, Mf2 = w.f2 * M_s;
+        float d_ins, d_int;
+        float phi_ins = inspiral_phase(w, Mf1, &d_ins);
+        float phi_int = intermediate_phase(w, Mf1, &d_int);
+        w.beta_1 = d_ins - d_int;
+        w.beta_0 = phi_ins - w.beta_1 * Mf1 - phi_int;
+        float d_rd;
+        phi_int = intermediate_phase(w, Mf2, &d_int) + w.beta_1 * Mf2;
+        float phi_rd = ringdown_phase(w, Mf2, &d_rd);
+        w.alpha_1 = (d_int + w.beta_1) - d_rd;
+        w.alpha_0 = phi_int + w.beta_0 - w.alpha_1 * Mf2 - phi_rd;
 
-    // the time (the derivative of the raw ringdown phase at f4) and phase at the reference frequency
-    ringdown_phase(w, w.f4 * M_s, &w.t_0);
-    w.Mf_ref = f_ref * M_s;
-    w.psi_ref = raw_phase(w, f_ref);
+        // the time (the derivative of the raw ringdown phase at f4) and phase at the reference frequency
+        ringdown_phase(w, w.f4 * M_s, &w.t_0);
+        w.Mf_ref = f_ref * M_s;
+        w.psi_ref = raw_phase(w, f_ref);
+    }
 
     // the amplitude: the intermediate polynomial between f3 and f4
-    float d1, d3;
-    float v1 = inspiral_amplitude(w, w.f3 * M_s, &d1);
-    float v3 = ringdown_amplitude(w, w.f4 * M_s, &d3);
-    intermediate_amplitude_coefficients(w.f3 * M_s, w.f4 * M_s, v1, w.c[3], v3, d1, d3, w.delta);
+    if (AMPLITUDE) {
+        float d1, d3;
+        float v1 = inspiral_amplitude(w, w.f3 * M_s, &d1);
+        float v3 = ringdown_amplitude(w, w.f4 * M_s, &d3);
+        intermediate_amplitude_coefficients(w.f3 * M_s, w.f4 * M_s, v1, w.c[3], v3, d1, d3, w.delta);
+    }
     w.amp_0 = sqrtf(2.0f / 3.0f * eta) * powf(PI, -1.0f / 6.0f) * (2.0f * sqrtf(5.0f / (64.0f * PI))) * M_s * M_s / MPC_S;
     w.f_cut = floorf(F_CUT / M_s / df) * df;
     return w;
@@ -452,8 +467,11 @@ GWSL_HD float poly_atan(float x) {                    // Cephes atanf, branch-fr
     return x < 0.0f ? -y : y;
 }
 
-// phenomd_amplitude_phase at the frequency of the powers p, in the fast form
-GWSL_HD void phenomd_fast(const PhenomD& w, const MassPowers& m, const float* p, float* amplitude, float* phase) {
+// phenomd_amplitude_phase at the frequency of the powers p, in the fast form: the phase from the phase part of the
+// set-up (w), the amplitude from the amplitude part (wa), which may be the same. Without merger_ringdown, the
+// merger-ringdown region is not computed, which leaves the result unchanged if f is below both w.f2 and wa.f4.
+GWSL_HD void phenomd_fast(const PhenomD& w, const PhenomD& wa, const MassPowers& m, const float* p, float* amplitude,
+                          float* phase, bool merger_ringdown = true) {
     const float third = 1.0f / 3.0f;
     const float f = p[POW_F], Mf = w.M_s * f;
     const float* c = w.c;
@@ -472,22 +490,33 @@ GWSL_HD void phenomd_fast(const PhenomD& w, const MassPowers& m, const float* p,
     const float ph_int = (c[11] * Mf + c[12] * (m.log_m + p[POW_LOG_F]) - c[13] * i3 * third) * m.inv_eta
                        + w.beta_1 * Mf + w.beta_0;
     // the merger-ringdown phase
-    const float y = (Mf - c[18] * m.Mf_rd) * m.inv_Mf_damp;
-    const float ph_rd = (c[14] * Mf - c[15] * iMf + 4.0f * third * c[16] * (m.m34 * p[POW_F34]) + c[17] * poly_atan(y))
-                      * m.inv_eta + w.alpha_0 + w.alpha_1 * Mf;
+    float ph_rd = 0.0f;
+    if (merger_ringdown) {
+        const float y = (Mf - c[18] * m.Mf_rd) * m.inv_Mf_damp;
+        ph_rd = (c[14] * Mf - c[15] * iMf + 4.0f * third * c[16] * (m.m34 * p[POW_F34]) + c[17] * poly_atan(y))
+              * m.inv_eta + w.alpha_0 + w.alpha_1 * Mf;
+    }
     const float raw = f < w.f1 ? ph_ins : (f < w.f2 ? ph_int : ph_rd);
     const bool inside = f < w.f_cut;
     *phase = inside ? -(raw - (w.t_0 * (Mf - w.Mf_ref) + w.psi_ref)) : -2.0f * PI;
     // the amplitude
     const float m43 = Mf * m13, m53 = Mf * m23, mm2 = Mf * Mf;
-    const float* A = w.A;
-    const float a_ins = 1.0f + A[2] * m23 + A[3] * Mf + A[4] * m43 + A[5] * m53 + A[6] * mm2 + c[0] * mm2 * m13
-                      + c[1] * mm2 * m23 + c[2] * mm2 * Mf;
-    const float a_int = w.delta[0] + Mf * (w.delta[1] + Mf * (w.delta[2] + Mf * (w.delta[3] + Mf * w.delta[4])));
-    const float u = Mf - m.Mf_rd;
-    const float a_rd = inside ? poly_exp(-u * c[5] * m.inv_s) * (m.s * c[4]) / (u * u + m.s * m.s) : 0.0f;
-    const float a = f < w.f3 ? a_ins : (f < w.f4 ? a_int : a_rd);
-    *amplitude = w.amp_0 * m.mm76 * p[POW_FM76] * a;
+    const float* A = wa.A;
+    const float* ca = wa.c;
+    const float a_ins = 1.0f + A[2] * m23 + A[3] * Mf + A[4] * m43 + A[5] * m53 + A[6] * mm2 + ca[0] * mm2 * m13
+                      + ca[1] * mm2 * m23 + ca[2] * mm2 * Mf;
+    const float a_int = wa.delta[0] + Mf * (wa.delta[1] + Mf * (wa.delta[2] + Mf * (wa.delta[3] + Mf * wa.delta[4])));
+    float a_rd = 0.0f;
+    if (merger_ringdown) {
+        const float u = Mf - m.Mf_rd;
+        a_rd = inside ? poly_exp(-u * ca[5] * m.inv_s) * (m.s * ca[4]) / (u * u + m.s * m.s) : 0.0f;
+    }
+    const float a = f < wa.f3 ? a_ins : (f < wa.f4 ? a_int : a_rd);
+    *amplitude = wa.amp_0 * m.mm76 * p[POW_FM76] * a;
+}
+
+GWSL_HD void phenomd_fast(const PhenomD& w, const MassPowers& m, const float* p, float* amplitude, float* phase) {
+    phenomd_fast(w, w, m, p, amplitude, phase);
 }
 
 }  // namespace gwsl

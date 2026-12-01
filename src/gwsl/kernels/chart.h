@@ -54,6 +54,30 @@ GWSL_HD float network_response(const Chart& c, const Tables& t, float ra, float 
     return sqrtf(r2);
 }
 
+// The spins along the line of constant chi_eff, and the ends of the line (lo, hi) for chi_2
+GWSL_HD void spins_on_line(const Chart& c, float q, float chi_eff, float cum, float* chi_1, float* chi_2, float* lo,
+                           float* hi) {
+    float a = c.a_max;
+    *lo = fmaxf(-a, ((1.0f + q) * chi_eff - a) / q);
+    *hi = fminf(a, ((1.0f + q) * chi_eff + a) / q);
+    *chi_2 = *lo + cum * (*hi - *lo);
+    *chi_1 = (1.0f + q) * chi_eff - q * *chi_2;
+}
+
+// The parameters of a cube point that the waveform's set-up reads (M_c, q, the spins and the deformabilities), as
+// chart_point computes them
+GWSL_HD void chart_intrinsic(const Chart& c, const float* u, float* p) {
+    float x[6];
+    const int n = c.tidal ? 6 : 4;
+    for (int i = 0; i < n; i++) x[i] = c.lo[i] + c.width[i] * u[i];
+    float lo, hi;
+    p[M_C] = x[0];
+    p[Q] = expf(x[1]);
+    spins_on_line(c, p[Q], x[2], x[3], &p[CHI_1], &p[CHI_2], &lo, &hi);
+    p[LAMBDA_1] = c.tidal ? x[4] : 0.0f;
+    p[LAMBDA_2] = c.tidal ? x[5] : 0.0f;
+}
+
 GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) {
     ChartPoint out;
     float x[MAX_DIMENSIONS];
@@ -74,9 +98,8 @@ GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) 
     float psi = x[k++], tau = x[k++];
 
     // the spins along the line of constant chi_eff
-    float q = expf(lnq), a = c.a_max;
-    float lo = fmaxf(-a, ((1.0f + q) * chi_eff - a) / q), hi = fminf(a, ((1.0f + q) * chi_eff + a) / q);
-    float chi_2 = lo + cum * (hi - lo), chi_1 = (1.0f + q) * chi_eff - q * chi_2;
+    float q = expf(lnq), a = c.a_max, lo, hi, chi_1, chi_2;
+    spins_on_line(c, q, chi_eff, cum, &chi_1, &chi_2, &lo, &hi);
     // the sky
     float ra = c.ra, dec = c.dec;
     float n[3] = {0.0f, 0.0f, 0.0f};
