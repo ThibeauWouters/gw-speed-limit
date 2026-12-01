@@ -121,10 +121,10 @@ __device__ __forceinline__ bool any_walking(const G& g) {
 }
 
 // ------------------------------------------------------------------------------------------------- the kernels
-template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES, bool WINDOW_FORM = false, int EPL = 0>
-__global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
+template <int NW, int CANDIDATES, bool WINDOW_FORM = false, int EPL = 0>
+__global__ void __launch_bounds__(32 * (NW * CANDIDATES + 1))
     staged_walkers(Chart c, Tables t, StageTables global_tables, WalkerArgs a) {
-    using G = Group<NW, CANDIDATES, EDGE_WARPS>;
+    using G = Group<NW, CANDIDATES>;
     extern __shared__ float4 shared_memory[];
     G& g = *reinterpret_cast<G*>(shared_memory);
     float* scratch = reinterpret_cast<float*>(shared_memory + (sizeof(G) + 15) / 16);
@@ -136,7 +136,7 @@ __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
     const int solve_walker = warp * l.walkers_per_warp + lane / per_walker;
     const bool walker_thread = warp < l.warps && lane % per_walker == 0 && lane / per_walker < l.walkers_per_warp
                                && solve_walker < NW;
-    const bool service = warp == G::EDGES && lane < NW * (32 / NW);
+    const bool service = warp == G::SLOTS && lane < NW * (32 / NW);
     const int w = service ? lane % NW : min(solve_walker, NW - 1), k = lane / NW;
     const int global = blockIdx.x * NW + w;
     const bool live = global < a.K;
@@ -144,9 +144,6 @@ __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
     const float lstar = a.state ? a.state->lstar : a.lstar;
     const Random stream(stream_key(a.seed, (uint64_t)iteration + 1, (uint64_t)min(global, a.K - 1)));
     int made = 0;                                       // service thread: the moves of its walker drawn
-#ifdef GWSL_PROFILE
-    long long mark_ = clock64();
-#endif
     if (walker_thread) {
         const int from = live ? a.start[global] : 0;
         for (int i = 0; i < a.d; i++) g.x[w][i] = a.starts[(size_t)from * a.d + i];
@@ -175,29 +172,21 @@ __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
         }
         scalar_stage(c, t, g, warp, lane);
         __syncthreads();
-        STAGE_MARK(0)
-        for (int slot = warp; warp < G::EDGES && slot < G::SLOTS; slot += G::EDGES)
-            edge_stage<WINDOW_FORM, EPL>(c, t, s, g, scratch + warp * (slot_scratch_bytes(s) / 4), slot, lane);
+        if (warp < G::SLOTS)
+            edge_stage<WINDOW_FORM, EPL>(c, t, s, g, scratch + warp * (slot_scratch_bytes(s) / 4), warp, lane);
         if (service) {
             for (int pass = 0; pass < (32 / NW < 4 ? 2 : 1); pass++) draw_moves(g, a, stream, made, done, on, w, k);
             if (k == 0) g.ready[w] = made;
         }
         __syncthreads();
-        STAGE_MARK(1)
         if (warp < l.warps) {
             solve_stage(c, t, s, g, l, warp, lane);
-            PART_START
             if (walker_thread) {
                 accept_moves(g, lstar, a.d, w);
                 propose_candidates(g, a.n_steps, a.d, live, w);
             }
-            PART_MARK(10)
         }
         __syncthreads();
-        STAGE_MARK(2)
-#ifdef GWSL_PROFILE
-        if (blockIdx.x == 0 && threadIdx.x == 0) stage_cycles[3]++;
-#endif
     }
     if (walker_thread && live) {
         for (int i = 0; i < a.d; i++) a.out_u[(size_t)global * a.d + i] = g.x[w][i];

@@ -66,7 +66,7 @@ struct PrecessingRows {
                                       // (0) and of LAL's rule on the solve (1), for precessing_msa_nodes
     int* msa_count;                   // (2,): their numbers
     int max_rows;
-    unsigned long long* tally;        // over the calls: the rows that filled their slots, and those left without a place
+    unsigned long long* tally;        // (2,): over the calls: the rows that filled their slots, and those left without a place
 };
 
 GWSL_HD int precessing_intervals(const PrecessingTables& t) {
@@ -100,7 +100,7 @@ inline size_t precessing_rows_bytes(const PrecessingTables& t, int max_rows) {
          + up(sizeof(float) * (size_t)t.n_phase * max_rows) + up(sizeof(unsigned short) * (size_t)t.n_phase * max_rows)
          + up(sizeof(int) * max_rows) + up(sizeof(int) * (max_rows + 1))
          + up(sizeof(float) * (size_t)2 * MAX_DETECTORS * t.n_phase * max_rows)
-         + up(sizeof(double) * precessing_pool_nodes(t) * PRECESSING_POOL) + up(sizeof(int) * 2 * max_rows) + 48;
+         + up(sizeof(double) * precessing_pool_nodes(t) * PRECESSING_POOL) + up(sizeof(int) * 2 * max_rows) + 32;
 }
 
 inline PrecessingRows precessing_rows(const PrecessingTables& t, int max_rows, void* base) {
@@ -157,8 +157,8 @@ inline PrecessingRows precessing_rows(const PrecessingTables& t, int max_rows, v
     r.msa_list = reinterpret_cast<int*>(p);
     p += up(sizeof(int) * 2 * max_rows);
     r.tally = reinterpret_cast<unsigned long long*>(p);
-    r.pool_next = reinterpret_cast<int*>(p + 32);
-    r.msa_count = reinterpret_cast<int*>(p + 40);
+    r.pool_next = reinterpret_cast<int*>(p + 16);
+    r.msa_count = reinterpret_cast<int*>(p + 20);
     return r;
 }
 

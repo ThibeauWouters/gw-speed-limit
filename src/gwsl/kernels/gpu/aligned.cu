@@ -52,8 +52,8 @@ template <class G, int NW, int C>
 static void launch_density(cudaStream_t stream, const Chart& c, const Tables& t, const StageTables& s, const float* u,
                            int n, int d, float* out) {
     const size_t bytes = group_bytes<G>(s);
-    auto kernel = s.window ? staged_density<NW, C, NW * C, true>
-                           : s.epl == 2 ? staged_density<NW, C, NW * C, false, 2> : staged_density<NW, C, NW * C, false>;
+    auto kernel = s.window ? staged_density<NW, C, true>
+                           : s.epl == 2 ? staged_density<NW, C, false, 2> : staged_density<NW, C, false>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
     kernel<<<(n + G::SLOTS - 1) / G::SLOTS, 32 * G::WARPS, bytes, stream>>>(c, t, s, u, n, d, out);
 }

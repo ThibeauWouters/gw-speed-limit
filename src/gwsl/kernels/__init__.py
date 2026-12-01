@@ -18,7 +18,7 @@ equations (``likelihood/precessing.h`` and ``waveforms/xphm/``, with ``precessin
 The kernels are built into shared libraries next to this file (see ``scripts/build_kernels.sh``); ``available`` tells
 whether the library of a platform is there. The modules here find and register them (``library``), and build the
 aligned-spin (``aligned``) and precessing (``precessing``) likelihoods, the exact likelihood of the refits (``exact``)
-and the compiled samplers (``samplers``); their public names are all here.
+and the compiled samplers (``sampling``); their public names are all here.
 """
 from .aligned import PARAMETERS, TARGET, WAVEFORMS, CompiledLikelihood, binned_likelihood
 from .exact import EXACT_KEYS, EXACT_NODES, EXACT_PRUNE, exact_likelihood, exact_precessing_likelihood
@@ -31,7 +31,7 @@ from .precessing import (
     precessing_binned_likelihood,
     spintaylor_pieces,
 )
-from .samplers import CHART_SIZE, MAX_DIMENSIONS, chart_array, de_nested_sampling, density, latent_nested_sampling
+from .sampling import CHART_SIZE, MAX_DIMENSIONS, chart_array, de_nested_sampling, density, latent_nested_sampling
 
 __all__ = ["ANGLES", "CHART_SIZE", "EXACT_KEYS", "EXACT_NODES", "EXACT_PRUNE", "HANDLERS", "LIBRARIES",
            "MAX_DIMENSIONS", "PARAMETERS", "PRUNE", "SPINTAYLOR_TOLERANCE", "TARGET", "WAVEFORMS", "CompiledLikelihood",

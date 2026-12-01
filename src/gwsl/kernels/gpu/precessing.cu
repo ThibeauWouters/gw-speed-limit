@@ -105,7 +105,7 @@ static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, P
     void* base = take(precessing_rows_bytes(t, max_rows));
     if (!base) return {};
     const PrecessingRows r = precessing_rows(t, max_rows, base);
-    cudaMemsetAsync(r.tally, 0, 4 * sizeof(unsigned long long), stream);
+    cudaMemsetAsync(r.tally, 0, 2 * sizeof(unsigned long long), stream);
     if (rows_out) *rows_out = r;
     const size_t acc_bytes = sizeof(float) * ((size_t)t.n_bins * N_HARMONICS + (size_t)(t.n_nodes > 0 ? t.n_nodes - 1 : 0) * N_MOMENTS);
     if (cudaFuncSetAttribute(precessing_acc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)acc_bytes) != cudaSuccess)
@@ -135,7 +135,7 @@ BatchDensity precessing_stage_density(cudaStream_t stream, const Chart& c, const
 }
 
 void report_resolves(cudaStream_t stream, const unsigned long long* device_tally) {
-    unsigned long long tally[4] = {0, 0, 0, 0};
+    unsigned long long tally[2] = {0, 0};
     cudaMemcpyAsync(tally, device_tally, sizeof(tally), cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
     if (tally[0]) fprintf(stderr, "precessing stage: %llu rows filled %d nodes and were solved again; %llu of them "

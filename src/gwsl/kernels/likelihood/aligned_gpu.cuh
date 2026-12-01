@@ -311,12 +311,11 @@ inline void stage_pointers(StageTablesHost& h, const float4* base) {
 }
 
 // ------------------------------------------------------------------------------------------- the state of a group
-// NW walkers with CANDIDATES slots each, and EDGE_WARPS warps that take the slots in turn in the edge stage; a service
-// warp after them
-template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES>
+// NW walkers with CANDIDATES slots each, a warp a slot in the edge stage, and a service warp after them
+template <int NW, int CANDIDATES>
 struct Group {
-    static constexpr int WALKERS = NW, SLOTS = NW * CANDIDATES, EDGES = EDGE_WARPS, WARPS = EDGE_WARPS + 1;
-    static_assert(WARPS >= 4 && EDGE_WARPS <= SLOTS, "the scalar stage needs four warps (the service warp may be one)");
+    static constexpr int WALKERS = NW, SLOTS = NW * CANDIDATES, WARPS = SLOTS + 1;
+    static_assert(WARPS >= 4, "the scalar stage needs four warps (the service warp may be one)");
     static_assert(SLOTS <= 32, "a thread of the scalar stage is a slot");
     // the scalar stage's results, by slot: the parts of the set-up, the chart, and the responses at the time before
     // the linear-free shift with their derivatives in the sidereal time
@@ -350,31 +349,9 @@ GWSL_HD size_t slot_scratch_bytes(const StageTables& s) {
 
 template <class G>
 GWSL_HD size_t group_bytes(const StageTables& s) {
-    return (sizeof(G) + 15) / 16 * 16 + (size_t)G::EDGES * slot_scratch_bytes(s);
+    return (sizeof(G) + 15) / 16 * 16 + (size_t)G::SLOTS * slot_scratch_bytes(s);
 }
 
-#ifdef GWSL_PROFILE
-// clock cycles of the stages of a round on the first thread of the first group, and of the parts of the stages on
-// the first thread of a warp of the first group (PART_MARK), for a development build
-static __device__ unsigned long long stage_cycles[4], part_cycles[16];
-#define STAGE_MARK(k)                                                                                               \
-    if (blockIdx.x == 0 && threadIdx.x == 0) {                                                                      \
-        long long now_ = clock64();                                                                                 \
-        stage_cycles[k] += (unsigned long long)(now_ - mark_);                                                      \
-        mark_ = now_;                                                                                               \
-    }
-#define PART_START long long part_ = clock64();
-#define PART_MARK(k)                                                                                                \
-    if (blockIdx.x == 0 && threadIdx.x % 32 == 0) {                                                                 \
-        long long now_ = clock64();                                                                                 \
-        atomicAdd(&part_cycles[k], (unsigned long long)(now_ - part_));                                             \
-        part_ = now_;                                                                                               \
-    }
-#else
-#define STAGE_MARK(k)
-#define PART_START
-#define PART_MARK(k)
-#endif
 
 // The groups (walkers, candidates of a walker, edge warps), in the order of preference, and the detectors whose bins a
 // slot holds at once: the first whose shared memory the GPU has (-1 if none). Groups of 5 walkers, as the reference
@@ -405,11 +382,9 @@ inline int choose_group(StageTables& s, int n_detectors) {
 template <class G>
 __device__ __forceinline__ void scalar_stage(const Chart& c, const Tables& t, G& g, int warp, int lane) {
     if (warp > 3 || lane >= G::SLOTS || !g.has[lane]) return;
-    PART_START
     const float* u = g.candidate[lane];
     if (warp == 2) {
         g.point[lane] = chart_point(c, t, u);
-        PART_MARK(2)
         return;
     }
     if (warp == 3) {
@@ -420,7 +395,6 @@ __device__ __forceinline__ void scalar_stage(const Chart& c, const Tables& t, G&
             g.response[lane][d][0] = response(t, d, p[RA], p[DEC], p[PSI], gmst);
             g.response[lane][d][1] = response_rate(t, d, p[RA], p[DEC], p[PSI], gmst);
         }
-        PART_MARK(11)
         return;
     }
     float p[N_PARAMETERS];
@@ -429,10 +403,8 @@ __device__ __forceinline__ void scalar_stage(const Chart& c, const Tables& t, G&
         Waveform w = setup_waveform<PHASE_PART>(t, p);
         g.phase[lane] = w;
         g.powers[lane] = mass_powers(w.model.bbh);
-        PART_MARK(0)
     } else {
         g.amplitude[lane] = setup_waveform<AMPLITUDE_PART>(t, p);
-        PART_MARK(1)
     }
 }
 
@@ -567,7 +539,6 @@ template <bool WINDOW_FORM, int EPL, class G>
 __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, const StageTables& s, G& g, float* scratch,
                                            int slot, int lane) {
     if (!g.has[slot]) return;
-    PART_START
     const ChartPoint& x = g.point[slot];
     if (!x.inside) {
         if (lane == 0) g.sums[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -601,7 +572,6 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         else values[place] = value;
         sum += e.w * dphi;
     }
-    PART_MARK(3)
     const float shift = linear_free_shift(t, warp_total(sum));
     if (!time_inside(c, x, shift)) {
         if (lane == 0) g.sums[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -609,7 +579,6 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
     }
     const Extrinsic ex = extrinsic_scalars(x.p, shift);
     const float gmst_shift = OMEGA_EARTH * shift;     // the change of the sidereal time of the responses
-    PART_MARK(4)
     float z_re = 0.0f, z_im = 0.0f, h = 0.0f;
     for (int d = 0; d < t.n_detectors; d++) {
         const Response r0 = g.response[slot][d][0], rate = g.response[slot][d][1];
@@ -654,14 +623,12 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         z_re += f_re * y_re - f_im * y_im;
         z_im += f_re * y_im + f_im * y_re;
         h += f2 * y_h;
-        PART_MARK(5)
         if (WINDOW_FORM) {
             window_store(window, bins, s.window_first[d * 32 + lane].x, lane);
             window_gather(s, d, bins, g.local[slot][d], lane);
         } else if (s.calibration && s.at_once == 1) {
             local_basis_sums(s, d, 1, bins, g.local[slot], lane);
         }
-        PART_MARK(6)
     }
     if (s.calibration && s.at_once > 1) local_basis_sums(s, 0, t.n_detectors, bins, g.local[slot], lane);
     z_re = warp_total(z_re);
@@ -689,7 +656,6 @@ __device__ __forceinline__ SolveLayout solve_layout(const StageTables& s, const 
 template <class G>
 __device__ __forceinline__ void solve_stage(const Chart& c, const Tables& t, const StageTables& s, G& g,
                                             const SolveLayout& l, int warp, int lane) {
-    PART_START
     const int k = lane / l.per_slot, blk = lane - k * l.per_slot, slot = warp * l.slots_per_warp + k;
     const bool mine = k < l.slots_per_warp && slot < G::SLOTS && g.has[slot];
     const float4 z = g.sums[mine ? slot : 0];
@@ -706,7 +672,6 @@ __device__ __forceinline__ void solve_stage(const Chart& c, const Tables& t, con
                                                           i1_over_i0(az), z.x / az, z.y / az, xg, xv, xw, f.x, f.y, f.z);
         }
         __syncwarp();
-        PART_MARK(7)
         MarginalTerms terms;
         if (active) {
             terms = marginal_terms(z.x, z.y, z.z, g.blocks[slot], l.per_slot, s.log_variance_sum);
@@ -714,7 +679,6 @@ __device__ __forceinline__ void solve_stage(const Chart& c, const Tables& t, con
                                                         terms.y1);
         }
         __syncwarp();
-        PART_MARK(8)
         if (active && blk == 0) {
             float worst = 0.0f;
             for (int i = 0; i < l.per_slot; i++) worst = fmaxf(worst, g.worst[slot][i]);
@@ -728,7 +692,6 @@ __device__ __forceinline__ void solve_stage(const Chart& c, const Tables& t, con
         g.out[slot] = out == out ? out : -INFINITY;
     }
     __syncwarp();
-    PART_MARK(9)
 }
 
 // The density of the candidates of a group (g.candidate, g.has) in g.out; every thread of the group calls it
@@ -737,8 +700,8 @@ __device__ __forceinline__ void evaluate(const Chart& c, const Tables& t, const 
                                          const SolveLayout& l, int warp, int lane) {
     scalar_stage(c, t, g, warp, lane);
     __syncthreads();
-    for (int slot = warp; warp < G::EDGES && slot < G::SLOTS; slot += G::EDGES)
-        edge_stage<WINDOW_FORM, EPL>(c, t, s, g, scratch + warp * (slot_scratch_bytes(s) / 4), slot, lane);
+    if (warp < G::SLOTS)
+        edge_stage<WINDOW_FORM, EPL>(c, t, s, g, scratch + warp * (slot_scratch_bytes(s) / 4), warp, lane);
     __syncthreads();
     if (warp < l.warps) solve_stage(c, t, s, g, l, warp, lane);
     __syncthreads();
@@ -746,10 +709,10 @@ __device__ __forceinline__ void evaluate(const Chart& c, const Tables& t, const 
 
 // ------------------------------------------------------------------------------------------------- the kernels
 // The density at n points of the cube, a point to a slot
-template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES, bool WINDOW_FORM = false, int EPL = 0>
-__global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
+template <int NW, int CANDIDATES, bool WINDOW_FORM = false, int EPL = 0>
+__global__ void __launch_bounds__(32 * (NW * CANDIDATES + 1))
     staged_density(Chart c, Tables t, StageTables global_tables, const float* u, int n, int d, float* out) {
-    using G = Group<NW, CANDIDATES, EDGE_WARPS>;
+    using G = Group<NW, CANDIDATES>;
     extern __shared__ float4 shared_memory[];
     G& g = *reinterpret_cast<G*>(shared_memory);
     float* scratch = reinterpret_cast<float*>(shared_memory + (sizeof(G) + 15) / 16);
@@ -774,11 +737,11 @@ __global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
 // The density of a batch of rows whose number is on the device (count), a row to a slot: row j is the point rows[j],
 // and its value goes to out[index[j]]. Blocks past the count leave at once, so that the launch can be made for the
 // largest batch (a node of a graph whose batches are made on the device).
-template <int NW, int CANDIDATES, int EDGE_WARPS = NW * CANDIDATES, bool WINDOW_FORM = false, int EPL = 0>
-__global__ void __launch_bounds__(32 * (EDGE_WARPS + 1))
+template <int NW, int CANDIDATES, bool WINDOW_FORM = false, int EPL = 0>
+__global__ void __launch_bounds__(32 * (NW * CANDIDATES + 1))
     staged_batch(Chart c, Tables t, StageTables global_tables, const float* rows, const int* count, const int* index,
                  int d, float* out) {
-    using G = Group<NW, CANDIDATES, EDGE_WARPS>;
+    using G = Group<NW, CANDIDATES>;
     const int n = *count;
     if ((int)blockIdx.x * G::SLOTS >= n) return;       // the whole block
     extern __shared__ float4 shared_memory[];
@@ -849,26 +812,14 @@ static __device__ float warp_marginalise(const Tables& t, const float* moments, 
     return ok ? out : log_l0;
 }
 
-#ifdef GWSL_PROFILE
-// clock cycles of each phase of warp_density (the first thread of each warp), for a development build
-static __device__ unsigned long long profile_cycles[8];
-#define PROFILE_MARK(k) if (lane == 0) { long long now_ = clock64(); atomicAdd(&profile_cycles[k], (unsigned long long)(now_ - mark_)); mark_ = now_; }
-#else
-#define PROFILE_MARK(k)
-#endif
 
 static __device__ float warp_density(const Chart& c, const Tables& t, const float* u, const Workspace& ws, int lane) {
-#ifdef GWSL_PROFILE
-    long long mark_ = clock64();
-#endif
     for (int i = 0; i < c.n_dimensions; i++)
         if (!(u[i] > 0.0f && u[i] < 1.0f)) return -INFINITY;
     ChartPoint x = chart_point(c, t, u);
     if (!x.inside) return -INFINITY;
-    PROFILE_MARK(0)
     Waveform w = setup_waveform(t, x.p);
     const MassPowers m = mass_powers(w.model.bbh);
-    PROFILE_MARK(1)
     float sum = 0.0f;
     for (int e = lane; e < t.n_active; e += 32) {
         float amplitude, phase;
@@ -879,7 +830,6 @@ static __device__ float warp_density(const Chart& c, const Tables& t, const floa
         sum += t.edges[4 * e + 3] * ws.edges[2 * e + 1];
     }
     float shift = linear_free_shift(t, warp_sum(sum));
-    PROFILE_MARK(2)
     if (!time_inside(c, x, shift)) return -INFINITY;
     __syncwarp();
     Extrinsic e = extrinsic(t, x.p, shift);
@@ -889,12 +839,9 @@ static __device__ float warp_density(const Chart& c, const Tables& t, const floa
         bin(t, e, ws.edges, d * t.n_bins + b, ws.bins + 3 * (d * t.n_bins + b));
     }
     __syncwarp();
-    PROFILE_MARK(3)
     for (int k = lane; k < n_moments(t); k += 32) ws.moments[k] = moment(t, ws.bins, k);
     __syncwarp();
-    PROFILE_MARK(4)
     float out = warp_marginalise(t, ws.moments, lane) + x.log_prior + c.log_volume;
-    PROFILE_MARK(5)
     return out == out ? out : -INFINITY;
 }
 

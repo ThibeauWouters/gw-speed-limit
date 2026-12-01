@@ -286,14 +286,6 @@ struct ModesT {
 };
 using Modes = ModesT<double>;
 
-// The coefficients of the modes in single precision, for the parts of the GPU's edges that take them in single precision
-// (xphm/edge32.h): a conversion for each row, not for each edge (a conversion is double-precision work)
-GWSL_HD void modes_float(const Modes& m, ModesT<float>* f) {
-    const double* a = reinterpret_cast<const double*>(&m);
-    float* b = reinterpret_cast<float*>(f);
-    for (int i = 0; i < (int)(sizeof(Modes) / sizeof(double)); ++i) b[i] = (float)a[i];
-}
-
 // The modes (2, 1), (2, 2), (3, 2), (3, 3), (4, 4) at the frequency of x, as ripple's h_lm with phi0 = 0 (without the
 // sign (-1)^l and the amplitude at the distance of the source)
 GWSL_HD void modes_at(const Modes& m, const Powers& x, Complex* h) {

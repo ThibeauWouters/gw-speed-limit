@@ -18,9 +18,6 @@ namespace gwsl {
 
 constexpr float PI = 3.14159265358979323846f;
 constexpr float MTSUN = 4.925490947641267e-6f;                   // G M_sun / c^3 [s]
-constexpr float EULER_GAMMA = 0.5772156649015329f;
-constexpr float MPC_S = 3.085677581491367e22f / 299792458.0f;    // 1 Mpc / c [s]
-constexpr float F_CUT = 0.2f;                                    // the end of the model, f M
 
 // sin and cos as polynomials after a reduction to [-pi/4, pi/4] (Cephes; about 1e-7 relative), branch-free so that
 // loops over the edges vectorise

@@ -55,7 +55,6 @@ constexpr int HM_INS_AMP = 6;
 constexpr int HM_INTER_AMP = 9;
 constexpr int HM_RD_AMP = 13;
 constexpr int HM_RING = 16;
-constexpr int HM_DAMP = 17;
 constexpr int HM_PN = 18;
 constexpr int M32 = 141;  // the mode (3,2): M32 + the offsets below
 constexpr int M32_INTER_PHASE = 0;

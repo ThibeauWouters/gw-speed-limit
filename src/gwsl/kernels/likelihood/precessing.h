@@ -29,7 +29,6 @@
 
 namespace gwsl {
 
-constexpr int N_GROUPS = 4;               // the groups of modes with m' = 1, 2, 3, 4
 constexpr int N_HARMONICS = 15;           // a bin: z_a (4 complex), H_0 (real), H_1..H_3 (complex)
 constexpr int MAX_PHASES = 4096;
 

@@ -38,8 +38,8 @@ from .data import frequency_domain
 from .de import de_nested_sampling
 from .detectors import detector, response, sidereal_time
 from .latent import latent_nested_sampling
-from .prior import component_masses
 from .likelihood import calibrated_likelihood, precessing_likelihood
+from .prior import component_masses
 from .relbin import binned_likelihood, float32_binned_likelihood
 from .sampler import nested_sampling
 from .search import matched_filter, template_bank

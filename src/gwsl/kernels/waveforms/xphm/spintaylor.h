@@ -428,7 +428,7 @@ struct NodeSlots {
     int capacity;           // the nodes of a slot
 };
 
-enum Status { VALID = 0, NO_SOLVE = 1, FULL = 2, FAILED = 3 };
+enum { VALID = 0, NO_SOLVE = 1, FULL = 2, FAILED = 3 };
 
 struct SideResult {
     int count;              // the nodes
