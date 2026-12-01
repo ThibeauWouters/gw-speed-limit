@@ -649,18 +649,23 @@ GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, co
 
 // --------------------------------------------------------------------------------------------- l and G at a frequency
 // The nodes of a source, to read
+// No arrays: a member taken by a side that is not a constant would put the struct in a GPU thread's local memory.
 struct Nodes {
-    const double* u[2];
-    const double* c[2];
-    int count[2];
-    int probes;             // log2 of the capacity
+    const double *u0, *u1;  // the places of the nodes of each side
+    const double *c0, *c1;  // their coefficients
+    int count0, count1;
+    int probes;             // the steps of the search: log2 of the capacity, or of the larger count
     double u_ref;           // the two sides divide here
+
+    GWSL_HD const double* u(int side) const { return side ? u1 : u0; }
+    GWSL_HD const double* c(int side) const { return side ? c1 : c0; }
+    GWSL_HD int count(int side) const { return side ? count1 : count0; }
 };
 
 GWSL_HD Nodes nodes_of(const NodeSlots& s, int count0, int count1, double u_ref) {
     int probes = 0;
     while ((1 << probes) < s.capacity) ++probes;
-    return {{s.u[0], s.u[1]}, {s.c[0], s.c[1]}, {count0, count1}, probes, u_ref};
+    return {s.u[0], s.u[1], s.c[0], s.c[1], count0, count1, probes, u_ref};
 }
 
 struct Point {
@@ -671,8 +676,8 @@ struct Point {
 // The node of u on its side. Past the last node of a side the last quartic continues. The search has the same number
 // of probes for every u.
 GWSL_HD int node_index(const Nodes& n, double u, int side) {
-    const double* nu = n.u[side];
-    const int count = n.count[side];
+    const double* nu = n.u(side);
+    const int count = n.count(side);
     int j = 0;
     for (int p = n.probes - 1; p >= 0; --p) {
         const int t = j + (1 << p);
@@ -682,8 +687,8 @@ GWSL_HD int node_index(const Nodes& n, double u, int side) {
 }
 
 GWSL_HD Point node_point_at(const Nodes& n, double u, int side, int j) {
-    const double* q = n.c[side] + (long)j * NODE;
-    const double th = (u - n.u[side][j]) * q[0];
+    const double* q = n.c(side) + (long)j * NODE;
+    const double th = (u - n.u(side)[j]) * q[0];
     const double slope = -(PI / 3.0) * (u * u) * (u * u) * q[0];    // d / d Mf = (d u / d Mf) (1 / h) d / d theta
     Point r;
     r.s = q[1];
@@ -821,7 +826,7 @@ GWSL_HD TailSample tail_sample(const SpinTaylorRow& row, const SpinTaylorHead& h
     // has the times before f_ref (f_ref is then less than TAIL samples before the end).
     const int side = tj < 0.0 ? 0 : 1;
     const double* c = slots.t[side];
-    const int count = n.count[side];
+    const int count = n.count(side);
     int j = 0;
     if (side == 1) {
         j = count - 1;
@@ -841,8 +846,8 @@ GWSL_HD TailSample tail_sample(const SpinTaylorRow& row, const SpinTaylorHead& h
         th -= v / d;
     }
     // l, its slope in Mf and G there, from the same node
-    const double* q = n.c[side] + (long)j * NODE;
-    const double u = n.u[side][j] + th / q[0], slope = -(PI / 3.0) * (u * u) * (u * u) * q[0];
+    const double* q = n.c(side) + (long)j * NODE;
+    const double u = n.u(side)[j] + th / q[0], slope = -(PI / 3.0) * (u * u) * (u * u) * q[0];
     double l[3], dl[3];
     for (int i = 0; i < 3; ++i) {
         const double* b = q + 2 + 5 * i;
@@ -1129,7 +1134,7 @@ struct NodeCursor {
 };
 
 GWSL_HD NodeCursor node_cursor(const Nodes& n) {
-    return {{n.count[0] - 1, 0}};
+    return {{n.count(0) - 1, 0}};
 }
 
 // A cursor that finds its first node by the search: for a single place (a GPU thread a frequency)
@@ -1143,8 +1148,8 @@ struct NodeValue {
 
 GWSL_HD NodeValue node_value(const Nodes& n, double u, NodeCursor* cursor) {
     const int side = u > n.u_ref ? 0 : 1;
-    const double* nu = n.u[side];
-    const int count = n.count[side];
+    const double* nu = n.u(side);
+    const int count = n.count(side);
     int j = cursor->side[side];
     if (j < 0) j = node_index(n, u, side);     // a cursor without a place starts from the search
     if (j >= count) j = count - 1;
@@ -1156,7 +1161,7 @@ GWSL_HD NodeValue node_value(const Nodes& n, double u, NodeCursor* cursor) {
         while (j > 0 && nu[j] < u) --j;
     }
     cursor->side[side] = j;
-    const double* q = n.c[side] + (long)j * NODE;
+    const double* q = n.c(side) + (long)j * NODE;
     const double th = (u - nu[j]) * q[0];
     NodeValue r;
     r.s = q[1];

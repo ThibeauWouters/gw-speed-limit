@@ -78,7 +78,8 @@ struct PrecessingTables {
     const float* variances;         // (n_detectors, 2 n_nodes): of the amplitude and of the phase at the nodes
     const float* phasors;           // (n_phase, 4, 2): exp(i m phi) at each phase of the grid
     const double* powers;           // (n_edges, xphm::EDGE_POWERS): the powers of f of each edge
-    const float* weights32;         // the weights in single precision (the GPU's edges)
+    const float* weights32;         // (n_detectors, n_edges, 6, 2): the weights in single precision, a record of the five
+                                    // modes and a pad for each (detector, edge) (the GPU's edges)
     const float* pre;               // (n_detectors, 2, PRE): the prior's terms of each block of the calibration (the GPU)
     float prune, calibration_shift_max;
     xphm::SpinTaylorSettings spintaylor;
@@ -223,73 +224,14 @@ GWSL_HD void precessing_edge(const PrecessingTables& t, const xphm::XPHMST& w, c
 }
 
 // precessing_edge in mixed precision (xphm/edge32.h), as the GPU computes it, in two parts: the co-precessing modes hl of
-// an edge (precessing_copr32), and their twist and products with the response, the weights and the time shifts
-// (precessing_twist32), with the angles of the SpinTaylor nodes (head, nodes) or of the MSA (msa, where not null)
+// an edge (precessing_copr32), then their twist and products with the response, the weights and the time shifts
+// (edge32_kernel, precessing.cuh)
 GWSL_HD bool precessing_copr32(const xphm::Modes& modes, const xphm::ModesT<float>& modes32, double amp0, double mf_cut,
                                const xphm::MassPowers& mass, const double* powers, xphm::Cf* hl) {
     const xphm::Fq q = xphm::fq_of(mass, powers);
     if (!(q.mf <= mf_cut)) return false;        // above the cut of the twist the modes are zero
     xphm::copr32(modes, modes32, amp0, q, hl);
     return true;
-}
-
-// The response of each detector with the rotation of the polarisations in it, over d_L, in single precision
-GWSL_HD void response32(const PrecessingTables& t, const xphm::Row32& c, const PrecessingExtrinsic& x, float* fp, float* fx) {
-    for (int d = 0; d < t.n_detectors; d++) {
-        fp[d] = (float)((x.f_plus[d] * c.c2z_d - x.f_cross[d] * c.s2z_d) * x.inv_d);
-        fx[d] = (float)((x.f_plus[d] * c.s2z_d + x.f_cross[d] * c.c2z_d) * x.inv_d);
-    }
-}
-
-GWSL_HD void precessing_twist32(const PrecessingTables& t, const xphm::SpinTaylorHead& head, const xphm::Nodes& nodes,
-                                const xphm::Msa* msa, const xphm::Row32& c, const PrecessingExtrinsic& x,
-                                const float* fp, const float* fx, const xphm::MassPowers& mass, double mf_cut,
-                                const xphm::Cf* hl, int e, float* u) {
-    using xphm::Cf;
-    const double f = t.f_edges[e];
-    const xphm::Fq q = xphm::fq_of(mass, t.powers + xphm::EDGE_POWERS * e);
-    auto out = [&](int d, int k) { return u + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e); };
-    if (!(q.mf <= mf_cut)) {
-        for (int d = 0; d < t.n_detectors; d++)
-            for (int k = 0; k < xphm::N_MODES; k++) out(d, k)[0] = out(d, k)[1] = 0.0f;
-        return;
-    }
-    Cf rot[MAX_DETECTORS];
-#pragma unroll
-    for (int d = 0; d < MAX_DETECTORS; d++)
-        if (d < t.n_detectors) rot[d] = xphm::phasor32(-f * x.dt[d]);
-    auto put = [&](int k, Cf hp, Cf hc, const xphm::Ang32& a) {
-        const Cf he = xphm::cmul(hl[k], a.e);
-#pragma unroll
-        for (int d = 0; d < MAX_DETECTORS; d++) {
-            if (d >= t.n_detectors) break;
-            const Cf C = {fp[d] * hp.re + fx[d] * hc.re, fp[d] * hp.im + fx[d] * hc.im};
-            const float* wc = t.weights32 + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e);
-            const Cf v = xphm::cmul(xphm::cmul(he, C), xphm::cmul(Cf{wc[0], wc[1]}, rot[d]));
-            out(d, k)[0] = v.re;
-            out(d, k)[1] = v.im;
-        }
-    };
-    // (2 pi / m')^(-1/3): u at the angle frequency 2 Mf / m' from (Mf)^(-1/3)
-    constexpr double scale[4] = {0.5419260701392891, 0.6827840632552957, 0.781592641796772, 0.8602540138280996};
-#pragma unroll 1
-    for (int mp = 1; mp <= 4; ++mp) {
-        const xphm::Ang32 a = msa ? xphm::msa_angles32(*msa, q.mf, mp)
-                                  : xphm::angles32(head, nodes, c, q.mf * (2.0 / mp), scale[mp - 1] * q.it,
-                                                   q.inv * (0.5 * mp), mp);
-        xphm::twist32(c, a, mp, [&](int k, Cf hp, Cf hc) { put(k, hp, hc, a); });
-    }
-}
-
-GWSL_HD void precessing_edge32(const PrecessingTables& t, const xphm::XPHMST& w, const xphm::Row32& c,
-                               const PrecessingExtrinsic& x, const xphm::MassPowers& mass, int e, float* u) {
-    xphm::Cf hl[xphm::N_MODES];
-    xphm::ModesT<float> modes32;
-    xphm::modes_float(w.w.modes, &modes32);
-    precessing_copr32(w.w.modes, modes32, w.w.amp0, w.w.mf_cut, mass, t.powers + xphm::EDGE_POWERS * e, hl);
-    float fp[MAX_DETECTORS], fx[MAX_DETECTORS];
-    response32(t, c, x, fp, fx);
-    precessing_twist32(t, w.head, w.nodes, w.msa ? &w.w.msa : nullptr, c, x, fp, fx, mass, w.w.mf_cut, hl, e, u);
 }
 
 // The edges of a point in turn (the CPU); false where it has no waveform

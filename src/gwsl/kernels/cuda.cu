@@ -645,10 +645,15 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
     precessing_phasors(t.n_phase, phasors.data());
     std::vector<float> variances((size_t)2 * t.n_detectors * t.n_nodes), pre((size_t)2 * t.n_detectors * PRE);
     std::vector<double> weights((size_t)t.n_detectors * 5 * t.n_edges * 2);
-    std::vector<float> weights32(weights.size());
+    std::vector<float> weights32((size_t)t.n_detectors * t.n_edges * COPR_STRIDE * 2, 0.0f);
     cudaMemcpyAsync(weights.data(), t.weights, sizeof(double) * weights.size(), cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
-    for (size_t i = 0; i < weights.size(); i++) weights32[i] = (float)weights[i];
+    for (int d = 0; d < t.n_detectors; d++)         // a record of the five modes and a pad for each (detector, edge)
+        for (int k = 0; k < 5; k++)
+            for (int e = 0; e < t.n_edges; e++)
+                for (int c = 0; c < 2; c++)
+                    weights32[(((size_t)d * t.n_edges + e) * COPR_STRIDE + k) * 2 + c] =
+                        (float)weights[(((size_t)d * 5 + k) * t.n_edges + e) * 2 + c];
     if (t.n_nodes > 0) {
         cudaMemcpyAsync(variances.data(), t.variances, sizeof(float) * variances.size(), cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
