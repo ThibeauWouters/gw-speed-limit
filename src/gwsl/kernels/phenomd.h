@@ -111,6 +111,8 @@ GWSL_MATH(atan, atanf)
 GWSL_MATH(exp, expf)
 GWSL_MATH(fabs, fabsf)
 GWSL_MATH(floor, floorf)
+GWSL_MATH(sin, sinf)
+GWSL_MATH(cos, cosf)
 #undef GWSL_MATH
 GWSL_HD float pow(float x, float y) { return powf(x, y); }
 GWSL_HD double pow(double x, double y) { return ::pow(x, y); }

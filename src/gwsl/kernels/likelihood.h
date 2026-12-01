@@ -130,33 +130,39 @@ GWSL_HD float edge(const Tables& t, const Waveform& w, int e, float* out) {
 
 // ---------------------------------------------------------------------------------------------- step 2: the bins
 
-struct Response {
-    float f_plus, f_cross, delay;
+template <class R>
+struct ResponseT {
+    R f_plus, f_cross, delay;
 };
+using Response = ResponseT<float>;
 
-// The antenna patterns and time delay of detector d (gwsl.detectors.response)
-GWSL_HD Response response(const Tables& t, int d, float ra, float dec, float psi, float gmst) {
-    const float* tensor = t.detectors + 13 * d;
-    const float* vertex = tensor + 9;
-    float phi = ra - gmst, theta = PI / 2.0f - dec;
-    float sin_phi = sinf(phi), cos_phi = cosf(phi), sin_theta = sinf(theta), cos_theta = cosf(theta);
-    float sin_psi = sinf(psi), cos_psi = cosf(psi);
-    float u[3] = {cos_phi * cos_theta, cos_theta * sin_phi, -sin_theta};
-    float v[3] = {-sin_phi, cos_phi, 0.0f};
-    float m[3], n[3];
+// The antenna patterns and time delay of a detector with this response tensor and vertex [m] (gwsl.detectors.response)
+template <class R>
+GWSL_HD ResponseT<R> detector_response(const R* tensor, const R* vertex, R ra, R dec, R psi, R gmst) {
+    R phi = ra - gmst, theta = R(PI_DOUBLE) / R(2.0) - dec;
+    R sin_phi = math::sin(phi), cos_phi = math::cos(phi), sin_theta = math::sin(theta), cos_theta = math::cos(theta);
+    R sin_psi = math::sin(psi), cos_psi = math::cos(psi);
+    R u[3] = {cos_phi * cos_theta, cos_theta * sin_phi, -sin_theta};
+    R v[3] = {-sin_phi, cos_phi, R(0.0)};
+    R m[3], n[3];
     for (int i = 0; i < 3; i++) {
         m[i] = -u[i] * sin_psi - v[i] * cos_psi;
         n[i] = -u[i] * cos_psi + v[i] * sin_psi;
     }
-    Response r = {0.0f, 0.0f, 0.0f};
+    ResponseT<R> r = {R(0.0), R(0.0), R(0.0)};
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) {
             r.f_plus += tensor[3 * i + j] * (m[i] * m[j] - n[i] * n[j]);
             r.f_cross += tensor[3 * i + j] * (m[i] * n[j] + n[i] * m[j]);
         }
-    float direction[3] = {sin_theta * cos_phi, sin_theta * sin_phi, cos_theta};
-    r.delay = -(direction[0] * vertex[0] + direction[1] * vertex[1] + direction[2] * vertex[2]) / SPEED_OF_LIGHT;
+    R direction[3] = {sin_theta * cos_phi, sin_theta * sin_phi, cos_theta};
+    r.delay = -(direction[0] * vertex[0] + direction[1] * vertex[1] + direction[2] * vertex[2]) / R(299792458.0);
     return r;
+}
+
+// The antenna patterns and time delay of detector d
+GWSL_HD Response response(const Tables& t, int d, float ra, float dec, float psi, float gmst) {
+    return detector_response(t.detectors + 13 * d, t.detectors + 13 * d + 9, ra, dec, psi, gmst);
 }
 
 // The derivative of the response of detector d with respect to the sidereal time. The GPU moves the response by the
@@ -318,6 +324,37 @@ GWSL_HD float i1_over_i0(float x) {
         s0 += t0;
         t1 *= y / (float)(k * (k + 1));
         s1 += t1;
+    }
+    return s1 / s0;
+}
+
+// ln I_0(x) and I_1(x) / I_0(x) in double precision (the CPU's marginal)
+GWSL_HD double log_i0_double(double x) {
+    if (x > 12.0) {
+        const double r = 1.0 / x;
+        return x - 0.5 * log(2.0 * PI_DOUBLE * x) + log(1.0 + r * (0.125 + r * (9.0 / 128 + r * (225.0 / 3072 + r * (11025.0 / 98304)))));
+    }
+    double y = 0.25 * x * x, term = 1.0, s = 1.0;
+    for (int k = 1; k < 60; k++) {
+        term *= y / (double)(k * k);
+        s += term;
+        if (term < 1e-17 * s) break;
+    }
+    return log(s);
+}
+
+GWSL_HD double i1_over_i0_double(double x) {
+    if (x > 12.0) {
+        const double r = 1.0 / x;
+        return 1.0 - 0.5 * r - 0.125 * r * r - 0.125 * r * r * r - (25.0 / 128.0) * r * r * r * r;
+    }
+    double y = 0.25 * x * x, t0 = 1.0, s0 = 1.0, t1 = 0.5 * x, s1 = 0.5 * x;
+    for (int k = 1; k < 60; k++) {
+        t0 *= y / (double)(k * k);
+        s0 += t0;
+        t1 *= y / (double)(k * (k + 1));
+        s1 += t1;
+        if (t0 < 1e-17 * s0) break;
     }
     return s1 / s0;
 }
@@ -546,23 +583,24 @@ namespace gwsl {
 
 // marginalise for a fixed number of nodes N, in the form for one thread: the Cholesky factor of each block in packed
 // storage with the reciprocals of its diagonal, and the three right-hand sides (g, v, w) solved in one pass. The same
-// arithmetic as marginalise.
-template <int N>
-GWSL_HD float marginalise_nodes(const Tables& t, const float* moments) {
+// arithmetic as marginalise. Table is Tables, or ExactTables for the exact likelihood of the refits (exact.h), whose
+// moments and prior variances are in double precision.
+template <int N, class Table, class Moment>
+GWSL_HD double marginalise_nodes(const Table& t, const Moment* moments) {
     // the form of the CPU: each block (detector, amplitude or phase) factorised and solved in turn in double
     // precision, the factor in packed storage with the reciprocals of its diagonal and the three right-hand sides
     // solved together
     constexpr int P = N * (N + 1) / 2, PER = 3 * N + P;
     const double z_re = moments[0], z_im = moments[1], h = moments[2];
     const double az = sqrt(z_re * z_re + z_im * z_im);
-    const double log_l0 = log_i0((float)az) - 0.5 * h;
+    const double log_l0 = log_i0_double(az) - 0.5 * h;
     const double u_re = z_re / az, u_im = z_im / az;
-    const double r = i1_over_i0((float)az), r_prime = 1.0 - r / az - r * r;
+    const double r = i1_over_i0_double(az), r_prime = 1.0 - r / az - r * r;
     double uvv = 0.0, uvw = 0.0, uww = 0.0, uvg = 0.0, uwg = 0.0, gg = 0.0, log_det = 0.0;
     double xg[2 * MAX_DETECTORS][N], xv[2 * MAX_DETECTORS][N], xw[2 * MAX_DETECTORS][N];
     for (int d = 0; d < t.n_detectors; d++) {
-        const float* m = moments + 3 + d * PER;
-        const float* gram = m + 3 * N;
+        const Moment* m = moments + 3 + d * PER;
+        const Moment* gram = m + 3 * N;
         for (int part = 0; part < 2; part++) {
             const int blk = 2 * d + part;
             double g[N], v[N], w[N], L[P], inv[N];
@@ -574,12 +612,12 @@ GWSL_HD float marginalise_nodes(const Tables& t, const float* moments) {
             }
             for (int i = 0, src = 0; i < N; i++)
                 for (int j = i; j < N; j++, src++) L[j * (j + 1) / 2 + i] = gram[src];
-            for (int k = 0; k < N; k++) L[k * (k + 1) / 2 + k] += t.inverse_variances[blk * N + k];
+            for (int k = 0; k < N; k++) L[k * (k + 1) / 2 + k] += (double)t.inverse_variances[blk * N + k];
             double det = 1.0;
             for (int j = 0; j < N; j++) {
                 double a = L[j * (j + 1) / 2 + j];
                 for (int k = 0; k < j; k++) a -= L[j * (j + 1) / 2 + k] * L[j * (j + 1) / 2 + k];
-                if (!(a > 0.0)) return (float)log_l0;
+                if (!(a > 0.0)) return log_l0;
                 const double l = sqrt(a);
                 L[j * (j + 1) / 2 + j] = l;
                 inv[j] = 1.0 / l;
@@ -637,7 +675,7 @@ GWSL_HD float marginalise_nodes(const Tables& t, const float* moments) {
     const double out = log_l0 + 0.5 * (gg + uvg * y0 + uwg * y1)
                      - 0.5 * ((double)t.log_variance_sum + log_det + log(fmax(det_k, 1e-30)));
     const bool ok = det_k > 0.0 && worst < t.calibration_shift_max && isfinite(out);
-    return (float)(ok ? out : log_l0);
+    return ok ? out : log_l0;
 }
 
 }  // namespace gwsl

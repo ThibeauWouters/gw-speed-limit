@@ -155,6 +155,60 @@ def binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_detectors,
     return CompiledLikelihood(arrays, attributes, n_bins, t["linear_free"])
 
 
+def exact_likelihood(fd, detectors, trigger_time, f_ref, calibration, waveform="IMRPhenomD"):
+    """The likelihood of ``gwsl.likelihood.calibrated_likelihood`` (with the same arguments) on the CPU in double
+    precision (``exact.h``), for the refits of the fiducial: a function of a dict of arrays of the parameters of the
+    candidates that returns their log likelihoods (a NumPy array). None where the kernel has not been built or the
+    calibration splines do not have the number of nodes of the kernel."""
+    from ripplegw.waveforms.cbc.IMRPhenomD.IMRPhenomD_QNMdata import QNMData_fdamp, QNMData_fRD
+
+    from ..calibration import calibrated, spline_basis, variances
+    from ..detectors import detector, sidereal_time
+
+    if waveform not in WAVEFORMS or not available("cpu"):
+        return None
+    if any(len(calibration[d]["f"]) != EXACT_NODES for d in detectors):
+        return None
+    fd = calibrated(fd, calibration)
+    f = np.ascontiguousarray(fd.f, float)
+    weight = np.stack([4 * fd.df / np.asarray(fd.psd[d], float) for d in detectors])
+    data = np.stack([np.conj(np.asarray(fd.data[d])) * w for d, w in zip(detectors, weight, strict=True)])
+    data = np.ascontiguousarray(np.stack([data.real, data.imag], axis=-1))
+    basis = np.ascontiguousarray(np.stack([spline_basis(fd.f, calibration[d]["f"]) for d in detectors]), float)
+    geometry = np.ascontiguousarray(np.stack([np.concatenate([detector(d).tensor.ravel(), detector(d).vertex])
+                                              for d in detectors]), float)
+    sigma2 = np.ascontiguousarray(variances(calibration, detectors), float)
+    qnm = [np.ascontiguousarray(q, np.float32) for q in (QNMData_fRD, QNMData_fdamp)]
+    keys = EXACT_KEYS[waveform]
+    lib = ctypes.cdll.LoadLibrary(str(library("cpu")))
+    entry = lib.gwsl_exact_log_likelihood
+    entry.restype = ctypes.c_int
+    pointer = lambda a: a.ctypes.data_as(ctypes.c_void_p)
+    fixed = (ctypes.c_int(len(f)), ctypes.c_int(len(detectors)), ctypes.c_int(EXACT_NODES), pointer(f),
+             pointer(data), pointer(weight), pointer(basis), pointer(geometry), pointer(sigma2),
+             ctypes.c_double(fd.df), ctypes.c_double(f_ref), ctypes.c_double(trigger_time - fd.t_start),
+             ctypes.c_double(sidereal_time(trigger_time)), ctypes.c_double(CALIBRATION_SHIFT_MAX),
+             pointer(qnm[0]), pointer(qnm[1]), ctypes.c_int(len(qnm[0])),
+             ctypes.c_int(waveform == "IMRPhenomD_NRTidalv2"))
+
+    def log_likelihood(p):
+        candidates = np.ascontiguousarray(np.stack([np.asarray(p[k], float) for k in keys], axis=-1))
+        out = np.empty(len(candidates))
+        status = entry(*fixed, ctypes.c_int(len(candidates)), ctypes.c_int(len(keys)), pointer(candidates),
+                       pointer(out))
+        if status != 0:
+            raise RuntimeError("the exact likelihood kernel failed")
+        return out
+
+    return log_likelihood
+
+
+EXACT_NODES = 10
+EXACT_KEYS = {"IMRPhenomD": ["M_c", "q", "chi_1", "chi_2", "d_L", "iota", "ra", "dec", "psi", "t_c"],
+              "IMRPhenomD_NRTidalv2": ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "ra",
+                                       "dec", "psi", "t_c"]}
+
+
 MAX_DIMENSIONS = 14
 CHART_SIZE = 2 + 2 * MAX_DIMENSIONS + 13 + 9 + 3 + 3 + 3
 

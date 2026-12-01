@@ -6,6 +6,7 @@
 
 #include "bindings.h"
 #include "density.h"
+#include "exact.h"
 #include "latent.h"
 #include "stage.h"
 
@@ -297,3 +298,32 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_latent_stage_cpu, gwsl::latent_stage_cpu,
                                   .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>()
                                   .Ret<gwsl::Floats>());
+
+// The exact likelihood of the refits (exact.h), called from Python with ctypes: the candidates are on the host
+extern "C" int gwsl_exact_log_likelihood(int n_frequencies, int n_detectors, int n_nodes, const double* f,
+                                         const double* data, const double* weight, const double* basis,
+                                         const double* detectors, const double* variances, double df, double f_ref,
+                                         double t_trigger, double gmst, double shift_max, const float* f_ringdown,
+                                         const float* f_damping, int n_qnm, int tidal, int n, int n_parameters,
+                                         const double* candidates, double* out) {
+    if (n_nodes != gwsl::EXACT_NODES || n_detectors > gwsl::MAX_DETECTORS) return 1;
+    gwsl::ExactTables t;
+    t.n_frequencies = n_frequencies;
+    t.n_detectors = n_detectors;
+    t.n_nodes = n_nodes;
+    t.f = f;
+    t.data = data;
+    t.weight = weight;
+    t.basis = basis;
+    t.detectors = detectors;
+    t.df = df;
+    t.f_ref = f_ref;
+    t.t_trigger = t_trigger;
+    t.gmst = gmst;
+    t.qnm = gwsl::QNMTables{f_ringdown, f_damping, n_qnm};
+    t.tidal = tidal;
+    t.calibration_shift_max = shift_max;
+    gwsl::finish_exact_tables(t, variances);
+    gwsl::exact_log_likelihoods(t, n, n_parameters, candidates, out);
+    return 0;
+}

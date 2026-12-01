@@ -34,10 +34,19 @@ functions on both devices (`moves.h`).
 - On the GPU, a walker of the differential-evolution sampler takes its whole chain of moves in one launch, and the
   candidates of a move of the latent sampler are evaluated for all walkers at once.
 
+## The refits
+
+The fiducial is refitted between stages with the exact likelihood of the candidates (`exact.h`), on the CPU in double
+precision whichever device samples: the candidates are spread over the threads, one at a time, and each evaluates its
+waveform at every frequency of the data and the sums that the calibration marginal needs with the spline basis at
+each frequency. The waveforms of the refits are the same models as those of the samplers, on a template of their
+precision. For GW170817 (259 201 frequencies), the eight candidates of a refit take about 0.2 s on eight threads.
+
 ## Check
 
 The tests compare the compiled density with the JAX density for both aligned-spin waveforms with the calibration
-marginal, and the evidence of a compiled stage of each sampler with that of the JAX sampler on a simulated signal.
+marginal, the exact likelihood of the refits with the JAX likelihood in double precision, and the evidence of a
+compiled stage of each sampler with that of the JAX sampler on a simulated signal.
 
 ```bash
 gwsl run GW150914 --rung 12 --seeds 1 2 3 --out results

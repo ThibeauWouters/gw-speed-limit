@@ -81,3 +81,28 @@ def test_a_compiled_stage_gives_the_evidence_of_the_jax_sampler(sampler):
         run = kernels.latent_nested_sampling(likelihood, coordinates, box, n_blocks=2, mode_keys=["iota"], **settings)
     error = np.hypot(run.log_evidence_error, reference.log_evidence_error)
     assert abs(run.log_evidence - reference.log_evidence) < 4 * error
+
+
+@pytest.mark.parametrize("tidal", [False, True])
+def test_the_exact_likelihood_of_the_refits_is_that_of_jax_in_double_precision(tidal):
+    from gwsl.likelihood import calibrated_likelihood
+
+    fd, about, f_ref, waveform = ((bns_data(), BNS, 40.0, "IMRPhenomD_NRTidalv2") if tidal
+                                  else (with_signal(), P, 20.0, "IMRPhenomD"))
+    calibration = calibration_prior(0.05, mu=0.01)
+    compiled = kernels.exact_likelihood(fd, ["H1", "L1"], TRIGGER, f_ref, calibration, waveform)
+    reference = calibrated_likelihood(fd, ["H1", "L1"], TRIGGER, f_ref, calibration, waveform)
+    # points about the signal, where the calibration marginal is used, and points far from it, where its expansion is
+    # not valid and the likelihood at the mean of the prior is taken
+    rng = np.random.default_rng(0)
+    scale = {"M_c": 1e-4 if tidal else 1e-2, "q": 1e-2, "chi_1": 1e-2, "chi_2": 1e-2, "lambda_1": 50.0,
+             "lambda_2": 50.0, "d_L": 5.0, "iota": 0.05, "ra": 0.01, "dec": 0.01, "psi": 0.05, "t_c": 1e-4}
+    keys = kernels.EXACT_KEYS[waveform]
+    points = {k: about[k] + scale[k] * rng.normal(size=12) for k in keys}
+    points["q"] = np.minimum(points["q"], 1.0)
+    points["M_c"][-3:] *= 1.2
+    with jax.enable_x64(True):
+        a = np.asarray(jax.vmap(reference)({k: jnp.asarray(v) for k, v in points.items()}))
+    b = compiled(points)
+    assert np.all(np.isfinite(a))
+    np.testing.assert_allclose(b, a, atol=1e-4, rtol=0)
