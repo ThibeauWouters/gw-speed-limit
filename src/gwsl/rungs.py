@@ -38,6 +38,7 @@ from .data import frequency_domain
 from .de import de_nested_sampling
 from .detectors import detector, response, sidereal_time
 from .latent import latent_nested_sampling
+from .prior import component_masses
 from .likelihood import calibrated_likelihood, precessing_likelihood
 from .relbin import binned_likelihood, float32_binned_likelihood
 from .sampler import nested_sampling
@@ -69,12 +70,14 @@ SETTINGS = {
 PRECESSING = {"IMRPhenomXPHM": {"n_stages": 2, "sampler": {"n_live": 1000, "n_delete": 100},
                                 "aligned": {"waveform": "IMRPhenomD", "sampler": {"n_live": 1000, "n_delete": 100}},
                                 "relbin": {"epsilon": 0.1, "c_floor": 0.02}}}
+PRECESSING["IMRPhenomXPHM-SpinTaylor"] = PRECESSING["IMRPhenomXPHM"]
 # The settings of the differential-evolution sampler from the fifth rung on: the live points, the points replaced per
 # iteration, the moves of each new point, and the largest d_hat of the box the unit cube maps onto. The stages of
 # IMRPhenomD that find the first fiducial of IMRPhenomXPHM use those of IMRPhenomD.
 DE = {"IMRPhenomD": {"n_live": 2048, "n_delete": 512, "n_steps": 112, "d_hat_max": 2000.0},
       "IMRPhenomD_NRTidalv2": {"n_live": 2048, "n_delete": 1024, "n_steps": 112, "d_hat_max": 4000.0},
       "IMRPhenomXPHM": {"n_live": 4096, "n_delete": 1024, "n_steps": 224, "d_hat_max": 2000.0}}
+DE["IMRPhenomXPHM-SpinTaylor"] = DE["IMRPhenomXPHM"]
 # From the ninth rung on, the stages before the last, which only find the fiducial of the next, run with fewer live
 # points and moves (pilot stages), and the next fiducial is the best of the N_REFIT_TOP points of largest binned
 # likelihood
@@ -85,7 +88,10 @@ PILOT = {"n_live": 1024, "n_delete": 512, "n_steps": 28}
 LATENT = {"IMRPhenomD": {"sampler": "latent", "n_live": 2048, "n_delete": 1024, "mode_keys": ["iota"],
                          "d_hat_max": 2000.0},
           "IMRPhenomD_NRTidalv2": {"sampler": "latent", "n_live": 2048, "n_delete": 1024, "mode_keys": ["iota"],
-                                   "d_hat_max": 4000.0}}
+                                   "d_hat_max": 4000.0},
+          "IMRPhenomXPHM": {"sampler": "latent", "n_live": 2048, "n_delete": 1024, "mode_keys": ["cos_theta_jn"],
+                            "d_hat_max": 2000.0}}
+LATENT["IMRPhenomXPHM-SpinTaylor"] = LATENT["IMRPhenomXPHM"]
 LATENT_PILOT = {"n_live": 1024, "n_delete": 512}
 # The eleventh rung adapts the number of blocks of moves of each iteration (see ``gwsl.latent.latent_nested_sampling``)
 ADAPT = {"initial_blocks": 4, "min_blocks": 1, "target": 1.0, "smooth": 0.2, "factor": 1.25}
@@ -128,7 +134,7 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     For IMRPhenomXPHM, the fiducial comes from the second rung of IMRPhenomD instead of a search (see
     ``precessing_rung2``).
     """
-    if waveform == "IMRPhenomXPHM":
+    if waveform in PRECESSING:
         return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, **settings)
     result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings)
     return result, extra
@@ -276,7 +282,8 @@ def from_aligned(p):
 
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
-                     single=False, coordinates=False, de=False, single_loop=False, calibration=False, **settings):
+                     single=False, coordinates=False, de=False, single_loop=False, calibration=False, compiled=False,
+                     **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
     along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
@@ -290,32 +297,56 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     third rung, with ``coordinates``, both waveforms are sampled in the coordinates of ``gwsl.coordinates``, as in
     the fourth rung, with ``de``, both use the sampler of ``gwsl.de``, as in the fifth rung, and with ``single_loop``,
     its loop is in single precision, as in the sixth rung, with the waveform of IMRPhenomXPHM still in double
-    precision.
+    precision. With ``compiled`` (and the others), as in the twelfth rung: the aligned-spin analysis is that of the
+    twelfth rung of IMRPhenomD, and the stages of the precessing waveform sample the compiled density
+    (``gwsl.kernels.precessing_binned_likelihood``) with the compiled sampler of ``gwsl.latent`` (the settings of
+    ``LATENT`` and ``ADAPT``, and those of ``LATENT_PILOT`` in the stages before the last).
     """
     from .relbin import precessing_binned_likelihood
     from .run import setup
+    from .xphm_st import settings as spintaylor_settings
 
     w = PRECESSING[waveform]
     s = event.settings
     _, aligned, aligned_likelihood, aligned_prior = setup(event, waveform=w["aligned"]["waveform"])
-    aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log, n_refit,
-                                                   w["aligned"]["sampler"], refit_last=True,
-                                                   relbin=float32_binned_likelihood if single else binned_likelihood,
-                                                   coordinates=coordinates, de=de, single_loop=single_loop,
-                                                   calibration=calibration)
+    if compiled:
+        from . import kernels
+
+        aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log,
+                                                       n_refit, {"sampler": "compiled"}, refit_last=True,
+                                                       relbin=kernels.binned_likelihood, coordinates=True, de=True,
+                                                       single_loop=True, calibration=True, single_search=True,
+                                                       pilot=PILOT, compiled_refit=True)
+    else:
+        aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log,
+                                                       n_refit, w["aligned"]["sampler"], refit_last=True,
+                                                       relbin=float32_binned_likelihood if single else binned_likelihood,
+                                                       coordinates=coordinates, de=de, single_loop=single_loop,
+                                                       calibration=calibration)
     time_compile = aligned_result.time_compile
     fd = frequency_domain(event)
     extra_relbin = {}
+    static = None
+    if waveform != "IMRPhenomXPHM":           # the static settings of the SpinTaylor angles, as in gwsl.run
+        total_mass = sum(component_masses(prior.bounds.M_c[0], 1.0))
+        eta = prior.bounds.q_min / (1 + prior.bounds.q_min) ** 2
+        static = spintaylor_settings(float(fd.f[0]), s["f_ref"], fd.df, float(fd.f[-1]), 0.99 * total_mass, 0.99 * eta)
     if calibration:
         prior_calibration = event_calibration(event)
-        log_likelihood = precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], waveform,
+        log_likelihood = precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], waveform, static,
                                                calibration=prior_calibration)
         extra_relbin = {"calibration": prior_calibration}
         exact = jax.jit(lambda p: jax.lax.map(log_likelihood, p, batch_size=CALIBRATION_BATCH))
     else:
         exact = jax.jit(jax.vmap(log_likelihood))
-    binned = lambda fiducial: precessing_binned_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], fiducial,
-                                                           single=single, **w["relbin"], **extra_relbin)
+    if compiled:
+        angles = "IMRPhenomXPHM" if waveform == "IMRPhenomXPHM" else "IMRPhenomXPHM_SpinTaylor"
+        binned = lambda fiducial: kernels.precessing_binned_likelihood(fd, event.detectors, s["trigger_time"],
+                                                                       s["f_ref"], fiducial, waveform=angles,
+                                                                       **w["relbin"], **extra_relbin)
+    else:
+        binned = lambda fiducial: precessing_binned_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"],
+                                                               fiducial, single=single, **w["relbin"], **extra_relbin)
     fiducial = from_aligned(best)
 
     t0 = time.perf_counter()
@@ -328,7 +359,10 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
         log(f"first fiducial from {aligned}: M_c {fiducial['M_c']:.4f}, q {fiducial['q']:.3f}, a_1 {fiducial['a_1']:.3f}, "
             f"a_2 {fiducial['a_2']:.3f}; {aligned_extra['time_total']:.1f} s")
 
-    settings = {**(DE[waveform] if de else w["sampler"]), **settings}
+    if compiled:
+        settings = {**LATENT[waveform], "sampler": "compiled latent", "adapt": ADAPT, **settings}
+    else:
+        settings = {**(DE[waveform] if de else w["sampler"]), **settings}
     weights, gmst = network_weights(fd, event.detectors), sidereal_time(s["trigger_time"])
     stages, times_fiducial = [], []
     for stage in range(w["n_stages"]):
@@ -339,8 +373,12 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
             shift = linear_free_shift(**likelihood.linear_free, waveform="IMRPhenomD", f_ref=s["f_ref"])
             stage_prior = SamplingCoordinates(prior, weights, gmst, shift)
         times_fiducial.append(time.perf_counter() - t0)
-        result = _sample(likelihood, stage_prior, seed + 1000 * stage, log,
-                         {**settings, "batch_size": CALIBRATION_BATCH} if calibration else settings, de, single_loop,
+        stage_settings = settings
+        if compiled and stage < w["n_stages"] - 1:
+            stage_settings = {**settings, **LATENT_PILOT}
+        if calibration:
+            stage_settings = {**stage_settings, "batch_size": CALIBRATION_BATCH}
+        result = _sample(likelihood, stage_prior, seed + 1000 * stage, log, stage_settings, de, single_loop,
                          double_density=True)
         time_compile += result.time_compile
         record = {"n_iterations": result.n_iterations, "log_evidence": result.log_evidence,
@@ -501,9 +539,16 @@ def rung11(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=prin
 
 def rung12(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT_TOP, **settings):
     """The twelfth rung: the ninth rung with the whole loop of each stage compiled for the device (``gwsl.kernels``):
-    the density (the chart, the prior and the likelihood) and the sampler, one call of the kernel a stage."""
+    the density (the chart, the prior and the likelihood) and the sampler, one call of the kernel a stage. For
+    IMRPhenomXPHM (with the angles of the multiple-scale analysis or of the SpinTaylor equations), the aligned-spin
+    analysis is this rung of IMRPhenomD, and the stages of the precessing waveform run the compiled sampler of
+    ``gwsl.latent`` with the adaptive blocks of the eleventh rung (see ``precessing_rung2``)."""
     from . import kernels
 
+    if waveform in PRECESSING:
+        return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, single=True,
+                                coordinates=True, de=True, single_loop=True, calibration=True, compiled=True,
+                                **settings)
     if waveform not in kernels.WAVEFORMS:
         raise NotImplementedError(f"the twelfth rung is not built for {waveform} yet")
     result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit,
