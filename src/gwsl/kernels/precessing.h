@@ -24,6 +24,7 @@
 #pragma once
 
 #include "likelihood.h"
+#include "xphm/edge32.h"
 #include "xphm/xphm_st.h"
 
 namespace gwsl {
@@ -210,6 +211,51 @@ GWSL_HD void precessing_edge(const PrecessingTables& t, const xphm::XPHMST& w, c
                                                rotation);
             out[0] = (float)v.re;
             out[1] = (float)v.im;
+        }
+    }
+}
+
+// precessing_edge in mixed precision (xphm/edge32.h), as the GPU computes it: the co-precessing modes, the angles and
+// the twist of each group, and the products with the response, the weights and the time shifts
+GWSL_HD void precessing_edge32(const PrecessingTables& t, const xphm::XPHMST& w, const xphm::Row32& c,
+                               const PrecessingExtrinsic& x, const xphm::MassPowers& mass, int e, float* u) {
+    using xphm::Cf;
+    const double f = t.f_edges[e];
+    const xphm::Fq q = xphm::fq_of(mass, t.powers + xphm::EDGE_POWERS * e);
+    auto out = [&](int d, int k) { return u + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e); };
+    if (!(q.mf <= w.w.mf_cut)) {        // above the cut of the twist the modes are zero
+        for (int d = 0; d < t.n_detectors; d++)
+            for (int k = 0; k < xphm::N_MODES; k++) out(d, k)[0] = out(d, k)[1] = 0.0f;
+        return;
+    }
+    Cf hl[xphm::N_MODES];
+    xphm::copr32(w.w, q, hl);
+    Cf rot[MAX_DETECTORS];
+    float fp[MAX_DETECTORS], fx[MAX_DETECTORS];      // the response with the rotation of the polarisations, over d_L
+    const double c2z = w.w.observer.cos_2zeta, s2z = w.w.observer.sin_2zeta;
+    for (int d = 0; d < t.n_detectors; d++) {
+        rot[d] = xphm::phasor32(-f * x.dt[d]);
+        fp[d] = (float)((x.f_plus[d] * c2z - x.f_cross[d] * s2z) * x.inv_d);
+        fx[d] = (float)((x.f_plus[d] * s2z + x.f_cross[d] * c2z) * x.inv_d);
+    }
+    // (2 pi / m')^(-1/3): u at the angle frequency 2 Mf / m' from (Mf)^(-1/3)
+    constexpr double scale[4] = {0.5419260701392891, 0.6827840632552957, 0.781592641796772, 0.8602540138280996};
+    for (int mp = 1; mp <= 4; ++mp) {
+        const xphm::Ang32 a = w.msa ? xphm::msa_angles32(w.w.msa, q.mf, mp)
+                                    : xphm::angles32(w, c, q.mf * (2.0 / mp), scale[mp - 1] * q.it, q.inv * (0.5 * mp), mp);
+        Cf hp[2], hc[2];
+        int ks[2];
+        const int n = xphm::twist32(c, a, mp, hp, hc, ks);
+        for (int i = 0; i < n; ++i) {
+            const int k = ks[i];
+            const Cf he = xphm::cmul(hl[k], a.e);
+            for (int d = 0; d < t.n_detectors; d++) {
+                const Cf C = {fp[d] * hp[i].re + fx[d] * hc[i].re, fp[d] * hp[i].im + fx[d] * hc[i].im};
+                const double* wc = t.weights + 2 * ((size_t)(d * xphm::N_MODES + k) * t.n_edges + e);
+                const Cf v = xphm::cmul(xphm::cmul(he, C), xphm::cmul(Cf{(float)wc[0], (float)wc[1]}, rot[d]));
+                out(d, k)[0] = v.re;
+                out(d, k)[1] = v.im;
+            }
         }
     }
 }

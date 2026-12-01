@@ -7,7 +7,8 @@
 //   precessing_resolve a thread a row whose solve filled its slots: the set-up again with slots of MAX_CAPACITY nodes
 //                      from a pool (the reference design doubles the slots and calls again; the nodes do not depend on
 //                      the capacity, so the values are the same)
-//   precessing_edges   a thread a (row, edge): the five modes and their twist, and the ratios u in every detector
+//   precessing_edges   a thread a (row, edge): the five modes and their twist in mixed precision (xphm/edge32.h), and
+//                      the ratios u in every detector
 //   precessing_acc     a block a (row, detector): the harmonics of the bins, the moments of the intervals of the
 //                      calibration spline and the sums
 //   precessing_phase   a block a row: ln L on the grid of phases, the calibration term at the phases within `prune` of
@@ -30,6 +31,8 @@ constexpr int ACC_THREADS = 128, PHASE_THREADS = 256;
 // The memory of the rows of a batch on the device
 struct PrecessingRows {
     xphm::XPHMST* waveform;           // (max_rows,)
+    xphm::Row32* row32;               // (max_rows,): what the edges need of a row in mixed precision
+    xphm::MassPowers* mass;           // (max_rows,)
     PrecessingExtrinsic* extrinsic;   // (max_rows,)
     double* log_prior;                // (max_rows,): with the log volume
     int* valid;                       // (max_rows,): the row has a waveform
@@ -56,7 +59,8 @@ GWSL_HD size_t precessing_pool_nodes(const PrecessingTables& t) {
 // The bytes of the memory of max_rows rows, and its layout from a base (aligned to 16 bytes)
 inline size_t precessing_rows_bytes(const PrecessingTables& t, int max_rows) {
     auto up = [](size_t b) { return (b + 15) / 16 * 16; };
-    return up(sizeof(xphm::XPHMST) * max_rows) + up(sizeof(PrecessingExtrinsic) * max_rows)
+    return up(sizeof(xphm::XPHMST) * max_rows) + up(sizeof(xphm::Row32) * max_rows)
+         + up(sizeof(xphm::MassPowers) * max_rows) + up(sizeof(PrecessingExtrinsic) * max_rows)
          + up(sizeof(double) * max_rows) + up(sizeof(int) * max_rows)
          + up(sizeof(double) * precessing_row_nodes(t) * max_rows) + up(sizeof(float) * precessing_row_u(t) * max_rows)
          + up(sizeof(float) * (size_t)t.n_detectors * precessing_sums_size(t) * max_rows)
@@ -69,6 +73,10 @@ inline PrecessingRows precessing_rows(const PrecessingTables& t, int max_rows, v
     PrecessingRows r;
     r.waveform = reinterpret_cast<xphm::XPHMST*>(p);
     p += up(sizeof(xphm::XPHMST) * max_rows);
+    r.row32 = reinterpret_cast<xphm::Row32*>(p);
+    p += up(sizeof(xphm::Row32) * max_rows);
+    r.mass = reinterpret_cast<xphm::MassPowers*>(p);
+    p += up(sizeof(xphm::MassPowers) * max_rows);
     r.extrinsic = reinterpret_cast<PrecessingExtrinsic*>(p);
     p += up(sizeof(PrecessingExtrinsic) * max_rows);
     r.log_prior = reinterpret_cast<double*>(p);
@@ -97,6 +105,12 @@ GWSL_HD xphm::NodeSlots row_slots(const PrecessingTables& t, const PrecessingRow
     return node_slots(r.nodes + precessing_row_nodes(t) * j, PRECESSING_CAPACITY);
 }
 
+// What the edges need of a row with a waveform
+GWSL_HD void finish_row(const PrecessingRows& r, int j) {
+    r.row32[j] = xphm::row32_of(r.waveform[j]);
+    r.mass[j] = xphm::mass_powers(r.waveform[j].w.m_sec);
+}
+
 // valid: 1 for a row with a waveform, 2 for one whose solve filled its slots, 0 otherwise
 __global__ void precessing_front(Chart c, PrecessingTables t, PrecessingRows r, const float* rows, const int* count,
                                  const int* index, int d, float* out) {
@@ -110,6 +124,7 @@ __global__ void precessing_front(Chart c, PrecessingTables t, PrecessingRows r, 
     if (status == xphm::VALID) status = precessing_setup(t, p, row_slots(t, r, j), &r.waveform[j], &r.extrinsic[j]);
     r.valid[j] = status == xphm::VALID ? 1 : (status == xphm::FULL ? 2 : 0);
     r.log_prior[j] = log_prior;
+    if (status == xphm::VALID) finish_row(r, j);
     if (status == xphm::FULL) atomicAdd(&r.tally[0], 1ull);
     else if (status != xphm::VALID) out[index[j]] = -INFINITY;
 }
@@ -132,16 +147,15 @@ __global__ void precessing_resolve(Chart c, PrecessingTables t, PrecessingRows r
         atomicAdd(&r.tally[1], 1ull);
     }
     r.valid[j] = status == xphm::VALID;
-    if (status != xphm::VALID) out[index[j]] = -INFINITY;
+    if (status == xphm::VALID) finish_row(r, j);
+    else out[index[j]] = -INFINITY;
 }
 
 __global__ void precessing_edges_kernel(PrecessingTables t, PrecessingRows r, const int* count) {
     const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
     const int j = (int)(i / t.n_edges), e = (int)(i % t.n_edges);
     if (j >= *count || r.valid[j] != 1) return;
-    const xphm::XPHMST& w = r.waveform[j];
-    xphm::EdgeState state = xphm::xphm_st_edges(w, false);
-    precessing_edge(t, w, r.extrinsic[j], &state, e, r.u + precessing_row_u(t) * j);
+    precessing_edge32(t, r.waveform[j], r.row32[j], r.extrinsic[j], r.mass[j], e, r.u + precessing_row_u(t) * j);
 }
 
 // A block a (row, detector); the shared memory holds the harmonics of the bins and the moments of the intervals
