@@ -4,7 +4,7 @@
 
 #include "bindings.h"
 #include "density.h"
-#include "de.h"
+#include "stage.h"
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +19,7 @@ struct CpuTables {
     Tables t;
     std::vector<float> powers, pairs, nodes;
     explicit CpuTables(const Tables& tables) : t(tables) {
+        finish_tables(t);
         powers.resize((size_t)t.n_edges * N_POWERS);
         fill_powers(t, powers.data());
         pairs.resize((size_t)t.n_detectors * t.n_bins * PAIRS_PADDED);
@@ -94,18 +95,6 @@ static ffi::Error density_cpu(Floats points, Floats chart, Floats edges, Floats 
 }
 
 
-static double log_add_exp(double a, double b) {
-    if (a == -INFINITY) return b;
-    if (b == -INFINITY) return a;
-    double m = std::max(a, b);
-    return m + std::log1p(std::exp(-std::fabs(a - b)));
-}
-
-// One stage of nested sampling with differential-evolution moves (de.h), from an initial live set, as gwsl.de's loop:
-// the K points of lowest density die in each iteration, and each is replaced by a copy of a survivor of one half of
-// the pairs of survivors, which takes n_steps moves with the other half as donors. The walkers of an iteration are
-// spread over threads. The evidence is accumulated as in gwsl.de for the stopping rule; the dead points and the final
-// live set are returned, from which gwsl.de.nested_run computes the evidence and the posterior.
 static ffi::Error de_stage_cpu(Floats u0, Floats l0, Floats log_x0, ffi::Buffer<ffi::U32> seed_words, Floats chart,
                                Floats edges, Floats widths, Floats bins, Floats detectors, Floats basis,
                                Floats variances, Floats qnm_ringdown, Floats qnm_damping, float f_ref, float df,
@@ -117,73 +106,25 @@ static ffi::Error de_stage_cpu(Floats u0, Floats l0, Floats log_x0, ffi::Buffer<
     Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
                       inv_scale, shift_max, calibration_shift_max, waveform);
     Chart c = chart_from(chart.typed_data());
-    const int N = (int)u0.dimensions()[0], d = (int)u0.dimensions()[1], K = n_delete, H = (N - K) / 2;
-    if (d != c.n_dimensions || H < 2) return ffi::Error::InvalidArgument("bad sizes");
+    const int N = (int)u0.dimensions()[0], d = (int)u0.dimensions()[1], K = n_delete;
+    if (d != c.n_dimensions || (N - K) / 2 < 2) return ffi::Error::InvalidArgument("bad sizes");
     const uint64_t seed = ((uint64_t)seed_words.typed_data()[0] << 32) | seed_words.typed_data()[1];
-    std::vector<float> u(u0.typed_data(), u0.typed_data() + (size_t)N * d), l(l0.typed_data(), l0.typed_data() + N);
-    std::vector<float> su((size_t)N * d), sl(N), starts((size_t)H * d), start_l(H), donors((size_t)H * d);
-    std::vector<int> order(N), start(K);
     CpuTables fast(t);
-    double log_x = log_x0.typed_data()[0], log_z = -INFINITY;
-    int it = 0;
-    float* du = dead_u->typed_data();
-    float* dl = dead_l->typed_data();
-    while (true) {
-        // sort, ascending (NaN as -inf), and the stopping rule of gwsl.de
-        for (int i = 0; i < N; i++) {
-            if (l[i] != l[i]) l[i] = -INFINITY;
-            order[i] = i;
-        }
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return l[a] < l[b]; });
-        for (int r = 0; r < N; r++) {
-            std::memcpy(&su[(size_t)r * d], &u[(size_t)order[r] * d], sizeof(float) * d);
-            sl[r] = l[order[r]];
-        }
-        double mx = sl[N - 1], sum = 0.0;
-        for (int i = 0; i < N; i++) sum += std::exp((double)sl[i] - mx);
-        double live = mx + std::log(sum) - std::log((double)N) + log_x;
-        if (it >= max_iter || !(log_add_exp(log_z, live) - log_z > dlogz)) break;
-        // the K deaths: dead points, evidence, ln X
-        std::memcpy(du + (size_t)it * K * d, su.data(), sizeof(float) * (size_t)K * d);
-        std::memcpy(dl + (size_t)it * K, sl.data(), sizeof(float) * K);
-        double cumulative = 0.0;
-        for (int j = 0; j < K; j++) {
-            double dlx = -1.0 / (double)(N - j);
-            log_z = log_add_exp(log_z, (double)sl[j] + log_x + cumulative + std::log(-std::expm1(dlx)));
-            cumulative += dlx;
-        }
-        log_x += cumulative;
-        const float lstar = sl[K - 1];
-        // the pairs of survivors: the starts on one side, the donors on the other
-        const int side = (int)(split_mix(stream_key(seed, 0xB0B0ull, (uint64_t)it)) & 1u);
-        for (int h = 0; h < H; h++)
-            for (int k = 0; k < 2; k++) {
-                const float* x = &su[(size_t)(K + 2 * h + k) * d];
-                if (k == side) {
-                    std::memcpy(&starts[(size_t)h * d], x, sizeof(float) * d);
-                    start_l[h] = sl[K + 2 * h + k];
-                } else {
-                    std::memcpy(&donors[(size_t)h * d], x, sizeof(float) * d);
-                }
-            }
-        for (int k = 0; k < K; k++) start[k] = (int)(split_mix(stream_key(seed, 0x57A27ull + (uint64_t)it, (uint64_t)k)) % (uint64_t)H);
-        // the walkers: n_steps moves each, independent within the iteration
-        std::memcpy(u.data() + (size_t)K * d, su.data() + (size_t)K * d, sizeof(float) * (size_t)(N - K) * d);
-        std::memcpy(l.data() + K, sl.data() + K, sizeof(float) * (N - K));
+    auto evolve = [&](const Iteration& it, float* u, float* l) {
 #pragma omp parallel
         {
             ThreadState state(fast.t, fast);
 #pragma omp for schedule(dynamic, 4)
             for (int w = 0; w < K; w++) {
                 float x[MAX_DIMENSIONS], proposal[MAX_DIMENSIONS];
-                std::memcpy(x, &starts[(size_t)start[w] * d], sizeof(float) * d);
-                float lx = start_l[start[w]];
-                Random r(stream_key(seed, (uint64_t)it + 1, (uint64_t)w));
+                std::memcpy(x, &it.starts[(size_t)it.start[w] * d], sizeof(float) * d);
+                float lx = it.start_l[it.start[w]];
+                Random r(stream_key(seed, (uint64_t)it.index + 1, (uint64_t)w));
                 for (int s = 0; s < n_steps; s++) {
-                    DEMove m = draw_move(r, H, d);
-                    if (!propose(m, x, donors.data(), d, proposal)) continue;
+                    DEMove m = draw_move(r, it.n_pairs, d);
+                    if (!propose(m, x, it.donors, d, proposal)) continue;
                     float lp = log_density_fast(c, fast.t, proposal, state.ws, state.scratch);
-                    if (lp > lstar) {
+                    if (lp > it.lstar) {
                         std::memcpy(x, proposal, sizeof(float) * d);
                         lx = lp;
                     }
@@ -192,11 +133,10 @@ static ffi::Error de_stage_cpu(Floats u0, Floats l0, Floats log_x0, ffi::Buffer<
                 l[w] = lx;
             }
         }
-        it++;
-    }
-    iterations->typed_data()[0] = it;
-    std::memcpy(live_u->typed_data(), su.data(), sizeof(float) * (size_t)N * d);
-    std::memcpy(live_l->typed_data(), sl.data(), sizeof(float) * N);
+    };
+    iterations->typed_data()[0] = de_stage(N, d, K, max_iter, dlogz, seed, log_x0.typed_data()[0], u0.typed_data(),
+                                           l0.typed_data(), dead_u->typed_data(), dead_l->typed_data(),
+                                           live_u->typed_data(), live_l->typed_data(), evolve);
     return ffi::Error::Success();
 }
 

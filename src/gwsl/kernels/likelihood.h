@@ -209,9 +209,11 @@ GWSL_HD void bin(const Tables& t, const Extrinsic& x, const float* edges, int i,
 // basis at the bins.
 
 GWSL_HD float moment(const Tables& t, const float* bins, int m) {
+    const int nb = t.n_active - 1;
     if (m < 3) {
         float s = 0.0f;
-        for (int i = 0; i < t.n_detectors * t.n_bins; i++) s += bins[3 * i + (m == 2 ? 2 : m)];
+        for (int d = 0; d < t.n_detectors; d++)
+            for (int b = 0; b < nb; b++) s += bins[3 * (d * t.n_bins + b) + (m == 2 ? 2 : m)];
         return s;
     }
     int n = t.n_nodes, per = 3 * n + n * (n + 1) / 2;
@@ -223,7 +225,7 @@ GWSL_HD float moment(const Tables& t, const float* bins, int m) {
     float s = 0.0f;
     if (m < 3 * n) {                           // a projection: component (m / n) of the bins onto node (m % n)
         int c = m / n, k = m - c * n;
-        for (int b = 0; b < t.n_bins; b++) s += basis[b * n + k] * z[3 * b + c];
+        for (int b = 0; b < nb; b++) s += basis[b * n + k] * z[3 * b + c];
         return s;
     }
     m -= 3 * n;                                // the entry (k, l), l >= k, of the upper triangle, row by row
@@ -233,7 +235,7 @@ GWSL_HD float moment(const Tables& t, const float* bins, int m) {
         k++;
     }
     int l = k + m;
-    for (int b = 0; b < t.n_bins; b++) s += basis[b * n + k] * z[3 * b + 2] * basis[b * n + l];
+    for (int b = 0; b < nb; b++) s += basis[b * n + k] * z[3 * b + 2] * basis[b * n + l];
     return s;
 }
 
@@ -486,7 +488,7 @@ inline void bins_by_detector(const Tables& t, const Extrinsic& x, const float* e
         float* o = out + 3 * d * stride;
 #pragma omp simd
         for (int b = 0; b < nb; b++) {
-            const float iw = 1.0f / t.widths[b];
+            const float iw = t.powers[N_POWERS * b + POW_INV_WIDTH];
             const float r0r = 0.5f * (re[b + 1] + re[b]), r0i = 0.5f * (im[b + 1] + im[b]);
             const float r1r = (re[b + 1] - re[b]) * iw, r1i = (im[b + 1] - im[b]) * iw;
             const float* yb = y + 7 * b;
@@ -639,7 +641,10 @@ namespace gwsl {
 
 // The powers of f of every edge, for the fast form (n_edges * N_POWERS floats)
 inline void fill_powers(Tables& t, float* out) {
-    for (int e = 0; e < t.n_edges; e++) edge_powers(t.edges[4 * e], out + N_POWERS * e);
+    for (int e = 0; e < t.n_edges; e++) {
+        edge_powers(t.edges[4 * e], out + N_POWERS * e);
+        out[N_POWERS * e + POW_INV_WIDTH] = e < t.n_bins ? 1.0f / t.widths[e] : 0.0f;
+    }
     t.powers = out;
 }
 

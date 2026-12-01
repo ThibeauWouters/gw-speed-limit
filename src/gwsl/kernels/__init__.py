@@ -29,7 +29,8 @@ PARAMETERS = ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota
 LIBRARIES = {"cpu": "libgwsl_cpu.so", "CUDA": "libgwsl_cuda.so"}
 HANDLERS = {"cpu": {"gwsl_likelihood": "gwsl_likelihood_cpu", "gwsl_density": "gwsl_density_cpu",
                     "gwsl_de_stage": "gwsl_de_stage_cpu"},
-            "CUDA": {"gwsl_likelihood": "gwsl_likelihood_cuda"}}
+            "CUDA": {"gwsl_likelihood": "gwsl_likelihood_cuda", "gwsl_de_stage": "gwsl_de_stage_cuda",
+                     "gwsl_density": "gwsl_density_cuda"}}
 TARGET = "gwsl_likelihood"
 _registered = set()
 
