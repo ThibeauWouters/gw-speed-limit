@@ -1,5 +1,6 @@
 """The exact likelihood of the refits of the fiducial on the CPU, in double precision (``likelihood/exact.h``)."""
 import ctypes
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -65,6 +66,16 @@ EXACT_KEYS = {"IMRPhenomD": ["M_c", "q", "chi_1", "chi_2", "d_L", "iota", "ra", 
                                        "dec", "psi", "t_c"]}
 
 
+@partial(jax.jit, static_argnames="f_ref")
+def _source(p, f_ref):
+    """m_1, m_2, the spins in LAL's frame and iota of each candidate, compiled once for each f_ref."""
+    from ..prior import component_masses, lal_frame_spins
+
+    iota, chi_1, chi_2 = jax.vmap(lambda q: lal_frame_spins(q, f_ref))(p)
+    m_1, m_2 = component_masses(p["M_c"], p["q"])
+    return jnp.concatenate([m_1[:, None], m_2[:, None], chi_1, chi_2, iota[:, None]], axis=1)
+
+
 EXACT_PRUNE = 50.0      # the calibration term of the exact likelihood at the phases within this of the largest ln L
 
 
@@ -79,8 +90,6 @@ def exact_precessing_likelihood(fd, detectors, trigger_time, f_ref, calibration,
     from ..calibration import calibrated, spline_basis, variances
     from ..detectors import detector, sidereal_time
     from ..likelihood import N_PHASE
-    from ..prior import component_masses, lal_frame_spins
-
     if not available("cpu") or any(len(calibration[d]["f"]) != EXACT_NODES for d in detectors):
         return None
     f_lo, f_top = float(fd.f[0]), float(fd.f[-1])
@@ -105,15 +114,9 @@ def exact_precessing_likelihood(fd, detectors, trigger_time, f_ref, calibration,
              ctypes.c_int(waveform != "IMRPhenomXPHM"), pointer(settings), ctypes.c_int(N_PHASE),
              ctypes.c_double(prune))
 
-    @jax.jit
-    def source(p):          # m_1, m_2, the spins in LAL's frame and iota of each candidate
-        iota, chi_1, chi_2 = jax.vmap(lambda q: lal_frame_spins(q, f_ref))(p)
-        m_1, m_2 = component_masses(p["M_c"], p["q"])
-        return jnp.concatenate([m_1[:, None], m_2[:, None], chi_1, chi_2, iota[:, None]], axis=1)
-
     def log_likelihood(p):
         keys = ("M_c", "q", "a_1", "a_2", "tilt_1", "tilt_2", "phi_12", "phi_jl", "theta_jn")
-        frame = np.asarray(source({k: jnp.asarray(np.asarray(p[k], float)) for k in keys}), float)
+        frame = np.asarray(_source({k: jnp.asarray(np.asarray(p[k], float)) for k in keys}, float(f_ref)), float)
         extrinsic = np.stack([np.asarray(p[k], float) for k in ("d_L", "ra", "dec", "psi", "t_c")], axis=1)
         candidates = np.ascontiguousarray(np.concatenate([frame, extrinsic], axis=1))
         out = np.empty(len(candidates))
