@@ -37,9 +37,26 @@ the third rung does. Within 20 of the largest $\ln \mathcal{L}$:
 
 (the standard deviation of the difference, and its largest absolute value). Marginalised over the calibration, the
 kernel agrees with the single-precision likelihood to the same level, and its linear-free shift is that of the
-coordinates to 2 μs. The tests run on the CPU and on the GPU.
+coordinates to 10 μs (2 μs on the CPU, 5.5 μs on the GPU, where the float32 phases round differently). The tests run on
+the CPU and on the GPU.
 
 ```bash
 gwsl run GW150914 --rung 8 --seeds 1 2 3 --out results
 gwsl run GW170817 --rung 8 --seeds 1 2 3 --out results
 ```
+
+## Results
+
+Three seeds of each on an NVIDIA RTX 4500 Ada, and on 8 threads of an Intel Core i9-14900K (the seventh rung on 16):
+
+| | $\ln Z$, rung 7 | $\ln Z$, rung 8 | Total, rung 7 | Total, rung 8 |
+|---|---|---|---|---|
+| GW150914, IMRPhenomD, GPU | 261.37, 261.55, 261.31 | 261.34, 261.47, 261.36 | 6 s | 6–7 s |
+| GW170817, IMRPhenomD_NRTidalv2, GPU | 503.63, 503.32, 503.32 | 503.13, 503.35, 503.39 | 12 s | 14 s |
+| GW150914, IMRPhenomD, CPU | 261.36 | 261.46, 261.49 | 873 s (16 threads) | 54–57 s |
+| GW170817, IMRPhenomD_NRTidalv2, CPU | 503.45 | 503.35 | 6020 s (16 threads) | 380 s |
+
+On the CPU, the kernel makes the analysis about 15 times faster on half the threads. On the GPU it gains nothing: the
+sampler calls the likelihood about 12,000 times a stage for 512 points at a time, too few to fill the GPU, and the time
+of a call is that of launching it rather than of its arithmetic. The GPU gains when the loop of the sampler itself runs
+on the device (rung 12).
