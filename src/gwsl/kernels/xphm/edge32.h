@@ -312,8 +312,8 @@ GWSL_HD Row32 row32_of(const XPHMST& w) {
 }
 
 GWSL_HD int node_index_near(const Nodes& n, double u, int side, int j) {
-    const double* nu = n.u[side];
-    const int count = n.count[side];
+    const double* nu = n.u(side);
+    const int count = n.count(side);
     const bool lo = j == 0 || (side == 0 ? nu[j] <= u : nu[j] >= u);
     const bool hi = j + 1 >= count || !(side == 0 ? nu[j + 1] <= u : nu[j + 1] >= u);
     return lo && hi ? j : node_index(n, u, side);
@@ -327,8 +327,8 @@ GWSL_HD Ang32 angles32(const SpinTaylorHead& h, const Nodes& n, const Row32& c, 
     if (mf < h.f_trans) {
         side_h = u > n.u_ref ? 0 : 1;
         j_h = node_index(n, u, side_h);
-        const double* q = n.c[side_h] + (long)j_h * NODE;
-        const double th = (u - n.u[side_h][j_h]) * q[0];
+        const double* q = n.c(side_h) + (long)j_h * NODE;
+        const double th = (u - n.u(side_h)[j_h]) * q[0];
         const double* a = q + 2;
         const double lx = a[0] + th * (a[1] + th * (a[2] + th * (a[3] + th * a[4])));
         const double ly = a[5] + th * (a[6] + th * (a[7] + th * (a[8] + th * a[9])));
@@ -363,8 +363,8 @@ GWSL_HD Ang32 angles32(const SpinTaylorHead& h, const Nodes& n, const Row32& c, 
     if (mfd <= h.f_switch) {
         const int side = ud > n.u_ref ? 0 : 1;
         const int j = side == side_h ? node_index_near(n, ud, side, j_h) : node_index(n, ud, side);
-        const double* q = n.c[side] + (long)j * NODE;
-        const double th = (ud - n.u[side][j]) * q[0];
+        const double* q = n.c(side) + (long)j * NODE;
+        const double th = (ud - n.u(side)[j]) * q[0];
         const double *a = q + 2, *b = q + 17;
         const double lx = a[0] + th * (a[1] + th * (a[2] + th * (a[3] + th * a[4])));
         const double ly = a[5] + th * (a[6] + th * (a[7] + th * (a[8] + th * a[9])));
