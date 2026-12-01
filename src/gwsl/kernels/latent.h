@@ -1,8 +1,8 @@
 // The nested sampler of gwsl.latent (latent slice, ellipsoid and mirror moves, with adaptive blocks), as a loop on
 // the host: the bookkeeping of an iteration, the fits to the halves of the survivors and the adaptive budget, with the
-// candidates of each move made by the functions of moves.h and their densities evaluated by the device (the CPU in
-// parallel over the walkers, cpu.cc; the GPU, cuda.cu). The random numbers are counter-based, keyed by the seed, the
-// iteration, the move and the walker, so that a run does not depend on how the work is spread.
+// candidates of each move made by the functions of moves.h and their densities evaluated in parallel over the walkers
+// (cpu.cc). The GPU runs the same loop on the device (latent.cuh). The random numbers are counter-based, keyed by the
+// seed, the iteration, the move and the walker, so that a run does not depend on how the work is spread.
 #pragma once
 
 #include <algorithm>
