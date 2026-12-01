@@ -139,12 +139,16 @@ GWSL_HD Response response(const Tables& t, int d, float ra, float dec, float psi
     const float* tensor = t.detectors + 13 * d;
     const float* vertex = tensor + 9;
     float phi = ra - gmst, theta = PI / 2.0f - dec;
-    float u[3] = {cosf(phi) * cosf(theta), cosf(theta) * sinf(phi), -sinf(theta)};
-    float v[3] = {-sinf(phi), cosf(phi), 0.0f};
+    float sin_phi, cos_phi, sin_theta, cos_theta, sin_psi, cos_psi;
+    sin_cos_angle(phi, &sin_phi, &cos_phi);
+    sin_cos_angle(theta, &sin_theta, &cos_theta);
+    sin_cos_angle(psi, &sin_psi, &cos_psi);
+    float u[3] = {cos_phi * cos_theta, cos_theta * sin_phi, -sin_theta};
+    float v[3] = {-sin_phi, cos_phi, 0.0f};
     float m[3], n[3];
     for (int i = 0; i < 3; i++) {
-        m[i] = -u[i] * sinf(psi) - v[i] * cosf(psi);
-        n[i] = -u[i] * cosf(psi) + v[i] * sinf(psi);
+        m[i] = -u[i] * sin_psi - v[i] * cos_psi;
+        n[i] = -u[i] * cos_psi + v[i] * sin_psi;
     }
     Response r = {0.0f, 0.0f, 0.0f};
     for (int i = 0; i < 3; i++)
@@ -152,7 +156,7 @@ GWSL_HD Response response(const Tables& t, int d, float ra, float dec, float psi
             r.f_plus += tensor[3 * i + j] * (m[i] * m[j] - n[i] * n[j]);
             r.f_cross += tensor[3 * i + j] * (m[i] * n[j] + n[i] * m[j]);
         }
-    float direction[3] = {sinf(theta) * cosf(phi), sinf(theta) * sinf(phi), cosf(theta)};
+    float direction[3] = {sin_theta * cos_phi, sin_theta * sin_phi, cos_theta};
     r.delay = -(direction[0] * vertex[0] + direction[1] * vertex[1] + direction[2] * vertex[2]) / SPEED_OF_LIGHT;
     return r;
 }
@@ -175,7 +179,7 @@ GWSL_HD float linear_free_shift(const Tables& t, float sum) {
 GWSL_HD Extrinsic extrinsic_scalars(const float* p, float shift) {
     Extrinsic x;
     x.t_c = p[T_C] + shift;
-    x.cos_iota = cosf(p[IOTA]);
+    x.cos_iota = cos_angle(p[IOTA]);
     x.plus = 0.5f * (1.0f + x.cos_iota * x.cos_iota);
     x.inv_distance = 1.0f / p[D_L];
     return x;
@@ -465,21 +469,6 @@ inline void moments_by_bin(const Tables& t, const float* pairs, const float* nod
 }  // namespace gwsl
 
 namespace gwsl {
-
-// sin and cos as polynomials after a reduction to [-pi/4, pi/4] (Cephes; about 1e-7 relative), branch-free so that
-// loops over the edges vectorise
-GWSL_HD void sin_cos(float x, float* s, float* c) {
-    const float big = 12582912.0f;                       // 1.5 2^23: adding and subtracting it rounds to an integer
-    float j = (x * 0.63661977236758134f + big) - big;
-    float r = ((x - j * 1.5703125f) - j * 4.837512969970703125e-4f) - j * 7.54978995489188216e-8f;
-    int q = (int)j;
-    float r2 = r * r;
-    float sp = r + r * r2 * (-1.6666654611e-1f + r2 * (8.3321608736e-3f + r2 * (-1.9515295891e-4f)));
-    float cp = 1.0f - 0.5f * r2 + r2 * r2 * (4.166664568298827e-2f + r2 * (-1.388731625493765e-3f + r2 * 2.443315711809948e-5f));
-    float ss = (q & 1) ? cp : sp, cc = (q & 1) ? sp : cp;
-    *s = (q & 2) ? -ss : ss;
-    *c = ((q + 1) & 2) ? -cc : cc;
-}
 
 // The contributions of a bin to <d | h> (Re, Im) and to <h | h>, from its summary data y (7 values), its 1 / width, the
 // ratio to the fiducial at its edges (lower, upper) with their phasors, and the detector's factor f and |f|^2

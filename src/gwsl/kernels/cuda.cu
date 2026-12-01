@@ -1,10 +1,16 @@
 // The binned likelihood as an XLA custom call on the GPU: one warp of 32 threads for each point, which share the
 // items of each step of likelihood.h (the edges, the bins, the moments), with the sums over them reduced across the
 // warp; the last step, the marginalisation, runs on the first thread of the warp. The workspace of the points is
-// scratch memory from XLA.
+// scratch memory from XLA. The density and the DE stage run in the staged form of staged.cuh.
+//
+// Built with nvcc -O3 -arch=<the GPU's> -ftz=true -prec-div=false -prec-sqrt=false: division and the square root
+// to within 2 units in the last place rather than correctly rounded, which changes the density by less than the
+// rounding of its single precision does (the differences of the density at the peak of GW150914 are the same as those
+// between the CPU and the GPU) and shortens the set-up of the waveform by a factor of three.
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <chrono>
 #include <cstdlib>
 #include <vector>
 
@@ -351,11 +357,21 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
     if (!starts || !start_l || !donors || !start || !memory || !out_u || !out_l)
         return ffi::Error::Internal("could not allocate the stage's memory");
     std::vector<float> dead_u_host((size_t)max_iter * K * d), dead_l_host((size_t)max_iter * K), lu(N * d), ll(N);
+#ifdef GWSL_PROFILE
+    cudaEvent_t before, after;
+    cudaEventCreate(&before);
+    cudaEventCreate(&after);
+    float kernel_ms = 0.0f;
+    auto host_start = std::chrono::steady_clock::now();
+#endif
     auto evolve = [&](const Iteration& it, float* u_new, float* l_new) {
         cudaMemcpyAsync(*starts, it.starts, sizeof(float) * H * d, cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(*start_l, it.start_l, sizeof(float) * H, cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(*donors, it.donors, sizeof(float) * H * d, cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(*start, it.start, sizeof(int) * K, cudaMemcpyHostToDevice, stream);
+#ifdef GWSL_PROFILE
+        cudaEventRecord(before, stream);
+#endif
         if (group >= 0) {
             WalkerArgs a{K, d, n_steps, it.n_pairs, it.index, it.lstar, seed, static_cast<float*>(*starts),
                          static_cast<float*>(*start_l), static_cast<float*>(*donors), static_cast<int*>(*start),
@@ -367,14 +383,24 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
                 static_cast<float*>(*start_l), static_cast<float*>(*donors), static_cast<int*>(*start),
                 static_cast<float*>(*memory), static_cast<float*>(*out_u), static_cast<float*>(*out_l));
         }
+#ifdef GWSL_PROFILE
+        cudaEventRecord(after, stream);
+#endif
         cudaMemcpyAsync(u_new, *out_u, sizeof(float) * K * d, cudaMemcpyDeviceToHost, stream);
         cudaMemcpyAsync(l_new, *out_l, sizeof(float) * K, cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
+#ifdef GWSL_PROFILE
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, before, after);
+        kernel_ms += ms;
+#endif
     };
 #ifdef GWSL_PROFILE
     unsigned long long zero[8] = {0};
     cudaMemcpyToSymbol(profile_cycles, zero, sizeof(zero));
     cudaMemcpyToSymbol(stage_cycles, zero, sizeof(unsigned long long) * 4);
+    unsigned long long zeros[16] = {0};
+    cudaMemcpyToSymbol(part_cycles, zeros, sizeof(zeros));
 #endif
     int n_it = de_stage(N, d, K, max_iter, dlogz, seed, lx0[0], u.data(), l.data(), dead_u_host.data(),
                         dead_l_host.data(), lu.data(), ll.data(), evolve);
@@ -386,6 +412,12 @@ static ffi::Error de_stage_cuda(cudaStream_t stream, ffi::ScratchAllocator scrat
     cudaMemcpyFromSymbol(cycles, stage_cycles, sizeof(unsigned long long) * 4);
     fprintf(stderr, "staged (group %d, first group): scalar %llu edges %llu solve %llu cycles in %llu rounds\n", group,
             cycles[0], cycles[1], cycles[2], cycles[3]);
+    unsigned long long parts[16];
+    cudaMemcpyFromSymbol(parts, part_cycles, sizeof(parts));
+    fprintf(stderr, "parts (summed over the warps of the first group, per round): phase set-up %.0f, amplitude set-up %.0f, chart %.0f | edges %.0f, shift and response %.0f, bins %.0f, local sums %.0f | band solve %.0f, marginal %.0f, out %.0f, moves %.0f\n",
+            parts[0] / (double)cycles[3], parts[1] / (double)cycles[3], parts[2] / (double)cycles[3], parts[3] / (double)cycles[3], parts[4] / (double)cycles[3], parts[5] / (double)cycles[3], parts[6] / (double)cycles[3], parts[7] / (double)cycles[3], parts[8] / (double)cycles[3], parts[9] / (double)cycles[3], parts[10] / (double)cycles[3]);
+    fprintf(stderr, "stage: %d iterations, %.1f ms in the walkers' kernels, %.1f ms in all\n", n_it, kernel_ms,
+            1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - host_start).count());
 #endif
     cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));

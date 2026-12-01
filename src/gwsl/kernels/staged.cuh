@@ -181,16 +181,26 @@ inline size_t group_bytes(const StageTables& s) {
 }
 
 #ifdef GWSL_PROFILE
-// clock cycles of the stages of a round on the first thread of the first group, for a development build
-__device__ unsigned long long stage_cycles[4];
+// clock cycles of the stages of a round on the first thread of the first group, and of the parts of the stages on
+// the first thread of a warp of the first group (PART_MARK), for a development build
+__device__ unsigned long long stage_cycles[4], part_cycles[16];
 #define STAGE_MARK(k)                                                                                               \
     if (blockIdx.x == 0 && threadIdx.x == 0) {                                                                      \
         long long now_ = clock64();                                                                                 \
         stage_cycles[k] += (unsigned long long)(now_ - mark_);                                                      \
         mark_ = now_;                                                                                               \
     }
+#define PART_START long long part_ = clock64();
+#define PART_MARK(k)                                                                                                \
+    if (blockIdx.x == 0 && threadIdx.x % 32 == 0) {                                                                 \
+        long long now_ = clock64();                                                                                 \
+        atomicAdd(&part_cycles[k], (unsigned long long)(now_ - part_));                                             \
+        part_ = now_;                                                                                               \
+    }
 #else
 #define STAGE_MARK(k)
+#define PART_START
+#define PART_MARK(k)
 #endif
 
 // ------------------------------------------------------------------------------------------------- the stages
@@ -198,9 +208,11 @@ __device__ unsigned long long stage_cycles[4];
 template <class G>
 __device__ __forceinline__ void scalar_stage(const Chart& c, const Tables& t, G& g, int warp, int lane) {
     if (warp > 2 || lane >= G::SLOTS || !g.has[lane]) return;
+    PART_START
     const float* u = g.candidate[lane];
     if (warp == 2) {
         g.point[lane] = chart_point(c, t, u);
+        PART_MARK(2)
         return;
     }
     float p[N_PARAMETERS];
@@ -209,8 +221,10 @@ __device__ __forceinline__ void scalar_stage(const Chart& c, const Tables& t, G&
         Waveform w = setup_waveform<PHASE_PART>(t, p);
         g.phase[lane] = w;
         g.powers[lane] = mass_powers(w.model.bbh);
+        PART_MARK(0)
     } else {
         g.amplitude[lane] = setup_waveform<AMPLITUDE_PART>(t, p);
+        PART_MARK(1)
     }
 }
 
@@ -260,6 +274,7 @@ template <class G>
 __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, const StageTables& s, G& g, float* scratch,
                                            int slot, int lane) {
     if (!g.has[slot]) return;
+    PART_START
     const ChartPoint& x = g.point[slot];
     if (!x.inside) {
         if (lane == 0) g.sums[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -286,6 +301,7 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         values[place] = make_float2(amplitude * t.inv_scale * e.x, dphi);
         sum += e.w * dphi;
     }
+    PART_MARK(3)
     const float shift = linear_free_shift(t, warp_total(sum));
     if (!time_inside(c, x, shift)) {
         if (lane == 0) g.sums[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -301,6 +317,7 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         }
     }
     __syncwarp();
+    PART_MARK(4)
     float z_re = 0.0f, z_im = 0.0f, h = 0.0f;
     for (int d = 0; d < t.n_detectors; d++) {
         const Response& r = ex.response[d];
@@ -326,7 +343,9 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
             lower_re = upper_re;
             lower_im = upper_im;
         }
+        PART_MARK(5)
         if (s.calibration) local_basis_sums(s, d, bins, g.local[slot][d], lane);
+        PART_MARK(6)
     }
     z_re = warp_total(z_re);
     z_im = warp_total(z_im);
@@ -353,6 +372,7 @@ __device__ __forceinline__ SolveLayout solve_layout(const StageTables& s, const 
 template <class G>
 __device__ __forceinline__ void solve_stage(const Chart& c, const Tables& t, const StageTables& s, G& g,
                                             const SolveLayout& l, int warp, int lane) {
+    PART_START
     const int k = lane / l.per_slot, blk = lane - k * l.per_slot, slot = warp * l.slots_per_warp + k;
     const bool mine = k < l.slots_per_warp && slot < G::SLOTS && g.has[slot];
     const float4 z = g.sums[mine ? slot : 0];
@@ -366,6 +386,7 @@ __device__ __forceinline__ void solve_stage(const Chart& c, const Tables& t, con
                                                           s.precision + blk * LOCAL_NODES * BAND, blk & 1,
                                                           i1_over_i0(az), z.x / az, z.y / az, xg, xv, xw);
         __syncwarp();
+        PART_MARK(7)
         MarginalTerms terms;
         if (active) {
             terms = marginal_terms(z.x, z.y, z.z, g.blocks[slot], l.per_slot, s.log_variance_sum);
@@ -373,6 +394,7 @@ __device__ __forceinline__ void solve_stage(const Chart& c, const Tables& t, con
                                                         terms.y1);
         }
         __syncwarp();
+        PART_MARK(8)
         if (active && blk == 0) {
             float worst = 0.0f;
             for (int i = 0; i < l.per_slot; i++) worst = fmaxf(worst, g.worst[slot][i]);
@@ -386,6 +408,7 @@ __device__ __forceinline__ void solve_stage(const Chart& c, const Tables& t, con
         g.out[slot] = out == out ? out : -INFINITY;
     }
     __syncwarp();
+    PART_MARK(9)
 }
 
 // The density of the candidates of a group (g.candidate, g.has) in g.out; every thread of the group calls it
@@ -562,10 +585,12 @@ __global__ void __launch_bounds__(32 * (NW * CANDIDATES + 1))
         STAGE_MARK(1)
         if (warp < l.warps) {
             solve_stage(c, t, s, g, l, warp, lane);
+            PART_START
             if (walker_thread) {
                 accept_moves(g, a.lstar, a.d, w);
                 propose_candidates(g, a.n_steps, a.d, live, w);
             }
+            PART_MARK(10)
         }
         __syncthreads();
         STAGE_MARK(2)

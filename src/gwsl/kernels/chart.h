@@ -46,7 +46,7 @@ GWSL_HD float log_aligned_spin(float chi, float a_max) {
 
 // sqrt(sum_det w_det |F_+ (1 + cos^2 iota) / 2 - i F_x cos iota|^2), at the prior's sidereal time
 GWSL_HD float network_response(const Chart& c, const Tables& t, float ra, float dec, float psi, float iota) {
-    float ci = cosf(iota), plus = 0.5f * (1.0f + ci * ci), r2 = 0.0f;
+    float ci = cos_angle(iota), plus = 0.5f * (1.0f + ci * ci), r2 = 0.0f;
     for (int d = 0; d < t.n_detectors; d++) {
         Response r = response(t, d, ra, dec, psi, c.gmst);
         r2 += c.weights[d] * ((r.f_plus * plus) * (r.f_plus * plus) + (r.f_cross * ci) * (r.f_cross * ci));
@@ -104,13 +104,13 @@ GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) 
     float ra = c.ra, dec = c.dec;
     float n[3] = {0.0f, 0.0f, 0.0f};
     if (!c.tidal) {
-        float sz = sinf(zenith), k3[3] = {sz * cosf(azimuth), sz * sinf(azimuth), cosf(zenith)};
+        float sz = sin_angle(zenith), k3[3] = {sz * cos_angle(azimuth), sz * sin_angle(azimuth), cos_angle(zenith)};
         for (int i = 0; i < 3; i++) n[i] = c.basis[3 * i] * k3[0] + c.basis[3 * i + 1] * k3[1] + c.basis[3 * i + 2] * k3[2];
         ra = fmodf(atan2f(n[1], n[0]) + c.gmst, 2.0f * PI);
         if (ra < 0.0f) ra += 2.0f * PI;
         dec = asinf(fminf(fmaxf(n[2], -1.0f), 1.0f));
     }
-    float scale = powf(M_c, 5.0f / 6.0f) * network_response(c, t, ra, dec, psi, iota);
+    float scale = pow_5_6(M_c) * network_response(c, t, ra, dec, psi, iota);
     float d_L = d_hat * scale;
 
     out.p[M_C] = M_c;
@@ -136,8 +136,8 @@ GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) 
     out.inside = inside;
 
     float lp = logf(M_c) + 0.4f * log1pf(q) - 1.2f * lnq + log_aligned_spin(chi_1, a) + log_aligned_spin(chi_2, a)
-             + 2.0f * logf(d_L) + logf(sinf(iota)) + c.log_constant;
-    if (!c.tidal) lp += logf(sinf(zenith));
+             + 2.0f * logf(d_L) + logf(sin_angle(iota)) + c.log_constant;
+    if (!c.tidal) lp += logf(sin_angle(zenith));
     // the Jacobian of the map from the sampling coordinates
     lp += lnq + logf((1.0f + q) * (hi - lo)) + logf(scale);
     out.log_prior = lp;
