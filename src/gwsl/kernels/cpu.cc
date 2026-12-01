@@ -1,5 +1,7 @@
-// The binned likelihood as an XLA custom call on the CPU: the points are spread over threads with OpenMP, and each
-// runs the four steps of aligned.h in turn.
+// The handlers of the CPU: the binned likelihood, the densities and the stages of the samplers as XLA custom calls,
+// with the points (or the walkers' candidates) spread over threads with OpenMP, each thread computing a point in turn;
+// and, called from Python with ctypes, the exact likelihoods of the refits and the SpinTaylor pieces of the summary
+// data.
 #include <omp.h>
 
 #include <vector>

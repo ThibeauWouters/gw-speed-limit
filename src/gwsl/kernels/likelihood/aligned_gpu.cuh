@@ -1,6 +1,6 @@
-// The DE stage on the GPU in stages: the walkers of a block of threads (a group) take their moves together, in rounds
-// in which each step of the density is spread over the threads in the way that suits it, with shared memory between
-// the steps:
+// The aligned-spin density on the GPU. In the staged form, a block of threads (a group) evaluates the candidate points
+// of several walkers together, in rounds in which each step of the density is spread over the threads in the way that
+// suits it, with shared memory between the steps:
 //
 //   scalar  a thread is a candidate point (a slot): the phase part of the waveform's set-up (warp 0), its amplitude
 //           part (warp 1), the chart and the prior (warp 2), the detectors' responses (warp 3)
@@ -153,15 +153,15 @@ struct StageTables {
     float log_variance_sum;            // of the local basis
     const float4* edges;               // (3, places): the powers of f (two records, N_POWERS), and 1 / A_fid, the phase
                                        // of the fiducial, 2 pi f and the weight of the edge in the linear-free shift
-    const float4* bins;                // (n_detectors, 2, places): the bin that starts at the edge, as the reference
-                                       // design has it: its part of <d | h> before the detector's factor is
+    const float4* bins;                // (n_detectors, 2, places): the bin that starts at the edge, in terms of the
+                                       // values at its two edges: its part of <d | h> before the detector's factor is
                                        // alpha r_b + beta r_b+1 (alpha, beta complex: the first record), its part of
                                        // <h | h> U- |r_b|^2 + U+ |r_b+1|^2 + V Re(r_b conj(r_b+1)) (the second, whose
                                        // last value is 2 pi f of the edge)
     const float4* weights;             // (n_detectors, nodes, places): B-splines j .. j + 3 at bin b, zero beyond
     const int4* ranges;                // (n_detectors, nodes): the bins [lo, hi) in which B-spline j does not vanish
-    // the window form, as the reference design has it for many edges a thread: thread l adds its bins' parts into the
-    // sums of a window of WINDOW B-splines first .. first + WINDOW - 1, in registers
+    // the window form, for many edges a thread: thread l adds its bins' parts into the sums of a window of WINDOW
+    // B-splines first .. first + WINDOW - 1, in registers
     const float4* window_weights;      // (n_detectors, places, 2): the window's B-splines at the bin, by place
     const int4* window_first;          // (n_detectors, 32): the first B-spline of thread l's window
     const int4* window_lanes;          // (n_detectors, nodes): the threads [la, lb) whose windows hold B-spline j
@@ -354,8 +354,8 @@ GWSL_HD size_t group_bytes(const StageTables& s) {
 
 
 // The groups (walkers, candidates of a walker, edge warps), in the order of preference, and the detectors whose bins a
-// slot holds at once: the first whose shared memory the GPU has (-1 if none). Groups of 5 walkers, as the reference
-// design has them.
+// slot holds at once: the first whose shared memory the GPU has (-1 if none). Groups of 5 walkers, or of 3 where the
+// shared memory is short.
 enum { GROUP_TREE, GROUP_SINGLE, GROUP_SMALL };
 using TreeGroup = Group<5, 3>;
 using SingleGroup = Group<5, 1>;
@@ -463,10 +463,10 @@ __device__ __forceinline__ void local_basis_sums(const StageTables& s, int first
     __syncwarp();
 }
 
-// The window form of the local basis's sums (the reference design's, for many edges a thread): a thread adds its
-// bins' parts, before the detector's factor, into the sums of the B-splines of its window, in registers (window_add);
-// then the window sums go through the slot's scratch, B-spline j at place j mod WINDOW of the thread's row
-// (window_store), and the threads (j, k), k < 3, add those of the threads whose windows hold B-spline j (window_gather)
+// The window form of the local basis's sums (for many edges a thread): a thread adds its bins' parts, before the
+// detector's factor, into the sums of the B-splines of its window, in registers (window_add); then the window sums go
+// through the slot's scratch, B-spline j at place j mod WINDOW of the thread's row (window_store), and the threads (j,
+// k), k < 3, add those of the threads whose windows hold B-spline j (window_gather)
 struct WindowSums {
     float l[3][WINDOW], b[WINDOW][BAND];
 };
@@ -533,8 +533,8 @@ __device__ __forceinline__ void window_gather(const StageTables& s, int d, const
 
 // Edge stage: a warp is a slot
 // WINDOW_FORM: the local basis's sums in the window form (s.window), a separate kernel so that the other form does not
-// carry the window's registers. EPL > 0: the edges of a thread are EPL (s.epl), and their values are in registers, as
-// the reference design has them for two (EPL = 0: in the slot's scratch, as it has them for many)
+// carry the window's registers. EPL > 0: the edges of a thread are EPL (s.epl), few enough that their values stay in
+// registers (EPL = 0: any number, with their values in the slot's scratch)
 template <bool WINDOW_FORM, int EPL, class G>
 __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, const StageTables& s, G& g, float* scratch,
                                            int slot, int lane) {
@@ -544,8 +544,7 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         if (lane == 0) g.sums[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
-    // the set-up in registers, as the reference design unpacks it: the stores to the scratch below do not then make the
-    // compiler read it again
+    // the set-up in registers: the stores to the scratch below do not then make the compiler read it again
     const Waveform& wp = g.phase[slot];
     const Waveform& wa = g.amplitude[slot];
     const PhenomD bp = wp.model.bbh, ba = wa.model.bbh;
@@ -776,9 +775,6 @@ static __device__ float warp_sum(float x) {
     return x;
 }
 
-// The density of a point on the 32 threads of a warp: every thread computes the chart and the set-up of the
-// waveform, the threads share the edges, the bins and the moments, and the first thread marginalises. All threads
-// return the same value.
 // The calibration marginal with a block (detector, amplitude or phase) on each of the first threads of the warp; every
 // thread returns the same value
 static __device__ float warp_marginalise(const Tables& t, const float* moments, int lane) {
@@ -813,6 +809,9 @@ static __device__ float warp_marginalise(const Tables& t, const float* moments, 
 }
 
 
+// The density of a point on the 32 threads of a warp: every thread computes the chart and the set-up of the
+// waveform, the threads share the edges, the bins and the moments, and the first thread marginalises. All threads
+// return the same value.
 static __device__ float warp_density(const Chart& c, const Tables& t, const float* u, const Workspace& ws, int lane) {
     for (int i = 0; i < c.n_dimensions; i++)
         if (!(u[i] > 0.0f && u[i] < 1.0f)) return -INFINITY;

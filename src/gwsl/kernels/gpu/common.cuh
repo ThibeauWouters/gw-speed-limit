@@ -1,8 +1,8 @@
 // What the handlers of the GPU (aligned.cu, precessing.cu, samplers.cu) share: the density of a batch of rows, the
 // tables of the aligned-spin likelihood on the device, and the arguments of the precessing handlers.
 //
-// Built as the reference design's kernels are, with nvcc -O3 -arch=<the GPU's> -use_fast_math, from the CUDA toolkit of the
-// runtime that JAX uses (12.9 here); see scripts/build_kernels.sh.
+// Built with nvcc -O3 -arch=<the GPU's> -use_fast_math, from the CUDA toolkit of the runtime that JAX uses (12.9
+// here); see scripts/build_kernels.sh.
 #pragma once
 
 #include <cuda_runtime.h>

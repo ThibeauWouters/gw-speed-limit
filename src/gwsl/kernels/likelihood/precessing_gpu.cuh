@@ -1,5 +1,6 @@
-// The density of IMRPhenomXPHM (density.h, precessing.h) for a batch of rows of the unit cube on the GPU, in the
-// steps of the reference design's kernels, each a launch over the rows of the batch (their number on the device):
+// The density of IMRPhenomXPHM (density.h, precessing.h) for a batch of rows of the unit cube on the GPU, in steps,
+// each a launch over the rows of the batch (their number on the device) with its work spread over the threads in the
+// way that suits it:
 //
 //   precessing_front   a thread a row: the chart, the prior, the linear-free shift and the point, the detectors'
 //                      response, and the set-up of the waveform (with the SpinTaylor angles: the row of the solve)
@@ -8,8 +9,7 @@
 //   precessing_finish  a thread a row: the status of the solve, the end of the inspiral angles, the MRD continuation
 //                      and the table of gamma, or LAL's fallback to the MSA angles
 //   precessing_resolve a thread a row whose solve filled its slots: the set-up again with slots of MAX_CAPACITY nodes
-//                      from a pool (the reference design doubles the slots and calls again; the nodes do not depend on
-//                      the capacity, so the values are the same)
+//                      from a pool (the nodes do not depend on the capacity, so the values are the same)
 //   copr32_kernel      a block a row: the five co-precessing modes of each edge in mixed precision (xphm/edge32.h)
 //   edge32_kernel      a block a row: their twist and the ratios u in every detector
 //   precessing_acc     a block a (row, detector): the harmonics of the bins, the moments of the intervals of the
@@ -30,8 +30,8 @@
 
 namespace gwsl {
 
-constexpr int PRECESSING_CAPACITY = 256;      // the nodes of a side of the SpinTaylor solve of a row on the GPU (the
-                                              // first capacity of the reference design)
+constexpr int PRECESSING_CAPACITY = 256;      // the nodes of a side of the SpinTaylor solve of a row on the GPU (a row
+                                              // that fills them is solved again with a place of the pool)
 constexpr int PRECESSING_POOL = 32;           // the rows of a batch that can be solved again with MAX_CAPACITY nodes
 constexpr int ACC_THREADS = 128, ITEM_THREADS = 64, ITEM_GRID = 16;   // ITEM_GRID: blocks of phase_item a multiprocessor
 
@@ -237,10 +237,9 @@ __global__ void precessing_front(Chart c, PrecessingTables t, PrecessingRows r, 
 }
 
 // A thread a (row, side), a warp a block, the first half of the blocks with side 0 and the second with side 1, and the
-// right-hand side of the equations in single precision, as the reference design's solve (XPHM_SOLVE_F32,
-// XPHM_SOLVE_SIDE). The stages and the constants of each lane are in the block's shared memory, a word for each lane
-// apart. A block takes the shared memory of SOLVE_OWN warps, so that the multiprocessor has one block of the solve and
-// its warp is not slowed by others of the solve (the reference design's XPHM_SOLVE_OWN of its AOT build).
+// right-hand side of the equations in single precision (solve_side<float>). The stages and the constants of each lane
+// are in the block's shared memory, a word for each lane apart. A block takes the shared memory of SOLVE_OWN warps, so
+// that a multiprocessor has one block of the solve and its warp is not slowed by others of the solve.
 constexpr int SOLVE_LANES = 32, SOLVE_OWN = 3;
 constexpr size_t SOLVE_SHARED = sizeof(double) * SOLVE_OWN * xphm::LANE_WORDS * SOLVE_LANES;
 
@@ -254,8 +253,7 @@ __global__ void __launch_bounds__(SOLVE_LANES) precessing_solve(PrecessingTables
                                                     lane_memory + threadIdx.x, SOLVE_LANES);
 }
 
-// The linear-free shift, t_c with it and the response of each row to solve (the reference design's shift and response
-// kernels on its second side stream, XPHM_SIDE2), a thread a row
+// The linear-free shift, t_c with it and the response of each row to solve, a thread a row
 __global__ void precessing_shift_rows(Chart c, PrecessingTables t, PrecessingRows r, const int* count) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= *count || r.kind[j] == 0) return;
@@ -267,9 +265,8 @@ __global__ void precessing_shift_rows(Chart c, PrecessingTables t, PrecessingRow
     precessing_extrinsic(t, p, &r.extrinsic[j]);
 }
 
-// The modes and the observer of each row to solve, beside the solve, a thread a row. (In two launches as the reference
-// design's fits and modes kernels, a thread or a warp a row for the fit record, then a thread a part of the modes, they
-// were slower here: the side stream's chain then outlasted the solve.)
+// The modes and the observer of each row to solve, beside the solve, a thread a row: one launch, so that the side
+// stream's chain ends before the solve does.
 __global__ void precessing_modes(PrecessingTables t, PrecessingRows r, const int* count) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= *count || r.kind[j] != 1) return;
@@ -277,9 +274,9 @@ __global__ void precessing_modes(PrecessingTables t, PrecessingRows r, const int
     xphm::xphm_st_modes(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &r.waveform[j]);
 }
 
-// The status of the solve and the end of the inspiral angles, the MRD continuation and the table of gamma of each row (the
-// reference design's table_kernel): a block of TABLE_THREADS a row, in stages, each giving its parts to different threads
-// (spintaylor_table's steps, in its order):
+// The status of the solve and the end of the inspiral angles, the MRD continuation and the table of gamma of each row:
+// a block of TABLE_THREADS a row, in stages, each giving its parts to different threads (spintaylor_table's steps, in
+// its order):
 //   1. the TAIL time samples of the tail
 //   2. the spline of the tail, LAL's f_max, the grid of the table
 //   3. the alpha coefficients; the beta coefficients; the points of the nodes of the tail
@@ -375,7 +372,7 @@ __global__ void precessing_msa(PrecessingTables t, PrecessingRows r, const int* 
 }
 
 // The MSA angles of the listed rows as nodes (xphm_st.h), a block a row of the list: the threads share the points of
-// the nodes, then the nodes (the reference design's msa_node_list_kernel). The rows of LAL's rule on the solve end here
+// the nodes, then the nodes (xphm_st.h: msa_span, msa_node). The rows of LAL's rule on the solve end here
 // (those of the MSA route end in the finish).
 constexpr int MSA_THREADS = 128;
 
@@ -423,8 +420,8 @@ __global__ void precessing_resolve(Chart c, PrecessingTables t, PrecessingRows r
     else out[index[j]] = -INFINITY;
 }
 
-// The co-precessing modes of each (row, edge), a block a row with the modes of the row in shared memory (the reference
-// design's copr32_kernel): hl (rows, n_edges, COPR_STRIDE) float pairs, five modes and a pad
+// The co-precessing modes of each (row, edge), a block a row with the modes of the row in shared memory: hl (rows,
+// n_edges, COPR_STRIDE) float pairs, five modes and a pad
 constexpr int COPR_THREADS = 96, EDGE_THREADS = 160, COPR_STRIDE = 6;
 
 // which: COPR_ALL (the rows with a waveform), COPR_SOLVE (on the side stream beside the solve: the rows to solve, whose
@@ -435,7 +432,7 @@ enum { COPR_ALL, COPR_SOLVE, COPR_MSA };
 __global__ void __launch_bounds__(COPR_THREADS) copr32_kernel(PrecessingTables t, PrecessingRows r, const int* count,
                                                               int which) {
     __shared__ xphm::Modes modes;
-    __shared__ xphm::ModesT<float> modes32;     // the single-precision copy, as the reference design's
+    __shared__ xphm::ModesT<float> modes32;     // the single-precision copy, for the parts in single precision
     const int j = blockIdx.x;
     if (j >= *count) return;
     const int v = r.valid[j];
@@ -474,10 +471,10 @@ struct EdgeRow {
 constexpr int EDGE_MIN_BLOCKS = 5;      // the blocks of edge32_kernel a multiprocessor for the SpinTaylor rows (at most 80
                                         // registers a thread; the MSA angles need more)
 
-// The edges of each row from its modes (copr32_kernel), a block a row (the reference design's edge32_kernel): the head of
-// the angles, the row's values and the places of its nodes in shared memory, the coefficients of the nodes in device
-// memory. MSA: the MSA angles of the MSA waveform; otherwise the SpinTaylor nodes (LAL's fallback to the MSA angles has
-// them as nodes too: precessing_msa_nodes).
+// The edges of each row from its modes (copr32_kernel), a block a row: the head of the angles, the row's values and the
+// places of its nodes in shared memory, the coefficients of the nodes in device memory. MSA: the MSA angles of the MSA
+// waveform; otherwise the SpinTaylor nodes (LAL's fallback to the MSA angles has them as nodes too:
+// precessing_msa_nodes).
 //
 // Every load of a thread's part of the set-up is made first, then the stores and the values: a store or an operation
 // that needs a loaded value stops the warp until it is there, and in turn the waits were one after the other. The rows
@@ -621,9 +618,8 @@ __global__ void __launch_bounds__(ACC_THREADS) precessing_acc(PrecessingTables t
     for (int i = threadIdx.x; i < precessing_sums_size(t); i += blockDim.x) sums[sums_place(t, i)] = precessing_sum(t, hb, mom, i);
 }
 
-// The phases, in the steps of the reference design's many-row back end (its phase_sel, phase_scan, phase_item and
-// phase_fin kernels): the calibration terms of all rows are items of one launch, so that the rows with many phases near
-// the largest value and those with few share the device.
+// The phases, in four steps (phase_select, phase_scan, phase_item, phase_finish): the calibration terms of all rows are
+// items of one launch, so that the rows with many phases near the largest value and those with few share the device.
 __global__ void __launch_bounds__(128) phase_select(PrecessingTables t, PrecessingRows r, const int* count) {
     const int lane = threadIdx.x & 31;
     const int j = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -711,8 +707,8 @@ __device__ __forceinline__ void item_groups7(const float4* P4, int g0, int ng, c
         }
 }
 
-// The projections of an item at the phase e from the aligned record of its (row, detector), by 4-float loads (as the
-// reference design's XPHM_ITEM_V4); zero beyond n_nodes. FULL: n_nodes is MAX_NODES (the indices are constants)
+// The projections of an item at the phase e from the aligned record of its (row, detector), by 4-float loads; zero
+// beyond n_nodes. FULL: n_nodes is MAX_NODES (the indices are constants)
 template <bool FULL>
 __device__ __forceinline__ void item_projections(const PrecessingTables& t, const float* rec, const float* e, float* z_re,
                                                  float* z_im, float* hh, float* H) {
@@ -858,8 +854,8 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
         const int half = (max_rows + SOLVE_LANES - 1) / SOLVE_LANES;
         precessing_solve<<<2 * half, SOLVE_LANES, SOLVE_SHARED, stream>>>(t, r, count, half);
         precessing_finish<<<max_rows, TABLE_THREADS, 0, stream>>>(t, r, count, index, out);
-        // the side stream ends before the rows that set up their modes again (as the reference design's table kernel,
-        // the finish takes nothing of it)
+        // the side stream ends before the rows that set up their modes again (the finish takes nothing of it, so the
+        // join comes after the finish)
         cudaStreamWaitEvent(stream, ps.join, 0);
         precessing_msa<<<blocks, 64, 0, stream>>>(t, r, count, false);
         precessing_msa_nodes<<<msa_blocks, MSA_THREADS, 0, stream>>>(t, r, false, index, out);

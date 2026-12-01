@@ -483,8 +483,8 @@ GWSL_HD const Tsitouras& tsitouras() {
 constexpr int LANE_WORDS = 70 + N_CONSTS + 7;
 
 // The solve of one side of a source, to its slot. tol: the absolute tolerance of a step, for every component. K: the
-// precision of the right-hand side, the sums of the stages, the error estimate and the dense output of l and G (the
-// reference design's GPU solve takes float); the state, u, the step and the time are double precision. lane: the
+// precision of the right-hand side, the sums of the stages, the error estimate and the dense output of l and G (float
+// on the GPU, whose double-precision pipe is narrow); the state, u, the step and the time are double precision. lane: the
 // LANE_WORDS words of the solve, `stride` apart (a value of precision K in the first half of its word).
 template <class K = double>
 GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, const NodeSlots& slots, double* lane,
@@ -805,9 +805,9 @@ GWSL_HD double cos_beta_mrd(const SpinTaylorHead& h, double kappa, double mf, do
 }
 
 // The integrand of the MRD part of gamma in q = 1 / Mf^2: cos(beta) d alpha / d q (alpha_MRD is a quadratic in q). On the
-// GPU cos(beta_MRD) is single precision, as the reference design makes it (XPHM_TABLE32: the square root, exp and cos were
-// most of its table's double-precision work): beta is a small term plus 0 or pi, so the cosine of the small term, with the
-// sign. The table's values then differ by single-precision rounding.
+// GPU cos(beta_MRD) is single precision, since the square root, exp and cos are most of the table's double-precision
+// work: beta is a small term plus 0 or pi, so the cosine of the small term, with the sign. The table's values then
+// differ by single-precision rounding.
 GWSL_HD double mrd_integrand(const SpinTaylorHead& h, double kappa, double q) {
 #ifdef __CUDA_ARCH__
     double cb;

@@ -104,11 +104,11 @@ inline void exact_log_likelihoods(const ExactTables& t, int n, int n_parameters,
 }
 
 // ------------------------------------------------------------------------------------------------ IMRPhenomXPHM
-// The exact likelihood of gwsl.likelihood.precessing_likelihood with the calibration marginal at each phase, as the
-// reference design's CPU refit computes it (its aot_xphm_exact_lnl): the five modes and their twist at every frequency
-// of the data, the sums of each detector over the frequencies (the four groups of modes with the same m', and their
-// products, with the spline basis), then ln L on the grid of phases, the calibration term at the phases within `prune`
-// of the largest value, and the log mean over the grid. Everything in double precision.
+// The exact likelihood of gwsl.likelihood.precessing_likelihood with the calibration marginal at each phase, for the
+// refits of the fiducial: the five modes and their twist at every frequency of the data, the sums of each detector over
+// the frequencies (the four groups of modes with the same m', and their products, with the spline basis), then ln L on
+// the grid of phases, the calibration term at the phases within `prune` of the largest value, and the log mean over the
+// grid. Everything in double precision.
 struct ExactPrecessing {
     int spintaylor;                 // the SpinTaylor angles (else MSA)
     xphm::SpinTaylorSettings settings;

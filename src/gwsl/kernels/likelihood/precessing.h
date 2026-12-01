@@ -457,10 +457,11 @@ inline void precessing_pre(const PrecessingTables& t, const float* variances, fl
     }
 }
 
-// calibration_term in the form of the reference design's phase items: the two blocks of detector d apart (out[0], out[1]:
-// each NaN where its expansion is not valid), the loops unrolled to MAX_NODES so that the matrices stay in registers,
-// and the factorisation by reciprocal square roots, with the log-determinant from log2 of the pivots (the rounding of
-// the term changes by a few 1e-7 relative). z_re, z_im, hh, H: the projections at the phase (zero beyond n_nodes).
+// calibration_term in the form of the GPU's phase items (phase_item): the two blocks of detector d apart (out[0],
+// out[1]: each NaN where its expansion is not valid), the loops unrolled to MAX_NODES so that the matrices stay in
+// registers, and the factorisation by reciprocal square roots, with the log-determinant from log2 of the pivots (the
+// rounding of the term changes by a few 1e-7 relative). z_re, z_im, hh, H: the projections at the phase (zero beyond
+// n_nodes).
 GWSL_HD void calibration_factor(const PrecessingTables& t, int d, const float* z_re, const float* z_im, const float* hh,
                                 const float* H, float* out) {
     constexpr int N = MAX_NODES, NP = N * (N + 1) / 2;

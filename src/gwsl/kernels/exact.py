@@ -71,8 +71,8 @@ EXACT_PRUNE = 50.0      # the calibration term of the exact likelihood at the ph
 def exact_precessing_likelihood(fd, detectors, trigger_time, f_ref, calibration, waveform="IMRPhenomXPHM",
                                 prune=EXACT_PRUNE):
     """The likelihood of ``gwsl.likelihood.precessing_likelihood`` with the calibration marginal (the same arguments)
-    on the CPU in double precision (``exact.h``), for the refits of the fiducial, as the reference design's CPU refit
-    computes it: with the SpinTaylor angles for ``IMRPhenomXPHM-SpinTaylor`` (or ``IMRPhenomXPHM_SpinTaylor``), the
+    on the CPU in double precision (``exact.h``), for the refits of the fiducial: the waveform at every frequency of
+    the data, with the SpinTaylor angles for ``IMRPhenomXPHM-SpinTaylor`` (or ``IMRPhenomXPHM_SpinTaylor``), the
     calibration term at the phases within ``prune`` of the largest ln L. A function of a dict of arrays of the
     parameters of ``gwsl.likelihood.precessing_likelihood`` that returns their log likelihoods (a NumPy array); None
     where the kernel has not been built or the calibration splines do not have the number of nodes of the kernel."""

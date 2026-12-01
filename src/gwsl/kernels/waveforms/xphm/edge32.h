@@ -1,6 +1,6 @@
-// The pieces of IMRPhenomXPHM at the edges of the bins of the likelihood in mixed precision, as the reference design
-// computes them on the GPU (its copr32 and edge32 kernels). The model is that of xphm.h and xphm_st.h (the same
-// expressions); only the precision of each step differs:
+// The pieces of IMRPhenomXPHM at the edges of the bins of the likelihood in mixed precision, for the GPU's copr32 and
+// edge32 kernels (precessing_gpu.cuh). The model is that of xphm.h and xphm_st.h (the same expressions); only the
+// precision of each step differs:
 //
 //   double precision   the phases (the series of each mode, gamma, alpha_MRD, f t), the place in a node and its
 //                      quartics, 1 +- cos(beta), and the reduction of each phase to a turn

@@ -1,6 +1,6 @@
-// The sums of the bins of the precessing likelihood for a batch of many rows on the GPU, as the reference design's
-// acct_kernel and acct_sums_kernel make them: a block is 32 rows, one detector and one interval of the calibration spline,
-// and each of its 8 warps one part of the harmonics (z; G_0; G_1 in three parts; G_2 in two; G_3), a lane a row.
+// The sums of the bins of the precessing likelihood for a batch of many rows on the GPU (acct_kernel, then acct_sums):
+// a block is 32 rows, one detector and one interval of the calibration spline, and each of its 8 warps one part of the
+// harmonics (z; G_0; G_1 in three parts; G_2 in two; G_3), a lane a row.
 //   - the constants of a bin have one address for the 32 rows (one request of the warp);
 //   - the ratios u of a chunk of edges go from [row, mode, edge] to shared memory [mode, edge, row] first, and the loads of
 //     the next chunk are in flight during the sums of this one;
@@ -60,7 +60,7 @@ GWSL_HD constexpr double cheb2(int q, int p) {
     return c[q][p];
 }
 
-// The ten pairs of two modes (k < l) of G, as the reference design lists them; pair 0 is the pair with m' = 2
+// The ten pairs of two modes (k < l) of G; pair 0 is the pair with m' = 2
 GWSL_HD constexpr int pair_k(int p) {
     constexpr int pk[10] = {1, 0, 0, 0, 0, 1, 1, 2, 2, 3};
     return pk[p];
@@ -466,7 +466,7 @@ __global__ void __launch_bounds__(ACCT_THREADS, 2) acct_kernel(PrecessingTables 
     }
 }
 
-// The sums of a (row, detector) on the GPU, in the reference design's aligned record: the 15 harmonics and a pad, the 8
+// The sums of a (row, detector) on the GPU, in a record aligned for 4-float loads: the 15 harmonics and a pad, the 8
 // of z S_j of each node, the 7 of G S_j of each node and a pad to 4, the 7 of G S_j S_k of each pair j <= k and a pad to
 // 4 (precessing_sums_size's values, each section on a 16-byte boundary)
 GWSL_HD int sums_t0(const PrecessingTables& t) {
@@ -487,9 +487,9 @@ GWSL_HD int sums_place(const PrecessingTables& t, int i) {
     return sums_q0(t) + (i - N_HARMONICS - 15 * n);
 }
 
-// The sums of each (row, detector) from its moments, as precessing_sum makes them, as the reference design's acc_sums: a
-// thread is a group of up to 4 outputs that read the same coefficients of S_j (or S_j S_k), each coefficient once, over
-// the nonzero coefficients only. Grid (rows, detectors).
+// The sums of each (row, detector) from its moments, as precessing_sum makes them: a thread is a group of up to 4
+// outputs that read the same coefficients of S_j (or S_j S_k), each coefficient once, over the nonzero coefficients
+// only. Grid (rows, detectors).
 constexpr int ACCT_SUMS_THREADS = 160;
 
 __global__ void __launch_bounds__(ACCT_SUMS_THREADS) acct_sums(PrecessingTables t, AcctTables at, const float* M,

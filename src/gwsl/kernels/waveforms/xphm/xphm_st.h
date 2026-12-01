@@ -167,13 +167,13 @@ GWSL_HD bool xphm_st_edge(const XPHMST& w, EdgeState* s, const double* p, Comple
 
 // ------------------------------------------------------------------------------ the MSA angles as nodes (the GPU)
 // The GPU's edges take every angle from nodes of the SpinTaylor form, so that a row with LAL's fallback to the MSA
-// angles has no other code path there (the reference design's msa_setup and msa_node kernels): cos(alpha), sin(alpha),
+// angles has no other code path there (precessing_msa_nodes in precessing_gpu.cuh): cos(alpha), sin(alpha),
 // cos(beta) and alpha - epsilon as quartics in u, MSA_NODES nodes on side 1 of the row's slots. MSA_LOW of them have
 // equal lengths in u from the lowest angle frequency (m' = 4 at the start of the solve, x_lo) to Mf = 0.3, the largest
 // angle frequency of m' = 2 below the cut of the twist; the others go on to Mf = 0.66, the largest of m' = 1. Above 0.3
 // the MSA formulas are not smooth and the modes have no amplitude; the node at 0.3 keeps that part out of the fit
-// below it. 56 nodes give the angles to 4e-8 rad above 300 solar masses and to 4e-6 rad at 40 solar masses (the
-// reference design's study). The CPU takes the MSA angles themselves (xphm_st_edge).
+// below it. 56 nodes give the angles to 4e-8 rad above 300 solar masses and to 4e-6 rad at 40 solar masses. The CPU
+// takes the MSA angles themselves (xphm_st_edge).
 constexpr int MSA_NODES = 64, MSA_LOW = 56, MSA_POINTS = 4 * MSA_NODES + 1;
 
 struct MsaSpan {

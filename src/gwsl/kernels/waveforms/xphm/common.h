@@ -53,9 +53,9 @@ struct PhasorTable {
 };
 inline const PhasorTable PHASOR_TABLE;
 
-// exp(2 pi i turns) on the CPU, as the reference design's table_sincos: one rounding by a magic number gives the
-// nearest 1/1024 of a turn (its index in the table from the low bits) and the exact rest x in steps of the table,
-// then a series of degree 4 and 5 in x (error below 1e-18). The turns need |turns| < 2^41.
+// exp(2 pi i turns) on the CPU, from a table and a short series: one rounding by a magic number gives the nearest
+// 1/1024 of a turn (its index in the table from the low bits) and the exact rest x in steps of the table, then a series
+// of degree 4 and 5 in x (error below 1e-18). The turns need |turns| < 2^41.
 inline Complex phasor_turns(double turns) {
     constexpr double MAGIC = 0x1.8p52;
     constexpr double STEP = 2.0 * PI / 1024.0, h2 = STEP * STEP, h4 = h2 * h2;

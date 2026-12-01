@@ -1,5 +1,5 @@
 // The precessing likelihood (precessing.h) in the form for one CPU thread: the same edges, then the bins, sums and
-// phases arranged for the vector units of the CPU, as the reference design's CPU port has them:
+// phases arranged for the vector units of the CPU:
 //
 //   - the bins with the bins as the inner loops: the ratios u at the bins (their mean u0 and slope u1) and the tables
 //     A0, A1, B0, B1, B2 as separate real and imaginary rows over the bins (structure of arrays), and the sixteen

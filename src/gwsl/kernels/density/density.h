@@ -1,5 +1,7 @@
-// The density ln(L pi V) of a point of the unit cube, computed in turn on one thread (the CPU): the chart, the
-// likelihood with its linear-free shift (aligned_cpu.h), and the prior with the bounds of the shifted time.
+// The density ln(L pi V) of a point of the unit cube, computed in turn on one thread: the chart, the likelihood with
+// its linear-free shift, and the prior with the bounds of the shifted time. The aligned-spin density in the form for
+// the CPU (aligned_cpu.h), and the point and density of IMRPhenomXPHM (precessing.h), whose point the GPU's front
+// kernel takes too (precessing_gpu.cuh).
 #pragma once
 
 #include "density/chart.h"
@@ -35,9 +37,6 @@ GWSL_HD float log_density_fast(const Chart& c, const Tables& t, const float* u, 
     return out == out ? out : -INFINITY;
 }
 
-// The point of the precessing likelihood (precessing.h) at a point u of the precessing chart (chart.h), with the log
-// prior and log volume: the chart and the prior in double precision, then the linear-free shift. False outside the
-// prior.
 // The point without its linear-free shift (in p->t_c and tau: the times before it), and what the shift needs (M_c, q and
 // the aligned spin components, for precessing_shift); false outside the chart
 GWSL_HD bool precessing_point_unshifted(const Chart& c, const PrecessingTables& t, const float* u, PrecessingPoint* p,
@@ -74,6 +73,9 @@ GWSL_HD bool precessing_point_shift(const Chart& c, const PrecessingTables& t, c
     return true;
 }
 
+// The point of the precessing likelihood (precessing.h) at a point u of the precessing chart (chart.h), with the log
+// prior and log volume: the chart and the prior in double precision, then the linear-free shift. False outside the
+// prior.
 GWSL_HD bool precessing_point(const Chart& c, const PrecessingTables& t, const float* u, PrecessingPoint* p,
                               double* log_prior) {
     for (int i = 0; i < c.n_dimensions; i++)
