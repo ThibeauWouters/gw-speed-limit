@@ -132,17 +132,19 @@ def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=
     the trigger time, it is multiplied by a Tukey window that rises over ``roll_off`` seconds at each end (as in
     bilby), and the band keeps the frequencies with ``f_min <= f <= f_max``. The strain is used at the sampling rate
     held in the dataset, without resampling, which is fine since the band sits well below the Nyquist frequency. Some
-    of the LVK PSDs are infinite at frequencies outside the band, which we leave out when interpolating.
+    of the LVK PSDs are infinite at frequencies outside the band, which we leave out when interpolating. Where the
+    detectors start at different frequencies (with one highest frequency), the band starts at the lowest, and the PSD
+    of each detector is infinite below its own start, which gives those frequencies no weight.
     """
     s = event.settings
     duration = s["duration"] if duration is None else duration
     post_trigger = s["post_trigger_duration"] if post_trigger is None else post_trigger
     roll_off = s["tukey_roll_off"] if roll_off is None else roll_off
-    lo = {s["f_min"][det] for det in event.detectors} if f_min is None else {f_min}
+    starts = {det: s["f_min"][det] if f_min is None else f_min for det in event.detectors}
     hi = {s["f_max"][det] for det in event.detectors} if f_max is None else {f_max}
-    if len(lo) > 1 or len(hi) > 1:
-        raise NotImplementedError("the detectors have different frequency bands; pass f_min and f_max explicitly")
-    lo, hi = lo.pop(), hi.pop()
+    if len(hi) > 1:
+        raise NotImplementedError("the detectors have different highest frequencies; pass f_max explicitly")
+    lo, hi = min(starts.values()), hi.pop()
     start = s["trigger_time"] + post_trigger - duration
     data, psd = {}, {}
     for det in event.detectors:
@@ -155,4 +157,7 @@ def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=
         f, s_n = event.psd[det]
         finite = np.isfinite(s_n)
         psd[det] = np.interp(freqs[band], f[finite], s_n[finite])
+        if starts[det] > lo:              # a detector whose band starts higher has no weight (and no data) below it
+            psd[det] = np.where(freqs[band] >= starts[det], psd[det], np.inf)
+            data[det] = np.where(freqs[band] >= starts[det], data[det], 0.0)
     return FrequencyData(freqs[band], 1 / duration, data, psd, t_start)
