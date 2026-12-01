@@ -165,15 +165,16 @@ GWSL_HD bool xphm_st_edge(const XPHMST& w, EdgeState* s, const double* p, Comple
     return true;
 }
 
-// ------------------------------------------------------------------------------ the MSA angles as nodes (the GPU)
-// The GPU's edges take every angle from nodes of the SpinTaylor form, so that a row with LAL's fallback to the MSA
-// angles has no other code path there (precessing_msa_nodes in precessing_gpu.cuh): cos(alpha), sin(alpha),
-// cos(beta) and alpha - epsilon as quartics in u, MSA_NODES nodes on side 1 of the row's slots. MSA_LOW of them have
-// equal lengths in u from the lowest angle frequency (m' = 4 at the start of the solve, x_lo) to Mf = 0.3, the largest
-// angle frequency of m' = 2 below the cut of the twist; the others go on to Mf = 0.66, the largest of m' = 1. Above 0.3
-// the MSA formulas are not smooth and the modes have no amplitude; the node at 0.3 keeps that part out of the fit
-// below it. 56 nodes give the angles to 4e-8 rad above 300 solar masses and to 4e-6 rad at 40 solar masses. The CPU
-// takes the MSA angles themselves (xphm_st_edge).
+// -------------------------------------------------------------------------------------- the MSA angles as nodes
+// The edges of the binned likelihood take every angle from nodes of the SpinTaylor form, so that a row with LAL's
+// fallback to the MSA angles has no other code path on the GPU (precessing_msa_nodes in precessing_gpu.cuh), and the
+// CPU takes the same nodes (precessing_edges in precessing.h): cos(alpha), sin(alpha), cos(beta) and alpha - epsilon as
+// quartics in u, MSA_NODES nodes on side 1 of the row's slots. MSA_LOW of them have equal lengths in u from the lowest
+// angle frequency (m' = 4 at the start of the solve, x_lo) to Mf = 0.3, the largest angle frequency of m' = 2 below the
+// cut of the twist; the others go on to Mf = 0.66, the largest of m' = 1. Above 0.3 the MSA formulas are not smooth and
+// the modes have no amplitude; the node at 0.3 keeps that part out of the fit below it. 56 nodes give the angles to
+// 4e-8 rad above 300 solar masses and to 4e-6 rad at 40 solar masses. The pieces of xphm_st_pieces (the summary data
+// and the exact likelihood of the refits) take the MSA angles themselves.
 constexpr int MSA_NODES = 64, MSA_LOW = 56, MSA_POINTS = 4 * MSA_NODES + 1;
 
 struct MsaSpan {
@@ -232,7 +233,7 @@ GWSL_HD void msa_nodes_head(const NodeSlots& slots, XPHMST* w) {
     w->nodes = nodes_of(slots, 0, MSA_NODES, h.u_ref);
 }
 
-// All of it in one thread (a row solved again in the pool)
+// All of it in one thread (the CPU, and a row solved again in the pool of the GPU)
 GWSL_HD void msa_nodes(const NodeSlots& slots, XPHMST* w) {
     const MsaSpan s = msa_span(w->row);
     double point[MSA_POINTS][4];

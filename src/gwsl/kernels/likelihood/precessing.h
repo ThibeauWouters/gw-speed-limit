@@ -233,11 +233,17 @@ GWSL_HD bool precessing_copr32(const xphm::Modes& modes, const xphm::ModesT<floa
     return true;
 }
 
-// The edges of a point in turn (the CPU); false where it has no waveform
+// The edges of a point in turn (the CPU); false where it has no waveform. With the SpinTaylor angles, a source with
+// LAL's fallback to the MSA angles takes them from nodes fitted to them (msa_nodes), as on the GPU, so that the two
+// devices compute the same angles.
 GWSL_HD bool precessing_edges(const PrecessingTables& t, const PrecessingPoint& p, const PrecessingWorkspace& ws) {
     xphm::XPHMST w;
     PrecessingExtrinsic x;
     if (precessing_setup(t, p, ws.slots, &w, &x) != xphm::VALID) return false;
+    if (t.waveform == XPHM_SPINTAYLOR && w.msa) {
+        xphm::msa_nodes(ws.slots, &w);
+        w.msa = false;          // the angles from the nodes, the modes and the observer those of the MSA set-up
+    }
     xphm::EdgeState state = xphm::xphm_st_edges(w);
     for (int e = 0; e < t.n_edges; e++) precessing_edge(t, w, x, &state, e, ws.u);
     return true;
