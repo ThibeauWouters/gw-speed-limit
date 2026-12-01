@@ -48,4 +48,30 @@ GWSL_HD float log_density_fast(const Chart& c, const Tables& t, const float* u, 
     return out == out ? out : -INFINITY;
 }
 
+// The density of a point of the precessing chart (chart.h) with the likelihood of IMRPhenomXPHM (precessing.h):
+// the chart and the prior in double precision, the linear-free shift, then the likelihood
+inline float precessing_log_density(const Chart& c, const PrecessingTables& t, const float* u,
+                                    const PrecessingWorkspace& ws) {
+    for (int i = 0; i < c.n_dimensions; i++)
+        if (!(u[i] > 0.0f && u[i] < 1.0f)) return -INFINITY;
+    const PrecessingChartPoint x = precessing_chart_point(c, t, u);
+    if (!x.inside) return -INFINITY;
+    const float shift = precessing_shift(t.linear_free, t.n_edges, (float)x.M_c, (float)x.q,
+                                         (float)(x.a[0] * std::cos(x.tilt[0])), (float)(x.a[1] * std::cos(x.tilt[1])));
+    if (!precessing_time_inside(c, x, (double)shift)) return -INFINITY;
+    PrecessingPoint p;
+    const double m_1 = x.M_c * std::pow(1.0 + x.q, 0.2) / std::pow(x.q, 0.6);
+    p.m_1 = m_1;
+    p.m_2 = x.q * m_1;
+    lal_frame_spins(x, t.f_ref, p.m_1, p.m_2, &p.iota, p.chi_1, p.chi_2);
+    p.d_L = x.d_L;
+    p.ra = x.ra;
+    p.dec = x.dec;
+    p.psi = x.psi;
+    p.t_c = x.t_c + (double)shift;
+    const float log_l = precessing_log_likelihood(t, p, ws);
+    const double out = (double)log_l + x.log_prior + (double)c.log_volume;
+    return out == out && log_l > -INFINITY ? (float)out : -INFINITY;
+}
+
 }  // namespace gwsl

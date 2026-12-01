@@ -453,4 +453,8 @@ def _single_precision(s, h_0, nonzero, dets, gmst, t_trigger, f_e, group, e, f_r
         return jnp.where(jnp.isfinite(out), out, -jnp.inf).astype(dtype)
 
     log_likelihood.n_bins = n_bins
+    # what the compiled likelihood (gwsl.kernels.precessing_binned_likelihood) needs of it
+    log_likelihood.summary = {"detectors": dets, "gmst": gmst, "f_edges": np.asarray(f_e), "h_0": np.asarray(h_0),
+                              "nonzero": np.asarray(nonzero), "data": x32, "calibration": calibration,
+                              "n_phase": e.shape[1]}
     return log_likelihood
