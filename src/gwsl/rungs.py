@@ -250,15 +250,15 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     return result, extra, (p if refit_last else None)
 
 
-BANK_BLOCK = 256       # the bank is filtered in a multiple of this many templates (see ``_padded_bank``)
+BANK_BLOCK = 256       # the smallest number of templates the bank is filtered in (see ``_padded_bank``)
 
 
 def _padded_bank(bank):
-    """The bank padded to a multiple of ``BANK_BLOCK`` templates with copies of its last one, so that the filter is
-    compiled once for banks of similar sizes (for the events of a catalogue, whose priors differ). Each template is
-    filtered on its own, and the copies come after the template they copy, so the loudest template is unchanged."""
+    """The bank padded to a power of two times ``BANK_BLOCK`` templates with copies of its last one, so that the
+    filter is compiled for a few sizes of bank only (for the events of a catalogue, whose priors differ). Each template
+    is filtered on its own, and the copies come after the template they copy, so the loudest template is unchanged."""
     n = len(bank[0])
-    pad = -n % BANK_BLOCK
+    pad = BANK_BLOCK * 2 ** max(0, int(np.ceil(np.log2(n / BANK_BLOCK)))) - n
     return tuple(np.concatenate([b, np.full(pad, b[-1])]) for b in bank)
 
 
