@@ -729,7 +729,7 @@ static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, P
     void* base = take(precessing_rows_bytes(t, max_rows));
     if (!base) return {};
     const PrecessingRows r = precessing_rows(t, max_rows, base);
-    cudaMemsetAsync(r.tally, 0, 2 * sizeof(unsigned long long), stream);
+    cudaMemsetAsync(r.tally, 0, 4 * sizeof(unsigned long long), stream);
     if (rows_out) *rows_out = r;
     const size_t acc_bytes = sizeof(float) * ((size_t)t.n_bins * N_HARMONICS + (size_t)(t.n_nodes > 0 ? t.n_nodes - 1 : 0) * N_MOMENTS);
     if (cudaFuncSetAttribute(precessing_acc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)acc_bytes) != cudaSuccess)
@@ -798,11 +798,14 @@ static ffi::Error precessing_latent_stage_cuda(cudaStream_t stream, ffi::Scratch
     error = latent_stage_with(stream, scratch, u0, l0, log_x0, seed_words, chart, mirrors, GWSL_LATENT_SETTING_NAMES,
                               make);
     if (r.tally && t.waveform == XPHM_SPINTAYLOR) {    // how often a solve filled the slots of a row
-        unsigned long long tally[2] = {0, 0};
+        unsigned long long tally[4] = {0, 0, 0, 0};
         cudaMemcpyAsync(tally, r.tally, sizeof(tally), cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
         if (tally[0]) fprintf(stderr, "precessing stage: %llu rows filled %d nodes and were solved again; %llu of them "
                               "found no place in the pool\n", tally[0], PRECESSING_CAPACITY, tally[1]);
+        if (getenv("GWSL_TALLY"))
+            fprintf(stderr, "precessing stage: %llu rows with a waveform, %llu of them with the MSA angles\n", tally[2],
+                    tally[3]);
     }
     return error;
 }
