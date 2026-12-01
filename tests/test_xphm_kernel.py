@@ -58,6 +58,15 @@ FREQUENCIES = np.geomspace(20.0, 1024.0, 60)
 MODES = ["(2,1)", "(2,2)", "(3,2)", "(3,3)", "(4,4)"]
 
 
+@pytest.fixture(autouse=True)
+def jax_on_the_cpu():
+    """The JAX waveforms on the CPU, whatever JAX's default device: the kernel here is compiled for the CPU, and the
+    comparison is of the two in double precision on the same processor (on a GPU, XLA's double-precision functions
+    differ, and the MSA angles of gwsl.xphm move by much more than the tolerances below)."""
+    with jax.default_device(jax.devices("cpu")[0]):
+        yield
+
+
 @pytest.fixture(scope="module")
 def kernel(tmp_path_factory):
     """The test entry, compiled."""
