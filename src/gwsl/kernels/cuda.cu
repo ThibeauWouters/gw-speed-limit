@@ -739,6 +739,9 @@ static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, P
     const size_t acc_bytes = sizeof(float) * ((size_t)t.n_bins * N_HARMONICS + (size_t)(t.n_nodes > 0 ? t.n_nodes - 1 : 0) * N_MOMENTS);
     if (cudaFuncSetAttribute(precessing_acc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)acc_bytes) != cudaSuccess)
         return {};
+    if (cudaFuncSetAttribute(precessing_solve, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SOLVE_SHARED)
+        != cudaSuccess)
+        return {};
     int device = 0, sms = 0;
     cudaGetDevice(&device);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);

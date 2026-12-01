@@ -215,13 +215,22 @@ __global__ void precessing_front(Chart c, PrecessingTables t, PrecessingRows r, 
                                                                                                              : ROW_MSA;
 }
 
-// A thread a (row, side), the lanes of a block with one side (blockIdx.y), and the right-hand side of the equations in
-// single precision, as the reference design's solve (XPHM_SOLVE_F32, XPHM_SOLVE_SIDE). (Its XPHM_SOLVE_OWN, 4 of 8 warps
-// of a block solving with their stages in shared memory, was slower here: 844 against 692 us a tick on the RTX 4500.)
-__global__ void precessing_solve(PrecessingTables t, PrecessingRows r, const int* count) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x, side = blockIdx.y;
+// A thread a (row, side), a warp a block, the first half of the blocks with side 0 and the second with side 1, and the
+// right-hand side of the equations in single precision, as the reference design's solve (XPHM_SOLVE_F32,
+// XPHM_SOLVE_SIDE). The stages and the constants of each lane are in the block's shared memory, a word for each lane
+// apart. A block takes the shared memory of SOLVE_OWN warps, so that the multiprocessor has one block of the solve and
+// its warp is not slowed by others of the solve (the reference design's XPHM_SOLVE_OWN of its AOT build).
+constexpr int SOLVE_LANES = 32, SOLVE_OWN = 3;
+constexpr size_t SOLVE_SHARED = sizeof(double) * SOLVE_OWN * xphm::LANE_WORDS * SOLVE_LANES;
+
+__global__ void __launch_bounds__(SOLVE_LANES) precessing_solve(PrecessingTables t, PrecessingRows r, const int* count,
+                                                                int half) {
+    extern __shared__ double lane_memory[];
+    const int side = (int)blockIdx.x >= half;
+    const int j = ((int)blockIdx.x - side * half) * SOLVE_LANES + threadIdx.x;
     if (j >= *count || r.valid[j] != ROW_SOLVE) return;
-    r.sides[2 * j + side] = xphm::solve_side<float>(r.waveform[j].row, side, t.spintaylor.tol, row_slots(t, r, j));
+    r.sides[2 * j + side] = xphm::solve_side<float>(r.waveform[j].row, side, t.spintaylor.tol, row_slots(t, r, j),
+                                                    lane_memory + threadIdx.x, SOLVE_LANES);
 }
 
 // The linear-free shift, t_c with it and the response of each row to solve (the reference design's shift and response
@@ -795,7 +804,8 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
             precessing_modes<<<blocks, 64, 0, stream>>>(t, r, count);
             precessing_msa<<<blocks, 64, 0, stream>>>(t, r, count, index, out, true);
         }
-        precessing_solve<<<dim3(blocks, 2), 64, 0, stream>>>(t, r, count);
+        const int half = (max_rows + SOLVE_LANES - 1) / SOLVE_LANES;
+        precessing_solve<<<2 * half, SOLVE_LANES, SOLVE_SHARED, stream>>>(t, r, count, half);
         if (ps.side) cudaStreamWaitEvent(stream, ps.join, 0);
         precessing_finish<<<max_rows, TABLE_THREADS, 0, stream>>>(t, r, count, index, out);
         precessing_msa<<<blocks, 64, 0, stream>>>(t, r, count, index, out, false);

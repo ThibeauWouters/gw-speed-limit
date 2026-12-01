@@ -36,6 +36,8 @@
 //     it; we test this on the times of our nodes, which differs for 1 to 2% of the heavy sources, at the boundary.
 #pragma once
 
+#include <cstddef>
+
 #include "modes_setup.h"
 #include "frame.h"
 
@@ -158,13 +160,17 @@ struct ConstsT {
 using Consts = ConstsT<double>;
 constexpr int N_CONSTS = sizeof(Consts) / sizeof(double);
 
-// The constants in single precision, for the solve with its right-hand side in single precision
-GWSL_HD ConstsT<float> consts_float(const Consts& k) {
-    ConstsT<float> o;
-    const double* a = reinterpret_cast<const double*>(&k);
-    float* b = reinterpret_cast<float*>(&o);
-    for (int i = 0; i < N_CONSTS; ++i) b[i] = (float)a[i];
-    return o;
+// The constants of a solve where it keeps them: a word each, `stride` apart, with a value of precision T in the first
+// half of its word (the shared memory of a GPU lane, or a Consts with stride 1)
+template <class T>
+struct ConstsRef {
+    const double* p;
+    int stride;
+    GWSL_HD T operator[](int i) const { return *reinterpret_cast<const T*>(p + (long)i * stride); }
+};
+
+GWSL_HD ConstsRef<double> consts_ref(const Consts& k) {
+    return {reinterpret_cast<const double*>(&k), 1};
 }
 
 GWSL_HD Consts consts_of(const double* c, const double* y) {
@@ -215,47 +221,64 @@ GWSL_HD Consts consts_of(const double* c, const double* y) {
 
 // d y / d u of the 10 components at (u, y) in the chart s, with lu = log(u). With v = 1 / u: d omega / dt =
 // wdotnewt u^-18 P(u), d s_i / dt = u^-8 (A_i l x s_i + B_i s1 x s2), |L| = eta (u^2 + L1PN) / u, and
-// d t / d u = -3 u^14 / (wdotnewt P). series (or null): P; time (or null): d t / d u.
-template <class T>
-GWSL_HD void rhs(const ConstsT<T>& k, T u, T lu, const T* y, T s, T* f, T* series = nullptr, T* time = nullptr) {
-    const T u2 = u * u, u3 = u2 * u, u6 = u3 * u3, u4 = u2 * u2;
+// d t / d u = -3 u^14 / (wdotnewt P). series (or null): P; time (or null): d t / d u. k: the constants (ConstsRef).
+//
+// A GPU warp issues its instructions in program order, and an instruction that needs the one before it waits for it:
+// the chains of operations below go side by side, so that the next line seldom needs the last one.
+#define GWSL_K(name) k[(int)(offsetof(Consts, name) / sizeof(double))]
+template <class T, class KC>
+GWSL_HD void rhs(const KC& k, T u, T lu, const T* y, T s, T* f, T* series = nullptr, T* time = nullptr) {
+    const T u2 = u * u, u3 = u2 * u, u6 = u3 * u3;
     const T lx = y[0], ly = y[1], lz = y[2];
     const T ax = y[3], ay = y[4], az = y[5], bx = y[6], by = y[7], bz = y[8];
-    const T ls1 = lx * ax + ly * ay + lz * az, ls2 = lx * bx + ly * by + lz * bz, s12 = ax * bx + ay * by + az * bz;
-    // the cross products l x s1, l x s2, s1 x s2
-    const T p1[3] = {ly * az - lz * ay, lz * ax - lx * az, lx * ay - ly * ax};
-    const T p2[3] = {ly * bz - lz * by, lz * bx - lx * bz, lx * by - ly * bx};
-    const T p12[3] = {ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx};
+    T ls1 = lx * ax, ls2 = lx * bx, s12 = ax * bx;
+    // the cross products l x s1, l x s2, s1 x s2: the nine first products, then the nine differences
+    T p1[3] = {ly * az, lz * ax, lx * ay}, p2[3] = {ly * bz, lz * bx, lx * by}, p12[3] = {ay * bz, az * bx, ax * by};
+    ls1 += ly * ay;
+    ls2 += ly * by;
+    s12 += ay * by;
+    p1[0] -= lz * ay; p2[0] -= lz * by; p12[0] -= az * by;
+    p1[1] -= lx * az; p2[1] -= lx * bz; p12[1] -= ax * bz;
+    p1[2] -= ly * ax; p2[2] -= ly * bx; p12[2] -= ay * bx;
+    ls1 += lz * az;
+    ls2 += lz * bz;
+    s12 += az * bz;
     const T l12 = ls1 * ls2, l11 = ls1 * ls1, l22 = ls2 * ls2;
-    const T w3 = k.w3 + k.w3a * ls1 + k.w3b * ls2;
-    const T w5 = k.w5 + k.w5a * ls1 + k.w5b * ls2;
-    const T m1a = k.aq * ls1 - T(1.5) * ls2, m2a = k.bq * ls2 - T(1.5) * ls1;
-    const T m1b = k.a6a * ls1 + k.a6b * ls2, m2b = k.b6a * ls1 + k.b6b * ls2;
-    const T w4 = (k.k4 + k.w4s * s12) + (k.w4c * l12 + k.w4a * l11) + k.w4b * l22;
-    const T w6 = ((k.k6 + k.w6a * ls1) + (k.w6b * ls2 + k.w6c * l12)) + ((k.w6s * s12 + k.w6aa * l11)
-                                                                              + (k.w6bb * l22 - k.wlog * lu));
-    // the series P and the two spin factors a1, a2, in pairs of terms
-    const T p01 = k.w0 * u + k.w1, p23 = k.w2 * u + w3, p45 = w4 * u + w5, p67 = w6 * u + k.w7;
-    const T a1h = k.a3 * u + m1a, a1l = k.a5 * u + m1b, a2h = k.b3 * u + m2a, a2l = k.b5 * u + m2b;
-    const T b1 = T(-0.5) * u2 - k.c1, b2 = T(0.5) * u2 + k.c2;
-    const T e1 = k.eta * (u2 + k.l1pn), qc = T(1.0) + s * lz;
+    const T w3 = GWSL_K(w3) + GWSL_K(w3a) * ls1 + GWSL_K(w3b) * ls2;
+    const T w5 = GWSL_K(w5) + GWSL_K(w5a) * ls1 + GWSL_K(w5b) * ls2;
+    const T m1a = GWSL_K(aq) * ls1 - T(1.5) * ls2, m2a = GWSL_K(bq) * ls2 - T(1.5) * ls1;
+    const T m1b = GWSL_K(a6a) * ls1 + GWSL_K(a6b) * ls2, m2b = GWSL_K(b6a) * ls1 + GWSL_K(b6b) * ls2;
+    const T w4 = (GWSL_K(k4) + GWSL_K(w4s) * s12) + (GWSL_K(w4c) * l12 + GWSL_K(w4a) * l11) + GWSL_K(w4b) * l22;
+    const T w6 = ((GWSL_K(k6) + GWSL_K(w6a) * ls1) + (GWSL_K(w6b) * ls2 + GWSL_K(w6c) * l12))
+               + ((GWSL_K(w6s) * s12 + GWSL_K(w6aa) * l11) + (GWSL_K(w6bb) * l22 - GWSL_K(wlog) * lu));
+    // the series P and the two spin factors a1, a2 in pairs of terms (three levels, not a chain of seven)
+    const T u4 = u2 * u2;
+    const T p01 = GWSL_K(w0) * u + GWSL_K(w1), p23 = GWSL_K(w2) * u + w3, p45 = w4 * u + w5, p67 = w6 * u + GWSL_K(w7);
+    const T a1h = GWSL_K(a3) * u + m1a, a1l = GWSL_K(a5) * u + m1b, a2h = GWSL_K(b3) * u + m2a, a2l = GWSL_K(b5) * u + m2b;
+    const T b1 = T(-0.5) * u2 - GWSL_K(c1), b2 = T(0.5) * u2 + GWSL_K(c2);
+    const T e1 = GWSL_K(eta) * (u2 + GWSL_K(l1pn)), qc = T(1.0) + s * lz;
     const T ph = p01 * u2 + p23, pl = p45 * u2 + p67, a1 = a1h * u2 + a1l, a2 = a2h * u2 + a2l;
     const T lp = lx * p12[0] + ly * p12[1] + lz * p12[2];
-    const T wne = k.wn * e1;
+    const T e1q = e1 * qc, wne = GWSL_K(wn) * e1;
     const T p = ph * u4 + pl;
     const T r = T(1.0) / (wne * p * qc);      // the three quotients share one division
-    const T ts = T(-3.0) * u6 * e1 * qc * r, tl = T(3.0) * u6 * u * qc * r;
-    for (int i = 0; i < 3; ++i) {
-        const T g1 = a1 * p1[i], g2 = a2 * p2[i];
-        f[3 + i] = ts * (g1 + b1 * p12[i]);
-        f[6 + i] = ts * (g2 + b2 * p12[i]);
-        // d l / dt = -(d s1 + d s2) / |L|: its part normal to l
-        f[i] = tl * ((g1 + g2) + k.cs * (p12[i] - lp * y[i]));
-    }
+    // the three vectors, one operation of every component at a time
+    T g1[3], g2[3], q1[3], q2[3], ql[3];
+    for (int i = 0; i < 3; ++i) g1[i] = a1 * p1[i];
+    for (int i = 0; i < 3; ++i) g2[i] = a2 * p2[i];
+    for (int i = 0; i < 3; ++i) ql[i] = p12[i] - lp * y[i];    // s1 x s2, its part normal to l
+    for (int i = 0; i < 3; ++i) q1[i] = g1[i] + b1 * p12[i];
+    for (int i = 0; i < 3; ++i) q2[i] = g2[i] + b2 * p12[i];
+    for (int i = 0; i < 3; ++i) ql[i] = (g1[i] + g2[i]) + GWSL_K(cs) * ql[i];
+    const T ts = T(-3.0) * u6 * e1q * r, tl = T(3.0) * u6 * u * qc * r;
+    for (int i = 0; i < 3; ++i) f[3 + i] = ts * q1[i];
+    for (int i = 0; i < 3; ++i) f[6 + i] = ts * q2[i];
+    for (int i = 0; i < 3; ++i) f[i] = tl * ql[i];  // d l / dt = -(d s1 + d s2) / |L|: its part normal to l
     f[9] = s * (lx * f[1] - ly * f[0]) * (wne * p * r);
     if (series) *series = p;
     if (time) *time = ts * (u4 * u4);
 }
+#undef GWSL_K
 
 // LAL's energy test times u^7: the PN series of dE / d omega without its factor. The inspiral ends where it becomes
 // negative.
@@ -384,10 +407,10 @@ GWSL_HD void spintaylor_row(double m1, double m2, const double* chi1, const doub
         y[9] = 0.0;
         const Consts k = consts_of(row->coef, y);
         const double u = cbrt(row->x_ref), sgn = y[2] >= 0.0 ? 1.0 : -1.0, h = -1e-5 * u;
-        rhs(k, u, log(u), y, sgn, f, &p0);
+        rhs(consts_ref(k), u, log(u), y, sgn, f, &p0);
         for (int i = 0; i < 10; ++i) y2[i] = y[i] + h * f[i];
         const double u2 = u + h;
-        rhs(k, u2, log(u2), y2, sgn, f, &p1);
+        rhs(consts_ref(k), u2, log(u2), y2, sgn, f, &p1);
         // d omega / dt ~ u^-18 P: its value a short way along the solution against its value here
         const double ratio = u / u2, r2 = ratio * ratio, r4 = r2 * r2, r8 = r4 * r4, r18 = r8 * r8 * r2;
         const double flow = 0.5 * (f_min - 3.0 * delta_f);
@@ -454,11 +477,18 @@ GWSL_HD const Tsitouras& tsitouras() {
 #endif
 }
 
+// The words of the memory of one solve: the 7 stage vectors, the constants and d t / d u of the stages. On the GPU they
+// are the lane's words of the block's shared memory, one word for each lane of a warp apart, so that a load of a stage
+// does not wait for the cache of the local memory.
+constexpr int LANE_WORDS = 70 + N_CONSTS + 7;
+
 // The solve of one side of a source, to its slot. tol: the absolute tolerance of a step, for every component. K: the
 // precision of the right-hand side, the sums of the stages, the error estimate and the dense output of l and G (the
-// reference design's GPU solve takes float); the state, u, the step and the time are double precision.
+// reference design's GPU solve takes float); the state, u, the step and the time are double precision. lane: the
+// LANE_WORDS words of the solve, `stride` apart (a value of precision K in the first half of its word).
 template <class K = double>
-GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, const NodeSlots& slots) {
+GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, const NodeSlots& slots, double* lane,
+                              int stride) {
     constexpr bool single = sizeof(K) == sizeof(float);
     const Tsitouras& ts = tsitouras();
     const double* c = row.coef;
@@ -466,14 +496,20 @@ GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, co
     double* node_c = slots.c[side];
     double* node_t = slots.t[side];
     const int capacity = slots.capacity - (side == 1 ? TAIL_NODES : 0);     // the nodes of the tail follow side 1's
-    double y[10], w[10], kt[7];
-    K f[10], k[7][10], ft;
+    double y[10], w[10];
+    K f[10], ft;
+    auto k = [&](int st, int i) -> K& { return *reinterpret_cast<K*>(lane + (long)(st * 10 + i) * stride); };
+    double* cm = lane + 70L * stride;
+    double* kt = lane + (70L + N_CONSTS) * stride;  // d t / d u of the stages: no stage needs the time, so it is a sum
+                                                    // of these at an accepted step
     for (int i = 0; i < 9; ++i) y[i] = row.y0[i];
     y[9] = 0.0;
-    const Consts kd = consts_of(c, y);
-    ConstsT<K> kc;
-    if constexpr (single) kc = consts_float(kd);
-    else kc = kd;
+    {
+        const Consts v = consts_of(c, y);
+        const double* q = reinterpret_cast<const double*>(&v);
+        for (int i = 0; i < N_CONSTS; ++i) *reinterpret_cast<K*>(cm + (long)i * stride) = (K)q[i];
+    }
+    const ConstsRef<K> kc = {cm, stride};
     // the right-hand side at (u, the state x), in the precision K
     auto call_rhs = [&](double at, K log_at, const double* x, double chart) {
         K xk[10];
@@ -485,8 +521,8 @@ GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, co
     const double u_stop = cbrt(side == 0 ? row.x_lo : row.x_cut), inv_tol = 1.0 / tol;
     double lu = log(u), iu = 1.0 / u;
     call_rhs(u, (K)lu, y, s);
-    for (int i = 0; i < 10; ++i) k[0][i] = f[i];
-    kt[0] = ft;     // d t / d u of the stages: no stage needs the time, so it is a sum of these at an accepted step
+    for (int i = 0; i < 10; ++i) k(0, i) = f[i];
+    kt[0] = ft;
     SideResult r = {0, VALID, u_stop, u, 0.0};
     double t = 0.0, hu = 0.0;
     bool crossed = false;
@@ -504,26 +540,33 @@ GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, co
     for (;;) {
         const bool last = !(fabs(h) < fabs(u_stop - u));
         hu = last ? u_stop - u : h;
-        // log(u) at the six stages, by the series of log(1 + z): |z| is some percent
+        // log(u) at the six stages by the series of log(1 + z) (|z| is some percent): the six polynomials side by side
         const double z = hu * iu;
-        for (int st = 1; st < 7; ++st) {
-            const K zs = (K)(ts.c[st] * z);
-            K ls = K(1.0 / 7) - zs * K(1.0 / 8);
-            for (int q = 6; q >= 1; --q) ls = K(1.0 / q) - zs * ls;
-            K a[10];
-            for (int i = 0; i < 10; ++i) a[i] = (K)ts.a[st][0] * k[0][i];
-            for (int j = 1; j < st; ++j)
-                for (int i = 0; i < 10; ++i) a[i] += (K)ts.a[st][j] * k[j][i];
-            for (int i = 0; i < 10; ++i) w[i] = y[i] + hu * (double)a[i];
-            call_rhs(u + ts.c[st] * hu, (K)lu + zs * ls, w, s);
-            for (int i = 0; i < 10; ++i) k[st][i] = f[i];
-            kt[st] = (double)ft;
+        K zs[6], ls[6];
+        for (int st = 0; st < 6; ++st) {
+            zs[st] = (K)(ts.c[st + 1] * z);
+            ls[st] = K(1.0 / 7) - zs[st] * K(1.0 / 8);
         }
+        for (int q = 6; q >= 1; --q)
+            for (int st = 0; st < 6; ++st) ls[st] = K(1.0 / q) - zs[st] * ls[st];
+        for (int st = 1; st < 7; ++st) {
+            // the sum of a stage: one term of every component, then the next term (no chain within a component)
+            K a[10];
+            for (int i = 0; i < 10; ++i) a[i] = (K)ts.a[st][0] * k(0, i);
+            for (int j = 1; j < st; ++j)
+                for (int i = 0; i < 10; ++i) a[i] += (K)ts.a[st][j] * k(j, i);
+            for (int i = 0; i < 10; ++i) w[i] = y[i] + hu * (double)a[i];
+            call_rhs(u + ts.c[st] * hu, (K)lu + zs[st - 1] * ls[st - 1], w, s);
+            for (int i = 0; i < 10; ++i) k(st, i) = f[i];
+            kt[(long)st * stride] = (double)ft;
+        }
+        K e[10];
+        for (int i = 0; i < 10; ++i) e[i] = (K)ts.e[0] * k(0, i);
+        for (int j = 1; j < 7; ++j)
+            for (int i = 0; i < 10; ++i) e[i] += (K)ts.e[j] * k(j, i);
         K err = 0;
         for (int i = 0; i < 10; ++i) {
-            K e = (K)ts.e[0] * k[0][i];
-            for (int j = 1; j < 7; ++j) e += (K)ts.e[j] * k[j][i];
-            const K ae = e < 0 ? -e : e;
+            const K ae = e[i] < 0 ? -e[i] : e[i];
             err = err > ae ? err : ae;
         }
         const double norm = fabs(hu) * (double)err * inv_tol;
@@ -536,29 +579,37 @@ GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, co
                 r.status = slots.capacity >= MAX_CAPACITY ? FAILED : FULL;
                 break;
             }
-            // the node of this step: l and G in the chart of the step, and the time
+            // the node of this step: l and G in the chart of the step (in the precision K), and the time
             double* n = node_c + (long)r.count * NODE;
             node_u[r.count] = u;
             n[0] = 1.0 / hu;
             n[1] = s;
-            for (int q = 0; q < 5; ++q) {       // l_x, l_y, l_z, G (in the precision K), and the time
-                const int i = q < 3 ? q : 9;
-                double d[3];
-                for (int j = 0; j < 3; ++j) {
-                    if (q < 4) {
-                        K v = (K)ts.d[0][j] * k[0][i];
-                        for (int st = 1; st < 7; ++st) v += (K)ts.d[st][j] * k[st][i];
-                        d[j] = (double)v;
-                    } else {
-                        d[j] = 0.0;
-                        for (int st = 0; st < 7; ++st) d[j] += ts.d[st][j] * kt[st];
-                    }
+            {
+                K d[4][3], k0[4];
+                double dt[3];
+                const double kt0 = kt[0];
+                for (int q = 0; q < 4; ++q) {
+                    k0[q] = k(0, q < 3 ? q : 9);
+                    for (int j = 0; j < 3; ++j) d[q][j] = (K)ts.d[0][j] * k0[q];
                 }
-                double* o = q < 4 ? n + 2 + 5 * q : node_t + (long)r.count * NODE_T;
-                o[0] = q < 4 ? y[i] : t;
-                o[1] = q < 4 ? (single ? hu * (double)k[0][i] : hu * (0.9999999999999998 * (double)k[0][i]))
-                             : hu * (0.9999999999999998 * kt[0]);
-                for (int j = 0; j < 3; ++j) o[2 + j] = hu * d[j];
+                for (int j = 0; j < 3; ++j) dt[j] = ts.d[0][j] * kt0;
+                for (int st = 1; st < 7; ++st) {
+                    for (int q = 0; q < 4; ++q) {
+                        const K v = k(st, q < 3 ? q : 9);
+                        for (int j = 0; j < 3; ++j) d[q][j] += (K)ts.d[st][j] * v;
+                    }
+                    for (int j = 0; j < 3; ++j) dt[j] += ts.d[st][j] * kt[(long)st * stride];
+                }
+                for (int q = 0; q < 4; ++q) {
+                    double* o = n + 2 + 5 * q;
+                    o[0] = y[q < 3 ? q : 9];
+                    o[1] = single ? hu * (double)k0[q] : hu * (0.9999999999999998 * (double)k0[q]);
+                    for (int j = 0; j < 3; ++j) o[2 + j] = hu * (double)d[q][j];
+                }
+                double* o = node_t + (long)r.count * NODE_T;
+                o[0] = t;
+                o[1] = hu * (0.9999999999999998 * kt0);
+                for (int j = 0; j < 3; ++j) o[2 + j] = hu * dt[j];
             }
             // the time at the end of the step: the quartic of the node at 1, so that the nodes join
             const double* nt = node_t + (long)r.count * NODE_T;
@@ -575,7 +626,7 @@ GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, co
             // to the other chart when l is 30 degrees into the other hemisphere
             if (s * w[2] < -0.5) {
                 w[9] -= 2.0 * s * atan2(w[1], w[0]);
-                f[9] *= (K)(-(1.0 + s * w[2]) / (1.0 - s * w[2]));
+                f[9] *= -(1.0 + s * w[2]) / (1.0 - s * w[2]);
                 s = -s;
             }
             u += hu;
@@ -584,7 +635,7 @@ GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, co
             t = t_new;
             for (int i = 0; i < 10; ++i) {
                 y[i] = w[i];
-                k[0][i] = f[i];     // f holds stage 7, the derivative at the new state
+                k(0, i) = f[i];     // f holds stage 7, the derivative at the new state
             }
             kt[0] = (double)ft;
         }
@@ -600,10 +651,10 @@ GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, co
         // the count of LAL's time samples, so 6 steps are enough.
         double co[9][4];
         for (int i = 0; i < 9; ++i) {
-            co[i][0] = hu * (0.9999999999999998 * (double)k[0][i]);
+            co[i][0] = hu * (0.9999999999999998 * (double)k(0, i));
             for (int j = 1; j < 4; ++j) {
                 double v = 0.0;
-                for (int st = 0; st < 7; ++st) v += ts.d[st][j - 1] * (double)k[st][i];
+                for (int st = 0; st < 7; ++st) v += ts.d[st][j - 1] * (double)k(st, i);
                 co[i][j] = hu * v;
             }
         }
@@ -645,6 +696,13 @@ GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, co
         if (!(k0 >= 2.0 && -t_start <= k0 * dt)) r.status = NO_SOLVE;
     }
     return r;
+}
+
+// The solve with its words in the memory of the caller's thread
+template <class K = double>
+GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, const NodeSlots& slots) {
+    double lane[LANE_WORDS];
+    return solve_side<K>(row, side, tol, slots, lane, 1);
 }
 
 // --------------------------------------------------------------------------------------------- l and G at a frequency
