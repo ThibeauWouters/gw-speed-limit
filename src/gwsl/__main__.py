@@ -76,6 +76,8 @@ def main(argv=None):
     pp.add_argument("--n", type=int, default=100, help="the number of injections in the set (default 100)")
     pp.add_argument("--rung", choices=[k.removeprefix("rung") for k in RUNGS], default=TOP.removeprefix("rung"))
     pp.add_argument("--out", default="results", help="folder for the results (default ./results)")
+    pp.add_argument("--waveform", choices=WAVEFORMS, help="the waveform model of the injections and the analysis "
+                                                          "(default: that of the class of the event)")
     pp.add_argument("--only", nargs="+", type=int, help="analyse only these injections of the set (e.g. 0 1 2)")
     pp.add_argument("--score-only", action="store_true", help="only score the injections analysed so far")
     catalogue_parser = commands.add_parser("catalogue", help="a catalogue: run every event of a class, compare the "
@@ -267,16 +269,17 @@ def _estimate(args):
 
 def _pp(args):
     from . import pp
-    from .run import WAVEFORM, folder, get_event, hardware
+    from .run import folder, get_event, hardware, waveform_of
 
     log = lambda m: print(m, flush=True)
     event, _ = get_event(args.event)
+    waveform = args.waveform or waveform_of(event)
     rung = f"rung{args.rung}"
     if not args.score_only:
-        if not (Path(args.out) / event.name / WAVEFORM / "injections.json").exists():
-            log(f"set: {pp.make_set(event, args.n, args.out, log=log)}")
-        pp.run_set(event, args.out, rung, only=args.only, log=log)
-    root = folder(args.out, event.name, 1, WAVEFORM, rung, hardware()["label"]).parent
+        if not pp.set_path(args.out, event.name, waveform).exists():
+            log(f"set: {pp.make_set(event, args.n, args.out, log=log, waveform=waveform)}")
+        pp.run_set(event, args.out, rung, only=args.only, log=log, waveform=waveform)
+    root = folder(args.out, event.name, 1, waveform, rung, hardware()["label"]).parent
     result = pp.score(root)
     log(f"{result['n']} injections: combined p = {result['p_combined']:.3f} "
         f"({'passed' if result['passed'] else 'failed'}) -> {root / 'pp.json'}")
