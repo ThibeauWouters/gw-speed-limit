@@ -45,6 +45,7 @@ nav:
       - gwsl.waveforms: reference/waveforms.md
       - gwsl.likelihood: reference/likelihood.md
       - gwsl.prior: reference/prior.md
+      - gwsl.coordinates: reference/coordinates.md
       - gwsl.sampler: reference/sampler.md
       - gwsl.search: reference/search.md
       - gwsl.relbin: reference/relbin.md
