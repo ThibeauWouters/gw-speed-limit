@@ -470,8 +470,10 @@ def card(runs, folder, reference=None, rng=None, warnings=(), chosen=None):
     plt = use_style()
     tex = plt.rcParams["text.usetex"]
     keys = parameters(runs[0]["info"]["waveform"])
-    K = len(keys)
     samples = [load_samples(r, keys) for r in runs]
+    # a parameter that the prior fixes (the sky position of GW170817) is kept for the reconstruction but not shown
+    keys = [k for k in keys if any(np.ptp(x[k]) > 0 for x, _ in samples)]
+    K = len(keys)
     pooled, worst = compare(runs, samples, rng, keys)
     ref = _reference(reference, rng, keys) if reference else None
     to_ref = {k: jsd(pooled[k], ref["pooled"][k]) for k in keys} if ref else None
@@ -831,6 +833,25 @@ ladder, each run with several seeds and on several kinds of hardware, so that bo
 can be compared."""
 
 
+def _window_note(setups):
+    """A paragraph of the README on the power of the window in the PSD, where any run goes without it."""
+    applied = [_analysis(r["info"])["window_power"] for s in setups for r in s["runs"]]
+    if all(applied):
+        return ""
+    which = "The runs" if not any(applied) else f"{applied.count(False)} of the {len(applied)} runs"
+    return f"""
+## The power of the window
+
+The LVK analyses of GWTC-1 to GWTC-3 multiplied the PSD by the power of the Tukey window of the segment,
+$\\overline{{w^2}}$, and `gwsl` does the same for the events of those releases by default (`GWSL_WINDOW_POWER=lvk`),
+as do the runs of the catalogue ([speed-limits/catalogue](https://huggingface.co/datasets/speed-limits/catalogue)).
+{which} here do not (`analysis.window_power` in `result.json`; runs from before it was recorded had no factor), so
+their likelihood is that of a PSD larger by $1/\\overline{{w^2}}$. For GW150914, whose 4 s segment has
+$\\overline{{w^2}} = 0.875$, ln Z is about 261 without the factor and about 303 with it; for the 128 s segment of
+GW170817 ($\\overline{{w^2}} = 0.996$), ln L at the peak changes by about 2.
+"""
+
+
 def dataset_card(root, setups, repo_id=None, title="gw-speed-limit: the ladder", about=LADDER, notes="",
                  annotations=None):
     """Write the README of the whole folder, and ``runs.csv``. The ``title``, the paragraph ``about`` the runs and
@@ -912,7 +933,7 @@ from huggingface_hub import snapshot_download
 ```
 
 The cards are made from the runs by `gwsl cards`.
-""" + (f"\n{notes.strip()}\n" if notes else "")
+""" + _window_note(setups) + (f"\n{notes.strip()}\n" if notes else "")
     (root / "README.md").write_text(text)
 
 
@@ -1080,8 +1101,19 @@ def _prior(p):
 
 
 PER_RUN = ("seed", "log_x0")       # sampler settings of each run: its seed, and the start of its prior volume
+
+
+def _analysis(i):
+    """The analysis settings of a run, as the runs of a setup should share them. Records written before the
+    ``window_power`` of the PSD was recorded had no factor, and ``lvk_prior`` is a record of the LVK prior of the event
+    (which the data already pin down) rather than a setting, so neither makes the runs differ by being missing."""
+    a = {k: v for k, v in i["analysis"].items() if k != "lvk_prior"}
+    a["window_power"] = a.get("window_power", {}).get("applied", False)
+    return a
+
+
 CHECKS = {"data": lambda i: {k: v for k, v in i["data"].items() if k != "source"},
-          "analysis settings": lambda i: i["analysis"],
+          "analysis settings": _analysis,
           "sampler settings": lambda i: {k: v for k, v in i["settings"].items() if k not in PER_RUN}}
 
 
