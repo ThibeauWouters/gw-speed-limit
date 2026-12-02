@@ -38,15 +38,16 @@ def exact_likelihood(run, revision=None):
     arrays of the physical parameters (``gwsl.rungs.PRECESSING_PARAMETERS``) that returns a NumPy array."""
     from . import kernels
     from .calibration import event_calibration
-    from .data import REVISION, frequency_domain
+    from .data import REVISION, frequency_domain, waveform_f_min
     from .run import finite_detectors, get_event
 
     info = json.loads((Path(run) / "result.json").read_text())
     event, _ = get_event(info["event"], revision or info["data"].get("revision", REVISION))
     event, _ = finite_detectors(event)
     s = event.settings
-    exact = kernels.exact_precessing_likelihood(frequency_domain(event), event.detectors, s["trigger_time"],
-                                                s["f_ref"], event_calibration(event), info["waveform"])
+    fd = frequency_domain(event)
+    exact = kernels.exact_precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"],
+                                                event_calibration(event), info["waveform"], f_min=waveform_f_min(event, fd))
     if exact is None:
         raise RuntimeError("no exact likelihood for this run (kernel not built, or the calibration nodes differ)")
     return exact

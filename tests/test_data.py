@@ -63,3 +63,25 @@ def test_the_window_power_follows_the_release_and_makes_the_windowed_noise_white
     assert abs(w - 2) < 0.05
     plain = frequency_domain(event("GWTC-4.1")).psd["H1"]
     assert np.allclose(fd.psd["H1"] / plain, 1 - 5 / 8 * 0.2, rtol=1e-3)     # mean(w^2) of a Tukey window, alpha 0.2
+
+
+def test_the_config_gives_the_waveform_start_and_the_roll_off():
+    from gwsl.data import config_settings
+
+    settings = {"f_min": {"H1": 20.0, "L1": 20.0}, "tukey_roll_off": 0.4}
+    out = config_settings(settings, {"minimum-frequency": "{ H1:20,L1:20, waveform: 10.0  }", "tukey_roll_off": "1.0"})
+    assert out["waveform_f_min"] == 10.0 and out["tukey_roll_off"] == 1.0 and len(out["from_config"]) == 2
+    assert settings["tukey_roll_off"] == 0.4                                            # the input is not changed
+    out = config_settings(settings, {"minimum_frequency": "20", "tukey_roll_off": "0.4"})
+    assert "waveform_f_min" not in out and "from_config" not in out
+    assert config_settings(settings, None) == settings
+
+
+def test_the_waveform_starts_at_the_band_without_a_waveform_minimum_frequency():
+    from types import SimpleNamespace
+
+    from gwsl.data import waveform_f_min
+
+    fd = SimpleNamespace(f=np.array([20.0, 20.125]))
+    assert waveform_f_min(SimpleNamespace(settings={}), fd) == 20.0
+    assert waveform_f_min(SimpleNamespace(settings={"waveform_f_min": 13.33}), fd) == 13.33

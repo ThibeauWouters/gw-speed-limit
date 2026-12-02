@@ -35,7 +35,7 @@ import numpy as np
 
 from .calibration import event_calibration
 from .coordinates import SamplingCoordinates, linear_free_shift, network_weights
-from .data import frequency_domain
+from .data import frequency_domain, waveform_f_min
 from .de import de_nested_sampling
 from .detectors import detector, response, sidereal_time
 from .latent import latent_nested_sampling
@@ -377,24 +377,25 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
                                                        calibration=calibration)
     time_compile = aligned_result.time_compile
     fd = frequency_domain(event)
+    f_min = waveform_f_min(event, fd)          # where the waveform starts (the PN integration of the SpinTaylor angles)
     extra_relbin = {}
     static = None
     if waveform != "IMRPhenomXPHM":           # the static settings of the SpinTaylor angles, as in gwsl.run
         total_mass = sum(component_masses(prior.bounds.M_c[0], 1.0))
         eta = prior.bounds.q_min / (1 + prior.bounds.q_min) ** 2
-        static = spintaylor_settings(float(fd.f[0]), s["f_ref"], fd.df, float(fd.f[-1]), 0.99 * total_mass, 0.99 * eta)
+        static = spintaylor_settings(f_min, s["f_ref"], fd.df, float(fd.f[-1]), 0.99 * total_mass, 0.99 * eta)
     compiled_exact = None
     if calibration:
         prior_calibration = event_calibration(event)
         extra_relbin = {"calibration": prior_calibration}
         if compiled:        # the exact likelihood of the refits on the CPU in double precision (exact.h)
             compiled_exact = kernels.exact_precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"],
-                                                                 prior_calibration, waveform)
+                                                                 prior_calibration, waveform, f_min=f_min)
     if compiled_exact is not None:
         exact = lambda p: compiled_exact({k: np.asarray(v) for k, v in p.items()})
     elif calibration:
         log_likelihood = precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], waveform, static,
-                                               calibration=prior_calibration)
+                                               calibration=prior_calibration, f_min=f_min)
         exact = jax.jit(lambda p: jax.lax.map(log_likelihood, p, batch_size=CALIBRATION_BATCH))
     else:
         exact = jax.jit(jax.vmap(log_likelihood))
@@ -402,7 +403,7 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
         angles = "IMRPhenomXPHM" if waveform == "IMRPhenomXPHM" else "IMRPhenomXPHM_SpinTaylor"
         binned = lambda fiducial: kernels.precessing_binned_likelihood(fd, event.detectors, s["trigger_time"],
                                                                        s["f_ref"], fiducial, waveform=angles,
-                                                                       **w["relbin"], **extra_relbin)
+                                                                       f_min=f_min, **w["relbin"], **extra_relbin)
     else:
         binned = lambda fiducial: precessing_binned_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"],
                                                                fiducial, single=single, **w["relbin"], **extra_relbin)

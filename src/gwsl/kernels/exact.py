@@ -80,7 +80,7 @@ EXACT_PRUNE = 50.0      # the calibration term of the exact likelihood at the ph
 
 
 def exact_precessing_likelihood(fd, detectors, trigger_time, f_ref, calibration, waveform="IMRPhenomXPHM",
-                                prune=EXACT_PRUNE):
+                                prune=EXACT_PRUNE, f_min=None):
     """The likelihood of ``gwsl.likelihood.precessing_likelihood`` with the calibration marginal (the same arguments)
     on the CPU in double precision (``exact.h``), for the refits of the fiducial: the waveform at every frequency of
     the data, with the SpinTaylor angles for ``IMRPhenomXPHM-SpinTaylor`` (or ``IMRPhenomXPHM_SpinTaylor``), the
@@ -92,7 +92,7 @@ def exact_precessing_likelihood(fd, detectors, trigger_time, f_ref, calibration,
     from ..likelihood import N_PHASE
     if not available("cpu") or any(len(calibration[d]["f"]) != EXACT_NODES for d in detectors):
         return None
-    f_lo, f_top = float(fd.f[0]), float(fd.f[-1])
+    f_lo, f_top = float(fd.f[0] if f_min is None else f_min), float(fd.f[-1])     # f_min: where the waveform starts
     fd = calibrated(fd, calibration)
     f = np.ascontiguousarray(fd.f, float)
     weight = np.stack([4 * fd.df / np.asarray(fd.psd[d], float) for d in detectors])

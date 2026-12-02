@@ -22,7 +22,7 @@ import jax.extend
 import numpy as np
 
 from . import __version__
-from .data import DATASET, REVISION, Event, event_folder, frequency_domain, read_event, window_power
+from .data import DATASET, REVISION, Event, event_folder, frequency_domain, read_event, waveform_f_min, window_power
 from .detectors import sidereal_time
 from .likelihood import phase_marginalised_likelihood
 from .prior import PUBLISHED, PrecessingPrior, Prior, TidalPrior, component_masses, lvk_bounds, lvk_prior
@@ -122,8 +122,9 @@ def _precessing(event, waveform):
         return precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"]), prior
     total_mass = sum(component_masses(bounds.M_c[0], 1.0))                  # the smallest total mass of the prior
     eta = bounds.q_min / (1 + bounds.q_min) ** 2
-    static = settings(float(fd.f[0]), s["f_ref"], fd.df, float(fd.f[-1]), 0.99 * total_mass, 0.99 * eta)
-    return precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], waveform, static), prior
+    f_min = waveform_f_min(event, fd)
+    static = settings(f_min, s["f_ref"], fd.df, float(fd.f[-1]), 0.99 * total_mass, 0.99 * eta)
+    return precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], waveform, static, f_min=f_min), prior
 
 
 def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None, **settings):
