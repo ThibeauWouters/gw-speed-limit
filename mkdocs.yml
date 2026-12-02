@@ -47,6 +47,7 @@ nav:
   - Injections and the P-P test: injections.md
   - IMRPhenomXPHM: xphm.md
   - IMRPhenomXPHM-SpinTaylor: xphm_st.md
+  - The catalogue: catalogue.md
   - The results: results.md
   - Reference:
       - gwsl.data: reference/data.md
@@ -68,4 +69,5 @@ nav:
       - gwsl.xphm: reference/xphm.md
       - gwsl.xphm_st: reference/xphm_st.md
       - gwsl.run: reference/run.md
+      - gwsl.workflow and gwsl.compare: reference/workflow.md
       - gwsl.cards: reference/cards.md
