@@ -38,6 +38,7 @@ nav:
   - "Rung 4: sampling coordinates": rung4.md
   - "Rung 5: differential evolution": rung5.md
   - "Rung 6: the sampler in single precision": rung6.md
+  - "Rung 7: the calibration uncertainty": rung7.md
   - Injections and the P-P test: injections.md
   - IMRPhenomXPHM: xphm.md
   - IMRPhenomXPHM-SpinTaylor: xphm_st.md

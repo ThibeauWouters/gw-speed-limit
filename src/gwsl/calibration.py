@@ -22,6 +22,7 @@ Rather than sampling the 20 values of each detector, we marginalise over them an
    with g and F the gradient and minus the Hessian of ln L at eps = 0, and Sigma the prior covariance.
 """
 import re
+from dataclasses import replace
 
 import jax.numpy as jnp
 import numpy as np
@@ -65,6 +66,60 @@ def calibration_prior(priors, detectors):
     return out
 
 
+# Events whose LVK priors on the calibration are not in the dataset: the prior is built from the released envelope as
+# the analysis built it (the number of nodes, and whether the envelope is a correction of the data or of the template,
+# as in LALInference for GWTC-1).
+ENVELOPE = {"GW170817": {"n": 10, "correction": "template"}}
+
+
+def envelope_prior(envelope, f_lo, f_hi, n=10, correction="data"):
+    """The prior on the calibration of one detector from its uncertainty envelope, as bilby builds it
+    (``CalibrationPriorDict.from_envelope_file``): n nodes equally spaced in log f from f_lo to f_hi, with Gaussian
+    priors whose means and standard deviations are the median and the half-width of the envelope, interpolated to the
+    nodes.
+
+    Args:
+        envelope: rows of the frequency and the median, lower and upper amplitude and phase.
+        f_lo, f_hi: the range of the nodes [Hz].
+        n: the number of nodes.
+        correction: "data" if the envelope is that of a correction of the data (the amplitude is inverted and the phase
+            negated), "template" if it is that of the template.
+    """
+    from scipy.interpolate import InterpolatedUnivariateSpline
+
+    e = np.asarray(envelope, float).T
+    if correction == "data":
+        mu_a, mu_phi = 1 / e[1] - 1, -e[2]
+        sigma_a, sigma_phi = np.abs(1 / e[3] - 1 / e[5]) / 2, np.abs(e[6] - e[4]) / 2
+    elif correction == "template":
+        mu_a, mu_phi = e[1] - 1, e[2]
+        sigma_a, sigma_phi = np.abs(e[5] - e[3]) / 2, np.abs(e[6] - e[4]) / 2
+    else:
+        raise ValueError(f"unknown correction {correction}")
+    nodes = np.exp(np.linspace(np.log(f_lo), np.log(f_hi), n))
+
+    def at_nodes(y):
+        return InterpolatedUnivariateSpline(np.log(e[0]), y)(np.log(nodes))
+
+    floor = 1e-3          # some envelopes begin with a row of zero width, which would fix the value at that node
+    return {"f": nodes, "mu_A": at_nodes(mu_a), "sigma_A": np.maximum(np.abs(at_nodes(sigma_a)), floor),
+            "mu_phi": at_nodes(mu_phi), "sigma_phi": np.maximum(np.abs(at_nodes(sigma_phi)), floor)}
+
+
+def event_calibration(event):
+    """The prior on the calibration of each detector of an event: the LVK priors where the dataset holds them, and
+    otherwise the prior built from the released envelopes as in ``ENVELOPE``, with nodes over the analysis band of
+    each detector."""
+    if any(k.startswith("recalib_") for k in event.priors):
+        return calibration_prior(event.priors, event.detectors)
+    name = event.info.get("gwosc_name", event.name)
+    if name not in ENVELOPE or not set(event.detectors) <= set(event.calibration):
+        raise NotImplementedError(f"no calibration prior for {event.name}")
+    s = event.settings
+    return {det: envelope_prior(event.calibration[det], s["f_min"][det], s["f_max"][det], **ENVELOPE[name])
+            for det in event.detectors}
+
+
 def _node_matrix(n):
     """The matrix that gives the second derivatives of the spline at the nodes from its values (LIGO-T2300140)."""
     t1 = np.zeros((n, n))
@@ -102,6 +157,22 @@ def factor(basis, x_A, x_phi):
     """K(f) for the values x_A and x_phi at the nodes."""
     d_A, d_phi = basis @ x_A, basis @ x_phi
     return (1 + d_A) * (2 + 1j * d_phi) / (2 - 1j * d_phi)
+
+
+def calibrated(fd, prior):
+    """The data calibrated with the mean of the prior: in each detector, the data divided by K at the mean, and the
+    PSD divided by |K|^2 there, so that a waveform h in these data is the waveform h K in the original data."""
+    data, psd = dict(fd.data), dict(fd.psd)
+    for det, p in prior.items():
+        k = factor(spline_basis(fd.f, p["f"]), p["mu_A"], p["mu_phi"])
+        data[det], psd[det] = fd.data[det] / k, fd.psd[det] / np.abs(k) ** 2
+    return replace(fd, data=data, psd=psd)
+
+
+def variances(prior, detectors):
+    """The prior variances of the values at the nodes, for each detector those of the amplitude and then of the
+    phase, concatenated in the order of ``detectors`` (as ``marginal`` takes them)."""
+    return np.concatenate([np.concatenate([prior[d]["sigma_A"] ** 2, prior[d]["sigma_phi"] ** 2]) for d in detectors])
 
 
 def _cho_solve(chol, b):
