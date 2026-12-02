@@ -59,14 +59,20 @@ def main(argv=None):
     catalogue.add_argument("--seed", type=int, default=1, help="the random seed of every run (default 1)")
     catalogue.add_argument("--mc-prior", choices=["search", "lvk"], default="search",
                            help="the chirp-mass prior: from the search (default) or the LVK range")
+    catalogue.add_argument("--n-live", type=int, help="live points of the last stage (default: that of the rung)")
+    catalogue.add_argument("--n-delete", type=int, help="points replaced per iteration in the last stage (default: "
+                           "that of the rung)")
+    catalogue.add_argument("--epsilon", type=float, help="the phase tolerance of the bins of a precessing waveform "
+                           "(default: that of the rung, see gwsl.rungs.PRECESSING)")
     catalogue.add_argument("--out", default="results", help="folder for the results (default ./results)")
     catalogue.add_argument("--revision", default=REVISION, help=f"revision of the dataset (default {REVISION})")
     args = parser.parse_args(argv)
     if args.command == "catalogue":
         from .catalogue import run_catalogue
 
+        settings = {k: getattr(args, k) for k in ("n_live", "n_delete", "epsilon") if getattr(args, k) is not None}
         record = run_catalogue(args.out, args.kind, args.waveform, f"rung{args.rung}", args.seed, args.events,
-                               args.revision, log=lambda m: print(m, flush=True), mc_prior=args.mc_prior)
+                               args.revision, log=lambda m: print(m, flush=True), mc_prior=args.mc_prior, **settings)
         p = record["processes"][-1]
         print(f"{len(p['events'])} events in this process: start-up {p['time_startup']:.1f} s, "
               f"{p['time_process']:.1f} s in total -> {Path(args.out) / 'catalogue.json'}", flush=True)

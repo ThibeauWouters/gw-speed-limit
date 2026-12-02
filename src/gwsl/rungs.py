@@ -321,7 +321,7 @@ def from_aligned(p):
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
                      single=False, coordinates=False, de=False, single_loop=False, calibration=False, compiled=False,
-                     mc_prior="lvk", **settings):
+                     mc_prior="lvk", epsilon=None, **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
     along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
@@ -338,13 +338,17 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     precision. With ``compiled`` (and the others), as in the twelfth rung: the aligned-spin analysis is that of the
     twelfth rung of IMRPhenomD, and the stages of the precessing waveform sample the compiled density
     (``gwsl.kernels.precessing_binned_likelihood``) with the compiled sampler of ``gwsl.latent`` (the settings of
-    ``LATENT`` and ``ADAPT``, and those of ``LATENT_PILOT`` in the stages before the last).
+    ``LATENT`` and ``ADAPT``, and those of ``LATENT_PILOT`` in the stages before the last). ``epsilon``, if given,
+    is the phase tolerance of the bins of the precessing stages in place of that of ``PRECESSING``, and the settings
+    of the sampler in ``settings`` apply to the last stage (the pilot stages keep theirs).
     """
     from .relbin import precessing_binned_likelihood
     from .run import setup
     from .xphm_st import settings as spintaylor_settings
 
     w = PRECESSING[waveform]
+    if epsilon is not None:
+        w = {**w, "relbin": {**w["relbin"], "epsilon": epsilon}}
     s = event.settings
     _, aligned, aligned_likelihood, aligned_prior = setup(event, waveform=w["aligned"]["waveform"])
     if compiled:
@@ -445,7 +449,8 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
             log(f"stage {stage}: {result.n_iterations} iterations in {result.time_sampling:.1f} s, "
                 f"ln Z {result.log_evidence:.2f}")
 
-    result.settings = {**result.settings, "seed": seed, "n_stages": w["n_stages"], "n_refit": n_refit}
+    result.settings = {**result.settings, "seed": seed, "n_stages": w["n_stages"], "n_refit": n_refit,
+                       "relbin": dict(w["relbin"])}
     result.time_compile = time_compile
     time_stages = sum(st["time_sampling"] for st in stages)
     result.time_sampling = time_stages
@@ -586,18 +591,21 @@ def rung11(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=prin
 
 
 def rung12(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT_TOP, mc_prior="lvk",
-           **settings):
+           epsilon=None, **settings):
     """The twelfth rung: the ninth rung with the whole loop of each stage compiled for the device (``gwsl.kernels``):
     the density (the chart, the prior and the likelihood) and the sampler, one call of the kernel a stage. For
     IMRPhenomXPHM (with the angles of the multiple-scale analysis or of the SpinTaylor equations), the aligned-spin
     analysis is this rung of IMRPhenomD, and the stages of the precessing waveform run the compiled sampler of
-    ``gwsl.latent`` with the adaptive blocks of the eleventh rung (see ``precessing_rung2``)."""
+    ``gwsl.latent`` with the adaptive blocks of the eleventh rung (see ``precessing_rung2``, which also takes
+    ``epsilon``, the phase tolerance of its bins)."""
     from . import kernels
 
     if waveform in PRECESSING:
         return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, single=True,
                                 coordinates=True, de=True, single_loop=True, calibration=True, compiled=True,
-                                mc_prior=mc_prior, **settings)
+                                mc_prior=mc_prior, epsilon=epsilon, **settings)
+    if epsilon is not None:
+        raise NotImplementedError("epsilon is only an option of the precessing waveforms")
     if waveform not in kernels.WAVEFORMS:
         raise NotImplementedError(f"the twelfth rung is not built for {waveform} yet")
     result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit,
