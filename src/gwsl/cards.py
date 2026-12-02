@@ -838,7 +838,7 @@ def _window_note(setups):
     applied = [_analysis(r["info"])["window_power"] for s in setups for r in s["runs"]]
     if all(applied):
         return ""
-    which = "None of the runs" if not any(applied) else f"{_count(applied.count(False), 'run')} of {len(applied)}"
+    which = "The runs" if not any(applied) else f"{applied.count(False)} of the {len(applied)} runs"
     return f"""
 ## The power of the window
 
