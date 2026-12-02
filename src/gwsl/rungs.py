@@ -136,7 +136,7 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
 
 def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings, refit_last=False,
              relbin=binned_likelihood, coordinates=False, de=False, single_loop=False, calibration=False,
-             single_search=False, pilot=None, latent=False):
+             single_search=False, pilot=None, latent=False, compiled_refit=False):
     """The second rung of an aligned-spin waveform; with ``refit_last``, the fiducial is also refitted after the last
     stage, and the best point of that refit (all of its physical parameters) is returned too. ``relbin`` builds the
     binned likelihood (``gwsl.relbin.binned_likelihood`` or its single-precision form). With ``coordinates``, each stage
@@ -146,7 +146,8 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     marginalised over the calibration uncertainty of the detectors (``gwsl.calibration``). With ``single_search``, the
     search is in single precision, and ``pilot`` (settings of the sampler) replaces the settings of every stage but the
     last, whose samples only pick the next fiducial. With ``latent`` (and ``de``), the stages use the sampler of
-    ``gwsl.latent`` with the settings of ``LATENT``."""
+    ``gwsl.latent`` with the settings of ``LATENT``. With ``compiled_refit`` (and ``calibration``), the exact
+    likelihood of the refits is the compiled kernel on the CPU (``gwsl.kernels.exact_likelihood``) where it is built."""
     w = SETTINGS[waveform]
     defaults = LATENT[waveform] if latent else (DE[waveform] if de else w["sampler"])
     n_stages, settings = w["n_stages"], {**defaults, **settings}
@@ -164,7 +165,14 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
         log_likelihood = calibrated_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], prior_calibration,
                                                waveform)
         extra_relbin = {"calibration": prior_calibration}
-    if w["refit"] is None:
+    compiled = None
+    if compiled_refit and calibration:
+        from .kernels import exact_likelihood
+
+        compiled = exact_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], prior_calibration, waveform)
+    if compiled is not None:
+        exact = lambda p: compiled({k: np.asarray(v) for k, v in p.items()})
+    elif w["refit"] is None:
         exact = jax.jit(jax.vmap(log_likelihood))
     else:
         exact = jax.jit(lambda p: jax.lax.map(log_likelihood, p, batch_size=w["refit"]))
@@ -243,7 +251,14 @@ def _sample(likelihood, prior, seed, log, settings, de, single_loop=False, doubl
         return nested_sampling(likelihood, prior, seed=seed, log=log, **settings)
     settings = dict(settings)
     box = prior.box(settings.pop("d_hat_max"))
-    sampler = latent_nested_sampling if settings.pop("sampler", None) == "latent" else de_nested_sampling
+    kind = settings.pop("sampler", None)
+    if kind == "compiled":
+        from .kernels import de_nested_sampling as compiled
+        return compiled(likelihood, prior, box, seed=seed, **settings)
+    if kind == "compiled latent":
+        from .kernels import latent_nested_sampling as compiled
+        return compiled(likelihood, prior, box, seed=seed, **settings)
+    sampler = latent_nested_sampling if kind == "latent" else de_nested_sampling
     return sampler(likelihood, prior, box, seed=seed, log=None, dtype=jnp.float32 if single_loop else jnp.float64,
                    double_density=double_density, **settings)
 
@@ -484,6 +499,21 @@ def rung11(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=prin
     return rung10(event, log_likelihood, prior, waveform, seed, log, n_refit, **{"adapt": ADAPT, **settings})
 
 
+def rung12(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT_TOP, **settings):
+    """The twelfth rung: the ninth rung with the whole loop of each stage compiled for the device (``gwsl.kernels``):
+    the density (the chart, the prior and the likelihood) and the sampler, one call of the kernel a stage."""
+    from . import kernels
+
+    if waveform not in kernels.WAVEFORMS:
+        raise NotImplementedError(f"the twelfth rung is not built for {waveform} yet")
+    result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit,
+                                {"sampler": "compiled", **settings}, relbin=kernels.binned_likelihood, coordinates=True,
+                                de=True, single_loop=True, calibration=True, single_search=True, pilot=PILOT,
+                                compiled_refit=True)
+    return result, extra
+
+
 RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4, "rung5": rung5, "rung6": rung6,
-         "rung7": rung7, "rung8": rung8, "rung9": rung9, "rung10": rung10, "rung11": rung11}
+         "rung7": rung7, "rung8": rung8, "rung9": rung9, "rung10": rung10, "rung11": rung11,
+         "rung12": rung12}
 TOP = "rung7"

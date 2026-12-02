@@ -34,6 +34,9 @@ inline Tables tables(const Floats& edges, const Floats& widths, const Floats& bi
     t.inv_scale = inv_scale;
     t.shift_max = shift_max;
     t.calibration_shift_max = calibration_shift_max;
+    t.n_active = t.n_edges;           // until finish_tables (on the host) or the device's own preparation
+    t.powers = nullptr;
+    t.log_variance_sum = 0.0f;
     return t;
 }
 
