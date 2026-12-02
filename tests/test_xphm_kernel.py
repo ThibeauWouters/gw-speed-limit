@@ -19,10 +19,12 @@ in 1e9 apart, while the kernel's change smoothly.
 With the SpinTaylor angles (``gwsl.xphm_st.mode_pieces``, with LAL's grid of gamma) the two integrate the same
 equations in different ways (spintaylor.h), and agree to the error of those integrations, a part in 1e6 typically.
 LAL keeps its time samples up to the end of the step of its integrator in which the energy test fails, past the root
-of the test; the kernel finds that last sample with LAL's own integration of the end of the inspiral, as ripple does
-(with the last sample before the root instead, the end of the inspiral angles of a few per cent of the sources was 5
-to 20% lower in frequency, with errors of up to 2e-2 here and 5e-2 for the heavy sources). One of LAL's rules, which
-ripple follows, is not the kernel's, and makes the larger differences:
+of the test; with its high-precision option (lal_end) the kernel finds that last sample with LAL's own integration of
+the end of the inspiral, as ripple does, and the comparisons with ripple and LAL take that option. By default the
+kernel keeps the last sample before the root, as the reference code does: the end of the inspiral angles of a few per
+cent of the sources is then 5 to 20% lower in frequency, with errors of up to 2e-2 here and 5e-2 for the heavy sources
+(test_the_default_end_of_the_inspiral_angles_is_the_root). One of LAL's rules, which ripple follows, is not the
+kernel's, and makes the larger differences:
 
 - LAL integrates gamma on a grid of frequencies through a spline of alpha between its samples, and the kernel
   integrates it with the equations. For a few sources the two then differ by a constant of some 5e-4 rad in the twist
@@ -190,12 +192,14 @@ def test_the_twist_in_single_precision_is_within_its_rounding(kernel, points):
 F_MIN, DELTA_F, F_MAX, TOL = 20.0, 0.25, 1024.0, 1e-6
 
 
-def kernel_st_pieces(lib, p, tol=TOL, frequencies=FREQUENCIES, data=(F_MIN, DELTA_F, F_MAX)):
+def kernel_st_pieces(lib, p, tol=TOL, frequencies=FREQUENCIES, data=(F_MIN, DELTA_F, F_MAX), lal_end=True):
     """h, t_plus, t_cross of the kernel with the SpinTaylor angles, each (n, 5, n_f), the route of each source (0:
-    SpinTaylor, 1: MSA, -1: no waveform), and the frequencies of the first of LAL's last samples and of the start of
-    the MRD angles (n, 2) [Hz]. data: f_min, delta_f and f_top of the data."""
+    SpinTaylor, 1: MSA, -1: no waveform), and the frequencies of the first of the last samples and of the start of the
+    MRD angles (n, 2) [Hz]. data: f_min, delta_f and f_top of the data; lal_end: LAL's end of the inspiral angles (the
+    high-precision option), as ripple has it, or the last sample before the root of the energy test (the default of
+    the kernel)."""
     p, f = np.ascontiguousarray(p, float), np.ascontiguousarray(frequencies, float)
-    settings = np.array([*data, tol])
+    settings = np.array([*data, tol, float(lal_end)])
     out, route, ends = np.zeros((len(p), 3, 5, len(f), 2)), np.zeros(len(p), np.int32), np.zeros((len(p), 2))
     lib.xphm_st_pieces_batch(ctypes.c_int(len(p)), p.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(len(f)),
                              f.ctypes.data_as(ctypes.c_void_p), settings.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(0),
@@ -248,30 +252,51 @@ def test_the_spintaylor_pieces_are_those_of_the_jax_waveform(kernel):
     assert np.all(e["h"][[0, 1, 3, 4]] < 1e-10) and e["h"][2] < 1e-8
 
 
-def test_the_end_of_the_inspiral_angles_is_that_of_lal(kernel):
-    """Heavy sources (GW231123-like, f_ref = 10 Hz) where LAL's last time sample lies past the root of its energy test,
-    within the last step of its integrator, and sources where it does not: the polarisations are LAL's to 1e-4 of their
-    largest value (with the last sample before the root they differed by 3 to 6% at the first kind)."""
+def lal_end_errors(kernel, lal_end):
+    """The largest error of the polarisations of the kernel against LAL's at the points of xphm_st_lal_ends.json,
+    relative to their largest value, and whether LAL's last time sample lies past the root of its energy test."""
     lal = json.loads((Path(__file__).parent / "data" / "xphm_st_lal_ends.json").read_text())
     p = np.array([[w["m1"], w["m2"], *w["chi_1"], *w["chi_2"], 1.0, w["iota"], 0.0, lal["f_ref"]] for w in lal["points"]])
-    (h, t_plus, t_cross), route, _ = kernel_st_pieces(kernel, p, frequencies=lal["f"],
-                                                      data=(lal["f_min"], lal["delta_f"], lal["f_top"]))
+    data = (lal["f_min"], lal["delta_f"], lal["f_top"])
+    (h, t_plus, t_cross), route, _ = kernel_st_pieces(kernel, p, frequencies=lal["f"], data=data, lal_end=lal_end)
     assert (route == 0).all()
-    print()
+    errs = []
     for i, w in enumerate(lal["points"]):
         err = 0.0
         for ours, theirs in ((np.sum(h[i] * t_plus[i], 0), w["h_plus"]), (np.sum(h[i] * t_cross[i], 0), w["h_cross"])):
             theirs = np.array([complex(*z) for z in theirs])
             err = max(err, np.max(np.abs(ours - theirs)) / np.max(np.abs(theirs)))
-        print(f"  {'past the root' if w['end'] else 'before the root'}: M = {w['m1'] + w['m2']:.0f}, error {err:.1e}")
-        assert err < 1e-4
+        errs.append(err)
+    return np.array(errs), np.array([bool(w["end"]) for w in lal["points"]])
+
+
+def test_the_end_of_the_inspiral_angles_is_that_of_lal(kernel):
+    """Heavy sources (GW231123-like, f_ref = 10 Hz) where LAL's last time sample lies past the root of its energy test,
+    within the last step of its integrator, and sources where it does not: with the high-precision option the
+    polarisations are LAL's to 1e-4 of their largest value."""
+    err, past = lal_end_errors(kernel, True)
+    print()
+    for e, x in zip(err, past, strict=True):
+        print(f"  {'past the root' if x else 'before the root'}: error {e:.1e}")
+    assert np.all(err < 1e-4)
+
+
+def test_the_default_end_of_the_inspiral_angles_is_the_root(kernel):
+    """By default the end of the inspiral angles is the last time sample before the root of LAL's energy test: the
+    same points agree with LAL to 1e-4 where LAL's last sample is that one, and differ by some 7 to 10% where it lies
+    past the root."""
+    err, past = lal_end_errors(kernel, False)
+    print(f"\n  before the root: largest error {err[~past].max():.1e}; past it: {err[past].min():.1e} to "
+          f"{err[past].max():.1e}")
+    assert past.any() and (~past).any()
+    assert np.all(err[~past] < 1e-4) and np.all(err[past] > 1e-2)
 
 
 def kernel_st_last(lib, p, gate, data=(F_MIN, DELTA_F, F_MAX)):
     """LAL's last time sample of each source with the SpinTaylor angles (NaN without them), and whether the gate of
     spintaylor_end asked for LAL's integration of the end of the inspiral."""
     p = np.ascontiguousarray(p, float)
-    settings = np.array([*data, TOL])
+    settings = np.array([*data, TOL, 1.0])
     last, gated = np.zeros(len(p)), np.zeros(len(p), np.int32)
     lib.xphm_st_last_batch(ctypes.c_int(len(p)), p.ctypes.data_as(ctypes.c_void_p),
                            settings.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(int(gate)),

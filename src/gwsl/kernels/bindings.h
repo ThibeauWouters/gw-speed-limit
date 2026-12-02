@@ -83,8 +83,9 @@ inline ffi::Error check(const Tables& t, const Floats& params) {
 inline PrecessingTables precessing_tables(const Words& doubles, const Floats& floats, const Floats& qnm_ringdown,
                                           const Floats& qnm_damping, int32_t n_detectors, int32_t n_edges,
                                           int32_t n_nodes, int32_t n_phase, int32_t waveform, double f_ref, double gmst,
-                                          double f_min, double delta_f, double f_top, double tol, float df, float prune,
-                                          float calibration_shift_max, float shift_max) {
+                                          double f_min, double delta_f, double f_top, double tol,
+                                          int32_t spintaylor_end, float df, float prune, float calibration_shift_max,
+                                          float shift_max) {
     PrecessingTables t;
     t.n_detectors = n_detectors;
     t.n_edges = n_edges;
@@ -122,7 +123,7 @@ inline PrecessingTables precessing_tables(const Words& doubles, const Floats& fl
     t.weights32 = nullptr;
     t.prune = prune;
     t.calibration_shift_max = calibration_shift_max;
-    t.spintaylor = {f_min, delta_f, f_top, tol};
+    t.spintaylor = {f_min, delta_f, f_top, tol, spintaylor_end == 1};
     return t;
 }
 
@@ -172,6 +173,7 @@ inline void precessing_phasors(int n_phase, float* out) {
         .Attr<double>("delta_f")                                                                                     \
         .Attr<double>("f_top")                                                                                       \
         .Attr<double>("tol")                                                                                         \
+        .Attr<int32_t>("spintaylor_end")                                                                             \
         .Attr<float>("df")                                                                                           \
         .Attr<float>("prune")                                                                                        \
         .Attr<float>("calibration_shift_max")                                                                        \

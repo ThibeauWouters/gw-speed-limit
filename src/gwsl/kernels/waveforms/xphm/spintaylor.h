@@ -29,9 +29,11 @@
 // integrates in time with LAL's Runge-Kutta-Fehlberg 4(5), samples the solution on LAL's time grid and integrates gamma
 // on a grid of frequencies. Two of LAL's rules depend on the steps of LAL's own integrator:
 //   - LAL keeps its time samples up to the end of the step in which its energy test fails, past the root of the test.
-//     Its last sample, which sets the end of the inspiral angles, is found with LAL's own integration of the last part
-//     of the inspiral (spintaylor_end): from the root alone, LAL's end would be some 5 to 20% higher in frequency for a
-//     few per cent of the sources;
+//     By default we keep those before the root, as the reference code does. Where LAL has one more sample, its end of
+//     the inspiral angles is some 5 to 20% higher in frequency (a few per cent of the sources, errors of up to 2e-2
+//     for GW150914-like ones and 3 to 6% for the heaviest). With lal_end (the high-precision option), LAL's last
+//     sample is found with LAL's own integration of the last part of the inspiral (spintaylor_end), at some ten times
+//     the cost of the heaviest sources;
 //   - LAL takes the MSA angles where its backward integration has no time sample (besides the first two, which it
 //     drops) between its start of the angles and its end, and keeps a sample past that end when its last step reaches
 //     it; we test this on the times of our nodes, which differs for 1 to 2% of the heavy sources, at the boundary.
@@ -334,9 +336,9 @@ GWSL_HD double angles_start(double eta, double chi1z, double chi2z, double m_sec
 
 // The row of a source. m1 >= m2 [solar masses]; chi1, chi2: the spins in the L frame at f_ref; f_min, delta_f: the
 // lowest frequency and the frequency step of the data, which set LAL's start of the angles and its grid of gamma; f_top:
-// the largest frequency of the data [Hz].
+// the largest frequency of the data [Hz]; lal_end: LAL's last time sample from its own integration (spintaylor_end).
 GWSL_HD void spintaylor_row(double m1, double m2, const double* chi1, const double* chi2, double phi_ref,
-                            double inclination, double f_ref, double f_min, double delta_f, double f_top,
+                            double inclination, double f_ref, double f_min, double delta_f, double f_top, bool lal_end,
                             SpinTaylorRow* row) {
     *row = SpinTaylorRow{};
     const double total = m1 + m2, a = m1 / total, b = m2 / total, eta = a * b, a2 = a * a, b2 = b * b;
@@ -394,10 +396,10 @@ GWSL_HD void spintaylor_row(double m1, double m2, const double* chi1, const doub
     row->dmf = delta_f * MTSUN * total;
     // LAL's rule on its first time sample (solve_side) can fail only when LAL passes the 0.5 Hz below its start of the
     // angles in less than 2 of its sample intervals. The time here is the leading order, t / M = 5 u^8 / (256 eta);
-    // 8 intervals leave a factor 4 for the higher orders. The place where LAL restarts its integration for the end of
-    // the inspiral (spintaylor_end) depends on the samples of its backward integration only when that has fewer than 11;
-    // 44 intervals from f_ref leave the same factor. Where neither can happen, side 0 ends at the start of the angles
-    // (nothing reads the nodes below it), or 2% below f_ref when f_ref is there, so that the side has a length.
+    // 8 intervals leave a factor 4 for the higher orders. With lal_end, the place where LAL restarts its integration for
+    // the end of the inspiral (spintaylor_end) depends on the samples of its backward integration only when that has
+    // fewer than 11; 44 intervals from f_ref leave the same factor. Where neither can happen, side 0 ends at the start of
+    // the angles (nothing reads the nodes below it), or 2% below f_ref when f_ref is there, so that the side has a length.
     {
         const double x_stop = 1.0 / (PI * m_sec * (f_start - 0.5)), u_stop = cbrt(x_stop), u_start = cbrt(row->x_start);
         const double u_ref = cbrt(row->x_ref), s4 = (u_stop * u_stop) * (u_stop * u_stop);
@@ -406,7 +408,7 @@ GWSL_HD void spintaylor_row(double m1, double m2, const double* chi1, const doub
         const bool sure = lead * (s4 * s4 - f4 * f4) >= 8.0 * dt
                        || fabs(f_ref - f_start) < 1.1920929e-7;     // f_ref at the start: LAL has no backward solve
         row->rule = !sure;
-        row->back = !(lead * (s4 * s4 - r4 * r4) >= 44.0 * dt);
+        row->back = lal_end && !(lead * (s4 * s4 - r4 * r4) >= 44.0 * dt);
         row->x_lo = row->rule || row->back ? x_stop : 1.0 / (PI * m_sec * fmin(f_start, 0.98 * f_ref));
     }
     // The route: the MSA angles where one of LAL's stopping tests fails at f_ref (the energy test, or d omega / dt that
@@ -447,7 +449,7 @@ struct SideResult {
     double u_end;           // the end of the solution: below the start of the angles, the energy root, or f_cut
     double u_ref;
     double t_end;           // the time at u_end from f_ref, in units of the total mass
-    double last;            // side 1, after spintaylor_end: the index of LAL's last time sample (dt = 0.5 / f_cut)
+    double last;            // side 1: the index of the last time sample (dt = 0.5 / f_cut), LAL's after spintaylor_end
 };
 
 // The pair 5(4) of Tsitouras: its stages, its error weights and its dense output. The coefficient of theta^(j + 1)
@@ -1093,6 +1095,15 @@ GWSL_HD void spintaylor_end(const SpinTaylorRow& row, const NodeSlots& slots, Si
     if (h_last) *h_last = e.ok ? e.h : 0.0;
 }
 
+// LAL's last time sample of a source with lal_end (xphm_st_setup): spintaylor_end, where spintaylor_end_needed asks for
+// it (gate) or always. The arguments are copies and the function is out of line on the CPU (GWSL_HD_OPTION), so that
+// the code of the set-up without the option, and its rounding, is that of the set-up before the option.
+GWSL_HD_OPTION double spintaylor_last(SpinTaylorRow row, NodeSlots slots, SideResult side0, SideResult side1, bool gate) {
+    SideResult r[2] = {side0, side1};
+    if (!gate || spintaylor_end_needed(row, slots, r)) spintaylor_end(row, slots, r);
+    return r[1].last;
+}
+
 // --------------------------------------------------------------------------------------------- l and G at a frequency
 // The nodes of a source, to read
 // No arrays: a member taken by a side that is not a constant would put the struct in a GPU thread's local memory.
@@ -1171,7 +1182,7 @@ struct SpinTaylorHead {
     int count[2];           // the nodes of side 0 and of side 1
     double u_ref;           // u at f_ref, or at the first sample of the tail if that is below f_ref
     double u_end, t_end;    // u and the time at the end of the solve (the root of the energy test, or f_cut)
-    double last;            // the index of LAL's last time sample (spintaylor_end)
+    double last;            // the index of the last time sample (LAL's with lal_end, spintaylor_end)
     double x0;              // Mf of the first sample of the tail: the nodes above it are the spline of the tail
     double f_max, f_trans, f_switch;    // LAL's end of the inspiral angles, the start of the MRD angles and of gamma
     double alpha[3];        // alpha_MRD = -(a + b / Mf^4 + c / Mf^2)
@@ -1240,10 +1251,12 @@ GWSL_HD double gamma_F(const SpinTaylorHead& h, const Nodes& n, double mf, doubl
 // LAL has its solution at the times j dt from f_ref, dt = 0.5 / f_cut, up to its stop, and a natural cubic spline of
 // alpha and cos(beta) through these samples. f_max is one frequency step of the data below the last sample, and the MRD
 // continuation attaches to the spline at 0.97 to 1.00 f_max: in the last intervals, where the natural end of the spline
-// is not the solution. Here: LAL's last TAIL samples (spintaylor_end), from the time of the nodes (the last node holds
-// the whole step that passes the root of the test, so LAL's samples past the root are in it), and the spline through them with the slope of the solution at the first one. Below the first sample the angles come from
-// the nodes of the solve, which LAL's spline equals there. From the first sample, the spline replaces the solution:
-// TAIL_NODES nodes with the quartics of l and G through points of the spline.
+// is not the solution. Here: the last TAIL samples before the root of the energy test, or LAL's last TAIL samples with
+// lal_end (spintaylor_end), from the time of the nodes (the last node holds the whole step that passes the root of the
+// test, so LAL's samples past the root are in it), and the spline through them with the slope of the solution at the
+// first one. Below the first sample the angles come from the nodes of the solve, which LAL's spline equals there. From
+// the first sample, the spline replaces the solution: TAIL_NODES nodes with the quartics of l and G through points of
+// the spline.
 struct TailSample {
     double x, alpha, cos_beta;  // Mf, atan2(l_y, l_x), l_z
     double dalpha, dcos_beta;   // their slopes in Mf

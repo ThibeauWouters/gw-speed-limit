@@ -60,8 +60,9 @@ def run_catalogue(out, kind="BBH", waveform=None, rung=TOP, seed=1, events=None,
         mc_prior: "search" for the chirp-mass prior from the search (``gwsl.rungs.search_mc_range``), the same rule
             for every event, or "lvk" for the range of the LVK prior.
         **settings: settings of the analysis that differ from those of the rung (e.g. ``n_live`` and ``n_delete`` of
-            the last stage, or ``epsilon``, the phase tolerance of the bins of a precessing waveform; see
-            ``gwsl.rungs.rung12``), the same for every event and recorded with each process.
+            the last stage, ``epsilon``, the phase tolerance of the bins of a precessing waveform, or
+            ``spintaylor_end``; see ``gwsl.rungs.rung12`` and ``precessing_rung2``), the same for every event and
+            recorded with each process.
 
     Returns:
         The record of the catalogue (the contents of ``catalogue.json``).

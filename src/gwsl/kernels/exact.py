@@ -9,7 +9,7 @@ import numpy as np
 from ..calibration import SHIFT_MAX as CALIBRATION_SHIFT_MAX
 from .aligned import WAVEFORMS
 from .library import available, library
-from .precessing import SPINTAYLOR_TOLERANCE
+from .precessing import SPINTAYLOR_END, SPINTAYLOR_TOLERANCE
 
 
 def exact_likelihood(fd, detectors, trigger_time, f_ref, calibration, waveform="IMRPhenomD"):
@@ -80,11 +80,12 @@ EXACT_PRUNE = 50.0      # the calibration term of the exact likelihood at the ph
 
 
 def exact_precessing_likelihood(fd, detectors, trigger_time, f_ref, calibration, waveform="IMRPhenomXPHM",
-                                prune=EXACT_PRUNE, f_min=None):
+                                prune=EXACT_PRUNE, f_min=None, spintaylor_end="root"):
     """The likelihood of ``gwsl.likelihood.precessing_likelihood`` with the calibration marginal (the same arguments)
     on the CPU in double precision (``exact.h``), for the refits of the fiducial: the waveform at every frequency of
-    the data, with the SpinTaylor angles for ``IMRPhenomXPHM-SpinTaylor`` (or ``IMRPhenomXPHM_SpinTaylor``), the
-    calibration term at the phases within ``prune`` of the largest ln L. A function of a dict of arrays of the
+    the data, with the SpinTaylor angles for ``IMRPhenomXPHM-SpinTaylor`` (or ``IMRPhenomXPHM_SpinTaylor``) and the end
+    of their inspiral angles of ``spintaylor_end`` (``gwsl.kernels.SPINTAYLOR_END``), the calibration term at the
+    phases within ``prune`` of the largest ln L. A function of a dict of arrays of the
     parameters of ``gwsl.likelihood.precessing_likelihood`` that returns their log likelihoods (a NumPy array); None
     where the kernel has not been built or the calibration splines do not have the number of nodes of the kernel."""
     from ..calibration import calibrated, spline_basis, variances
@@ -102,7 +103,7 @@ def exact_precessing_likelihood(fd, detectors, trigger_time, f_ref, calibration,
     geometry = np.ascontiguousarray(np.stack([np.concatenate([detector(d).tensor.ravel(), detector(d).vertex])
                                               for d in detectors]), float)
     sigma2 = np.ascontiguousarray(variances(calibration, detectors), float)
-    settings = np.asarray([f_lo, fd.df, f_top, SPINTAYLOR_TOLERANCE], float)
+    settings = np.asarray([f_lo, fd.df, f_top, SPINTAYLOR_TOLERANCE, SPINTAYLOR_END[spintaylor_end]], float)
     lib = ctypes.cdll.LoadLibrary(str(library("cpu")))
     entry = lib.gwsl_exact_precessing_log_likelihood
     entry.restype = ctypes.c_int

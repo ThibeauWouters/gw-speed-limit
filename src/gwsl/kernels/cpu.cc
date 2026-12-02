@@ -288,10 +288,12 @@ static ffi::Error latent_stage_cpu(Floats u0, Floats l0, Floats log_x0, ffi::Buf
 #define GWSL_PRECESSING_ARGUMENTS                                                                                    \
     Words doubles, Floats floats, Floats qnm_ringdown, Floats qnm_damping, int32_t n_detectors, int32_t n_edges,  \
         int32_t n_nodes, int32_t n_phase, int32_t waveform, double f_ref, double gmst, double f_min, double delta_f, \
-        double f_top, double tol, float df, float prune, float calibration_shift_max, float shift_max
+        double f_top, double tol, int32_t spintaylor_end, float df, float prune, float calibration_shift_max,   \
+        float shift_max
 #define GWSL_PRECESSING_TABLES                                                                                       \
     precessing_tables(doubles, floats, qnm_ringdown, qnm_damping, n_detectors, n_edges, n_nodes, n_phase, waveform,  \
-                      f_ref, gmst, f_min, delta_f, f_top, tol, df, prune, calibration_shift_max, shift_max)
+                      f_ref, gmst, f_min, delta_f, f_top, tol, spintaylor_end, df, prune, calibration_shift_max,   \
+                      shift_max)
 
 static ffi::Error precessing_density_cpu(Floats points, Floats chart, GWSL_PRECESSING_ARGUMENTS,
                                          ffi::ResultBuffer<ffi::F32> log_density_out) {
@@ -529,14 +531,14 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_precessing_latent_stage_cpu, gwsl::precessing
 
 // The modes of IMRPhenomXPHM with the SpinTaylor angles (and LAL's MSA fallback) at any frequencies, for the summary
 // data of the fiducial and the exact likelihood of the refits, called from Python with ctypes. params: (n, 10) m_1,
-// m_2 [solar masses], chi_1, chi_2 (LAL's frame), d_L [Mpc], iota; settings: f_min, delta_f, f_top, tol. out: (n, 3, 5,
-// n_f, 2) h, the twist of h_+ and that of h_x, as pairs; ok: (n,) whether the source has a waveform. A solve that fills
-// its slots is done again with slots of twice the size, up to MAX_CAPACITY nodes a side (the nodes do not depend on
-// the capacity).
+// m_2 [solar masses], chi_1, chi_2 (LAL's frame), d_L [Mpc], iota; settings: f_min, delta_f, f_top, tol and lal_end
+// (1 for LAL's end of the inspiral angles, see SpinTaylorSettings). out: (n, 3, 5, n_f, 2) h, the twist of h_+ and that
+// of h_x, as pairs; ok: (n,) whether the source has a waveform. A solve that fills its slots is done again with slots of
+// twice the size, up to MAX_CAPACITY nodes a side (the nodes do not depend on the capacity).
 extern "C" int gwsl_xphm_st_pieces(int n, const double* params, int n_f, const double* f, double f_ref,
                                    const double* settings, double* out, int* ok) {
     using namespace gwsl::xphm;
-    const SpinTaylorSettings s = {settings[0], settings[1], settings[2], settings[3]};
+    const SpinTaylorSettings s = {settings[0], settings[1], settings[2], settings[3], settings[4] == 1.0};
 #pragma omp parallel
     {
         std::vector<double> memory;
@@ -579,8 +581,8 @@ extern "C" int gwsl_xphm_st_pieces(int n, const double* params, int n_f, const d
 }
 
 // The exact likelihood of the refits of IMRPhenomXPHM (exact.h), called from Python with ctypes. candidates: (n,
-// XP_COUNT) m_1, m_2, chi_1, chi_2 (LAL's frame), iota, d_L, ra, dec, psi, t_c; settings: f_min, delta_f, f_top, tol of
-// the SpinTaylor angles
+// XP_COUNT) m_1, m_2, chi_1, chi_2 (LAL's frame), iota, d_L, ra, dec, psi, t_c; settings: f_min, delta_f, f_top, tol and
+// lal_end of the SpinTaylor angles
 extern "C" int gwsl_exact_precessing_log_likelihood(int n_frequencies, int n_detectors, int n_nodes, const double* f,
                                                     const double* data, const double* weight, const double* basis,
                                                     const double* detectors, const double* variances, double df,
@@ -603,7 +605,8 @@ extern "C" int gwsl_exact_precessing_log_likelihood(int n_frequencies, int n_det
     t.gmst = gmst;
     t.calibration_shift_max = shift_max;
     gwsl::finish_exact_tables(t, variances);
-    const gwsl::ExactPrecessing x = {spintaylor, {settings[0], settings[1], settings[2], settings[3]}, n_phase, prune};
+    const gwsl::xphm::SpinTaylorSettings st = {settings[0], settings[1], settings[2], settings[3], settings[4] == 1.0};
+    const gwsl::ExactPrecessing x = {spintaylor, st, n_phase, prune};
     gwsl::exact_precessing_log_likelihoods(t, x, n, candidates, out);
     return 0;
 }

@@ -33,12 +33,13 @@ void xphm_pieces_batch(int n, const double* params, int n_f, const double* f, in
     }
 }
 
-// The same with the SpinTaylor angles. settings: f_min, delta_f, f_top, tol. route: (n,) 0 for the SpinTaylor angles, 1
-// for the MSA angles, -1 where the source has no waveform (the pieces are then NaN). ends: (n, 2), the frequencies [Hz]
-// of the first of LAL's last time samples and of the start of the MRD angles (NaN with the MSA angles).
+// The same with the SpinTaylor angles. settings: f_min, delta_f, f_top, tol and lal_end (1: LAL's end of the inspiral
+// angles, see SpinTaylorSettings). route: (n,) 0 for the SpinTaylor angles, 1 for the MSA angles, -1 where the source
+// has no waveform (the pieces are then NaN). ends: (n, 2), the frequencies [Hz] of the first of the last time samples
+// and of the start of the MRD angles (NaN with the MSA angles).
 void xphm_st_pieces_batch(int n, const double* params, int n_f, const double* f, const double* settings, int twist_float,
                           double* out, int* route, double* ends) {
-    const SpinTaylorSettings s = {settings[0], settings[1], settings[2], settings[3]};
+    const SpinTaylorSettings s = {settings[0], settings[1], settings[2], settings[3], settings[4] == 1.0};
     int capacity = 256;
     std::vector<double> memory;
     for (int i = 0; i < n; ++i) {
@@ -81,10 +82,11 @@ void xphm_st_pieces_batch(int n, const double* params, int n_f, const double* f,
 }
 
 // LAL's last time sample of each source with the SpinTaylor angles, with LAL's integration of the end of the inspiral
-// only where spintaylor_end_needed asks for it (gate) or for every source. params: (n, 12) as above; settings as above.
+// only where spintaylor_end_needed asks for it (gate) or for every source. params: (n, 12) as above; settings as above,
+// with lal_end 1.
 // last: (n,) the index of LAL's last sample (NaN without the SpinTaylor angles); gated: (n,) whether the gate asked.
 void xphm_st_last_batch(int n, const double* params, const double* settings, int gate, double* last, int* gated) {
-    const SpinTaylorSettings s = {settings[0], settings[1], settings[2], settings[3]};
+    const SpinTaylorSettings s = {settings[0], settings[1], settings[2], settings[3], settings[4] == 1.0};
     int capacity = 256;
     std::vector<double> memory;
     for (int i = 0; i < n; ++i) {
