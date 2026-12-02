@@ -44,7 +44,7 @@ LABELS = {"M_c": r"$\mathcal{M}$ [M$_\odot$]", "q": r"$q$", "chi_1": r"$\chi_1$"
 LINESTYLES = ["-", "--", ":", "-."]   # one per kind of hardware; each run has its own colour
 N_DRAWS = 200          # posterior draws for the waveform reconstruction
 N_JSD = 5000           # equal-weight samples per run for the Jensen-Shannon divergences
-JSD_UNIT = ("millibits", 1e3)          # the unit the card quotes the Jensen-Shannon divergences in, per bit
+JSD_UNIT = ("mbit", 1e3)               # the unit the card quotes the Jensen-Shannon divergences in, per bit
 
 
 def find_runs(root):
@@ -542,7 +542,7 @@ def card(runs, folder, reference=None, rng=None, warnings=()):
                                     + (" (posteriors and ln Z under the exact likelihood)" if exact else "")
                                     + ".\nThe signal is reconstructed from "
                                     f"{N_DRAWS} draws from all the runs together, with the phase drawn from its "
-                                    f"conditional posterior, and the largest JSD (in {JSD_UNIT[0]}) is between the one-dimensional marginals "
+                                    "conditional posterior, and the largest JSD (in millibits, mbit) is between the one-dimensional marginals "
                                     f"of any two runs, from {N_JSD} samples of each.", tex), fontsize=9,
              color=C["reference"], va="bottom", linespacing=1.5)
     folder.mkdir(parents=True, exist_ok=True)
@@ -835,7 +835,7 @@ def _tex(text, tex):
         return text
     for c in "_%&#{}":
         text = text.replace(c, "\\" + c)
-    return text
+    return text.replace("<", "$<$").replace(">", "$>$")
 
 
 def _rel(path, start):
