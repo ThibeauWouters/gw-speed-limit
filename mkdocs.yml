@@ -24,6 +24,7 @@ plugins:
             show_source: true
 nav:
   - Introduction: index.md
+  - The ladder: ladder.md
   - The data: data.md
   - The detector response: detectors.md
   - The waveform: waveforms.md
