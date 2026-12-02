@@ -60,9 +60,7 @@ def test_the_compiled_spintaylor_density_is_that_of_jax(monkeypatch):
     """The SpinTaylor angles of the kernel (spintaylor.h, for the summary data and for the points) against those of
     gwsl.xphm_st in double precision, with LAL's grid of gamma; the rest of the JAX likelihood in single precision, as
     the kernel's. The two integrate the precession equations in different ways and agree to the tolerance of the
-    integration (test_xphm_kernel.py): almost every point to 1e-3, and to some 0.1 the few sources where the end of the
-    inspiral angles falls in a different place (LAL's rule on the steps of its integrator, which gwsl.xphm_st
-    follows and the kernel does not)."""
+    integration (test_xphm_kernel.py): almost every point to 1e-3, and all to some 0.1."""
     fd = with_signal()
     compiled, coordinates, box, u = case(fd, "IMRPhenomXPHM_SpinTaylor", None, shift=False)
     static = xphm_st.settings(float(fd.f[0]), F_REF, fd.df, float(fd.f[-1]), 0.99 * 2 * component_masses(25.0, 1.0)[0],

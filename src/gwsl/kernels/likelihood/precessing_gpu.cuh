@@ -5,6 +5,7 @@
 //   precessing_front   a thread a row: the chart, the prior, the linear-free shift and the point, the detectors'
 //                      response, and the set-up of the waveform (with the SpinTaylor angles: the row of the solve)
 //   precessing_solve   a thread a (row, side): the solve of one side of the SpinTaylor equations
+//   precessing_end     a thread a row: LAL's last time sample, from LAL's integration of the end of the inspiral
 //   precessing_modes   a thread a row, on a side stream beside the solve and the finish: the modes and the observer
 //   precessing_finish  a thread a row: the status of the solve, the end of the inspiral angles, the MRD continuation
 //                      and the table of gamma, or LAL's fallback to the MSA angles
@@ -251,6 +252,16 @@ __global__ void __launch_bounds__(SOLVE_LANES) precessing_solve(PrecessingTables
     if (j >= *count || r.valid[j] != ROW_SOLVE) return;
     r.sides[2 * j + side] = xphm::solve_side<float>(r.waveform[j].row, side, t.spintaylor.tol, row_slots(t, r, j),
                                                     lane_memory + threadIdx.x, SOLVE_LANES);
+}
+
+// LAL's last time sample of each row whose two sides have a solution, a thread a row (spintaylor_end, in double
+// precision)
+__global__ void precessing_end(PrecessingTables t, PrecessingRows r, const int* count) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= *count || r.valid[j] != ROW_SOLVE) return;
+    xphm::SideResult* sides = r.sides + 2 * j;
+    if (sides[0].status == xphm::VALID && sides[1].status == xphm::VALID)
+        xphm::spintaylor_end(r.waveform[j].row, row_slots(t, r, j), sides);
 }
 
 // The linear-free shift, t_c with it and the response of each row to solve, a thread a row
@@ -853,6 +864,7 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
         cudaEventRecord(ps.join, ps.side);
         const int half = (max_rows + SOLVE_LANES - 1) / SOLVE_LANES;
         precessing_solve<<<2 * half, SOLVE_LANES, SOLVE_SHARED, stream>>>(t, r, count, half);
+        precessing_end<<<(max_rows + 31) / 32, 32, 0, stream>>>(t, r, count);
         precessing_finish<<<max_rows, TABLE_THREADS, 0, stream>>>(t, r, count, index, out);
         // the side stream ends before the rows that set up their modes again (the finish takes nothing of it, so the
         // join comes after the finish)

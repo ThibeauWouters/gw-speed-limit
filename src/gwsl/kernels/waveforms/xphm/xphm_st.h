@@ -36,8 +36,9 @@ struct XPHMST {
     Nodes nodes;
 };
 
-// The set-up of a source in four parts, which a GPU runs as separate kernels (the solve a thread a side, the modes
-// beside it): xphm_st_row, solve_side for each side, xphm_st_modes and xphm_st_finish. xphm_st_setup runs them in turn.
+// The set-up of a source in five parts, which a GPU runs as separate kernels (the solve a thread a side, the modes
+// beside it): xphm_st_row, solve_side for each side, spintaylor_end, xphm_st_modes and xphm_st_finish. xphm_st_setup runs
+// them in turn.
 
 // The row of the solve; true where the solve is to be made (false: LAL's fallback to the MSA angles)
 GWSL_HD bool xphm_st_row(double m1, double m2, const double* chi1, const double* chi2, double inclination,
@@ -76,6 +77,7 @@ GWSL_HD int xphm_st_status(double m1, double m2, const double* chi1, const doubl
         h.count[1] = r[1].count;
         h.u_end = r[1].u_end;
         h.t_end = r[1].t_end;
+        h.last = r[1].last;
         h.u_ref = r[1].u_ref;
     }
     w->msa = h.status == NO_SOLVE;
@@ -102,8 +104,10 @@ GWSL_HD int xphm_st_setup(double m1, double m2, const double* chi1, const double
                           double inclination, double phi_ref, double f_ref, const SpinTaylorSettings& s,
                           const NodeSlots& slots, XPHMST* w) {
     SideResult r[2];
-    if (xphm_st_row(m1, m2, chi1, chi2, inclination, phi_ref, f_ref, s, w))
+    if (xphm_st_row(m1, m2, chi1, chi2, inclination, phi_ref, f_ref, s, w)) {
         for (int side = 0; side < 2; ++side) r[side] = solve_side(w->row, side, s.tol, slots);
+        if (r[0].status == VALID && r[1].status == VALID) spintaylor_end(w->row, slots, r);
+    }
     const int status = xphm_st_finish(m1, m2, chi1, chi2, distance, inclination, phi_ref, f_ref, r, slots, w);
     if (status == VALID && !w->msa) xphm_st_modes(m1, m2, chi1, chi2, distance, inclination, phi_ref, f_ref, w);
     return status;

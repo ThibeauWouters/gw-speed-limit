@@ -17,20 +17,21 @@
 //     side 1 from f_ref up to the root of LAL's energy test (or to f_cut). Each accepted step is one node: its start u,
 //     1 / h, the chart sign and the quartics in theta = (u - u_start) / h of the dense output of l and G, and in a
 //     separate array the quartic of the time (only the end of the inspiral reads it).
-//   - The end of the inspiral angles is LAL's: its last 8 time samples before the stop and the natural cubic spline
-//     through them (spintaylor_table). That spline becomes nodes of the same form as the solve's, so that the angles
-//     below the merger have one form. Above, they are LAL's continuation into the merger-ringdown (MRD), which attaches
-//     to the spline; gamma there is the integral of cos(beta) d alpha, from a table in q = 1 / Mf^2.
+//   - The end of the inspiral angles is LAL's: its last 8 time samples and the natural cubic spline through them
+//     (spintaylor_table). That spline becomes nodes of the same form as the solve's, so that the angles below the
+//     merger have one form. Above, they are LAL's continuation into the merger-ringdown (MRD), which attaches to the
+//     spline; gamma there is the integral of cos(beta) d alpha, from a table in q = 1 / Mf^2.
 //   - Where LAL's SpinTaylor angles cannot be found (no time samples between its start of the angles and f_ref), LAL
 //     takes the MSA angles of PrecVersion 223: spintaylor_row and solve_side decide this route as LAL does, from the
 //     same quantities (see there).
 //
 // The angles agree with ripple's to the tolerance of the integration, not to the rounding of double precision: ripple
 // integrates in time with LAL's Runge-Kutta-Fehlberg 4(5), samples the solution on LAL's time grid and integrates gamma
-// on a grid of frequencies. Two of LAL's rules depend on the steps of LAL's own integrator, and we do not follow them:
-//   - LAL keeps its time samples up to the end of the step in which its energy test fails; we keep those before the
-//     root of the test. Where LAL has one more sample, its end of the inspiral angles is some 5 to 10% higher in
-//     frequency (a few per cent of sources, with mismatches of up to some 1e-4);
+// on a grid of frequencies. Two of LAL's rules depend on the steps of LAL's own integrator:
+//   - LAL keeps its time samples up to the end of the step in which its energy test fails, past the root of the test.
+//     Its last sample, which sets the end of the inspiral angles, is found with LAL's own integration of the last part
+//     of the inspiral (spintaylor_end): from the root alone, LAL's end would be some 5 to 20% higher in frequency for a
+//     few per cent of the sources;
 //   - LAL takes the MSA angles where its backward integration has no time sample (besides the first two, which it
 //     drops) between its start of the angles and its end, and keeps a sample past that end when its last step reaches
 //     it; we test this on the times of our nodes, which differs for 1 to 2% of the heavy sources, at the boundary.
@@ -45,7 +46,7 @@ namespace gwsl {
 namespace xphm {
 
 constexpr int NODE = 22;          // the values of a node: 1 / h, the chart sign, the quartics of l_x, l_y, l_z and G
-constexpr int NODE_T = 5;         // the values of the time of a node: its quartic
+constexpr int NODE_T = 11;        // the values of the time of a node: its quartic, then s1 and s2 at its start
 constexpr int TABLE = 48;         // the cells of the table of the MRD part of gamma
 constexpr int TAIL = 8;           // LAL's last time samples: the knots of the spline of the end of the inspiral
 constexpr int TAIL_NODES = TAIL - 1;             // the nodes of the spline, after the nodes of side 1
@@ -319,7 +320,9 @@ struct SpinTaylorRow {
     double eps0;                // epsilon0
     double dmf;                 // the frequency step of the data, in Mf
     double final_spin;          // the final spin of the modes (PhenomXPFinalSpinMod 2, limited to 1)
+    double frame[3];            // kappa, theta_J and phi_J: the rotation from the L frame at f_ref to the J frame
     bool rule;                  // LAL's rule on its first time sample can fail for this source (solve_side tests it)
+    bool back;                  // LAL's backward integration may have fewer than 11 samples: side 0 ends at its end
     bool msa;                   // the MSA angles: LAL's fallback where the SpinTaylor angles cannot be found
     double coef[t4::N_COEF];    // the SpinTaylorT4 coefficients
 };
@@ -364,6 +367,9 @@ GWSL_HD void spintaylor_row(double m1, double m2, const double* chi1, const doub
         for (int i = 0; i < 9; ++i) row->y0[i] = y[i];
         row->alpha_off = (PI - jf.kappa) - atan2(y[1], y[0]);
         row->eps0 = jf.phi_j - PI;
+        row->frame[0] = jf.kappa;
+        row->frame[1] = jf.theta_j;
+        row->frame[2] = jf.phi_j;
     }
     // the limits of the solve, in x = 1 / omega
     const double meco = meco_frequency(eta, chi1[2], chi2[2]);
@@ -388,15 +394,20 @@ GWSL_HD void spintaylor_row(double m1, double m2, const double* chi1, const doub
     row->dmf = delta_f * MTSUN * total;
     // LAL's rule on its first time sample (solve_side) can fail only when LAL passes the 0.5 Hz below its start of the
     // angles in less than 2 of its sample intervals. The time here is the leading order, t / M = 5 u^8 / (256 eta);
-    // 8 intervals leave a factor 4 for the higher orders. Where the rule holds for sure, side 0 ends at the start of the
-    // angles (nothing reads the nodes below it), or 2% below f_ref when f_ref is there, so that the side has a length.
+    // 8 intervals leave a factor 4 for the higher orders. The place where LAL restarts its integration for the end of
+    // the inspiral (spintaylor_end) depends on the samples of its backward integration only when that has fewer than 11;
+    // 44 intervals from f_ref leave the same factor. Where neither can happen, side 0 ends at the start of the angles
+    // (nothing reads the nodes below it), or 2% below f_ref when f_ref is there, so that the side has a length.
     {
         const double x_stop = 1.0 / (PI * m_sec * (f_start - 0.5)), u_stop = cbrt(x_stop), u_start = cbrt(row->x_start);
-        const double s4 = (u_stop * u_stop) * (u_stop * u_stop), f4 = (u_start * u_start) * (u_start * u_start);
-        const bool sure = 5.0 / (256.0 * eta) * (s4 * s4 - f4 * f4) >= 8.0 * (5.0 * PI * row->x_cut)
+        const double u_ref = cbrt(row->x_ref), s4 = (u_stop * u_stop) * (u_stop * u_stop);
+        const double f4 = (u_start * u_start) * (u_start * u_start), r4 = (u_ref * u_ref) * (u_ref * u_ref);
+        const double dt = 5.0 * PI * row->x_cut, lead = 5.0 / (256.0 * eta);
+        const bool sure = lead * (s4 * s4 - f4 * f4) >= 8.0 * dt
                        || fabs(f_ref - f_start) < 1.1920929e-7;     // f_ref at the start: LAL has no backward solve
         row->rule = !sure;
-        row->x_lo = row->rule ? x_stop : 1.0 / (PI * m_sec * fmin(f_start, 0.98 * f_ref));
+        row->back = !(lead * (s4 * s4 - r4 * r4) >= 44.0 * dt);
+        row->x_lo = row->rule || row->back ? x_stop : 1.0 / (PI * m_sec * fmin(f_start, 0.98 * f_ref));
     }
     // The route: the MSA angles where one of LAL's stopping tests fails at f_ref (the energy test, or d omega / dt that
     // does not rise along the solution), or where f_ref is below LAL's flow or the end of its backward solve is not a
@@ -436,6 +447,7 @@ struct SideResult {
     double u_end;           // the end of the solution: below the start of the angles, the energy root, or f_cut
     double u_ref;
     double t_end;           // the time at u_end from f_ref, in units of the total mass
+    double last;            // side 1, after spintaylor_end: the index of LAL's last time sample (dt = 0.5 / f_cut)
 };
 
 // The pair 5(4) of Tsitouras: its stages, its error weights and its dense output. The coefficient of theta^(j + 1)
@@ -523,7 +535,7 @@ GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, co
     call_rhs(u, (K)lu, y, s);
     for (int i = 0; i < 10; ++i) k(0, i) = f[i];
     kt[0] = ft;
-    SideResult r = {0, VALID, u_stop, u, 0.0};
+    SideResult r = {0, VALID, u_stop, u, 0.0, 0.0};
     double t = 0.0, hu = 0.0;
     bool crossed = false;
     // the first step: a part of a radian of the fastest rotation, as an accepted step of this tolerance has
@@ -610,6 +622,7 @@ GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, co
                 o[0] = t;
                 o[1] = hu * (0.9999999999999998 * kt0);
                 for (int j = 0; j < 3; ++j) o[2 + j] = hu * dt[j];
+                for (int i = 0; i < 6; ++i) o[5 + i] = y[3 + i];    // the spins at the start of the node
             }
             // the time at the end of the step: the quartic of the node at 1, so that the nodes join
             const double* nt = node_t + (long)r.count * NODE_T;
@@ -695,6 +708,8 @@ GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, co
         const double t_start = a[0] + th * (a[1] + th * (a[2] + th * (a[3] + th * a[4])));
         if (!(k0 >= 2.0 && -t_start <= k0 * dt)) r.status = NO_SOLVE;
     }
+    // LAL's last time sample, until spintaylor_end finds it: the last before the root of the test
+    if (side == 1) r.last = ceil(r.t_end / (0.5 * PI * row.x_cut)) - 1.0;
     return r;
 }
 
@@ -703,6 +718,338 @@ template <class K = double>
 GWSL_HD SideResult solve_side(const SpinTaylorRow& row, int side, double tol, const NodeSlots& slots) {
     double lane[LANE_WORDS];
     return solve_side<K>(row, side, tol, slots, lane, 1);
+}
+
+// ----------------------------------------------------------------------------------- LAL's end of the inspiral angles
+// LAL ends its time samples with the step of its integrator in which one of its stopping tests fails (the energy
+// test, as a rule): it keeps the samples up to the end of that step, which passes the root of the test. Near that root
+// the frequency rises steeply, and the steps are short, but a sample that falls between the root and the end of the
+// step is LAL's last sample, and moves its end of the inspiral angles up by 5 to 20% in frequency. Whether there is
+// such a sample depends on where LAL's steps fall, so it is found here with LAL's own integration of that part.
+//
+// LAL integrates in time with GSL's Runge-Kutta-Fehlberg 4(5) and its standard control (absolute and relative
+// tolerances 1e-12), and samples the solution every 5 / f_cut from f_ref, forward and backward (XLALSimInspiral-
+// SpinTaylorPNEvolveOrbit). It joins the two series and integrates again, with samples every dt = 0.5 / f_cut, from
+// one of the last ten samples (IMRPhenomX_InspiralAngles_SpinTaylor). spintaylor_end finds that sample from the ends of
+// the two sides of the solve, takes the state there from the nodes, and runs LAL's integration from it, step for step
+// as ripple has it (SpinTaylor_PN.py): the variables are LAL's, phi, omega, LNhat, S1, S2 and E1 in the frame of L at
+// f_ref, since the control of the steps takes the error of every component. The samples of the first integrations are
+// counted from the root of the test, unless a sample lies so close past it that LAL's last step there may reach it:
+// then that integration is run too.
+
+namespace lal {
+constexpr int NY = 14;              // phi, omega, LNhat, S1, S2, E1
+constexpr double TOL = 1e-12;       // LAL_ST4_ABSOLUTE_TOLERANCE = LAL_ST4_RELATIVE_TOLERANCE
+constexpr int FINE_ATTEMPTS = 20000, COARSE_ATTEMPTS = 200000;
+}  // namespace lal
+
+// d y / dt of LAL's state (XLALSimInspiralSpinTaylorT4DerivativesAvg, spinO = 6), in LAL's order of the sums
+GWSL_HD void lal_rhs(const double* c, const double* y, double* f) {
+    using namespace t4;
+    const double omega = y[1];
+    const double* ln = y + 2;
+    const double* s1 = y + 5;
+    const double* s2 = y + 8;
+    const double* e1 = y + 11;
+    const double v = cbrt(omega), v2 = v * v, v11 = omega * omega * omega * v2;
+    const double ls1 = ln[0] * s1[0] + ln[1] * s1[1] + ln[2] * s1[2], ls2 = ln[0] * s2[0] + ln[1] * s2[1] + ln[2] * s2[2];
+    const double s12 = s1[0] * s2[0] + s1[1] * s2[1] + s1[2] * s2[2];
+    const double s1s = s1[0] * s1[0] + s1[1] * s1[1] + s1[2] * s1[2], s2s = s2[0] * s2[0] + s2[1] * s2[1] + s2[2] * s2[2];
+    const double wspin6 = c[W6_S1O] * ls1 + c[W6_S2O] * ls2 + c[W6_S1OS2O] * ls1 * ls2 + c[W6_S1S2] * s12
+                        + c[W6_S1S1] * s1s + c[W6_S2S2] * s2s + c[W6_S1OS1O] * ls1 * ls1 + c[W6_S2OS2O] * ls2 * ls2;
+    const double wspin5 = c[W5_S1O] * ls1 + c[W5_S2O] * ls2;
+    const double wspin4 = c[W4_S1S2] * s12 + c[W4_S1OS2O] * ls1 * ls2 + c[W4_S1S1] * s1s + c[W4_S2S2] * s2s
+                        + c[W4_S1OS1O] * ls1 * ls1 + c[W4_S2OS2O] * ls2 * ls2;
+    const double wspin3 = c[W3_S1O] * ls1 + c[W3_S2O] * ls2;
+    const double* w = c + W;
+    f[1] = c[W_NEWT] * v11
+         * (w[0] + v * (w[1] + v * (w[2] + v * (w[3] + wspin3 + v * (w[4] + wspin4 + v * (w[5] + wspin5
+            + v * (w[6] + wspin6 + c[W_LOG] * log(v) + v * w[7])))))));
+    const double omega2 = omega * omega, v5 = omega * v2, v7 = omega2 * v, v8 = omega2 * v2;
+    const double c1[3] = {ln[1] * s1[2] - ln[2] * s1[1], ln[2] * s1[0] - ln[0] * s1[2], ln[0] * s1[1] - ln[1] * s1[0]};
+    const double c2[3] = {ln[1] * s2[2] - ln[2] * s2[1], ln[2] * s2[0] - ln[0] * s2[2], ln[0] * s2[1] - ln[1] * s2[0]};
+    const double c12[3] = {s1[1] * s2[2] - s1[2] * s2[1], s1[2] * s2[0] - s1[0] * s2[2], s1[0] * s2[1] - s1[1] * s2[0]};
+    const double a1l = c[S1D3] * v5, a2l = c[S2D3] * v5, a1nnl = c[S1D5] * v7, a2nnl = c[S2D5] * v7;
+    const double b1 = -1.5 * ls2, b2 = -1.5 * ls1;
+    const double q1 = omega2 * c[S1D4_QM] * ls1, q2 = omega2 * c[S2D4_QM] * ls2;
+    const double n1 = c[S1D6_S1O] * ls1 + c[S1D6_S2O] * ls2, n2 = c[S2D6_S1O] * ls1 + c[S2D6_S2O] * ls2;
+    const double r1 = v8 * (c[S1D6_QM] * ls1), r2 = v8 * (c[S2D6_QM] * ls2);
+    double dl[3];
+    for (int i = 0; i < 3; ++i) {
+        const double d1l = a1l * c1[i], d2l = a2l * c2[i];
+        const double d1nl = omega2 * (-0.5 * c12[i] + b1 * c1[i]) + q1 * c1[i];
+        const double d2nl = omega2 * (0.5 * c12[i] + b2 * c2[i]) + q2 * c2[i];
+        const double d1nnl = a1nnl * c1[i], d2nnl = a2nnl * c2[i];
+        const double d1n3l = v8 * (-c[S1D6_S2] * c12[i] + n1 * c1[i]) + r1 * c1[i];
+        const double d2n3l = v8 * (c[S2D6_S1] * c12[i] + n2 * c2[i]) + r2 * c2[i];
+        f[5 + i] = ((d1l + d1nl) + d1nnl) + d1n3l;
+        f[8 + i] = ((d2l + d2nl) + d2nnl) + d2n3l;
+        double d = -(d1l + d2l);
+        d = d + (-(d1nl + d2nl));
+        d = d - (d1nnl + d2nnl);
+        dl[i] = d - (d1n3l + d2n3l);
+    }
+    const double l0 = c[ETA] / v, lmag = l0 + l0 * v2 * c[L_1PN];
+    for (int i = 0; i < 3; ++i) dl[i] = dl[i] / lmag;
+    const double om[3] = {ln[1] * dl[2] - ln[2] * dl[1], ln[2] * dl[0] - ln[0] * dl[2], ln[0] * dl[1] - ln[1] * dl[0]};
+    f[2] = om[1] * ln[2] - om[2] * ln[1];
+    f[3] = om[2] * ln[0] - om[0] * ln[2];
+    f[4] = om[0] * ln[1] - om[1] * ln[0];
+    f[11] = om[1] * e1[2] - om[2] * e1[1];
+    f[12] = om[2] * e1[0] - om[0] * e1[2];
+    f[13] = om[0] * e1[1] - om[1] * e1[0];
+    const double k1 = c[OMEGA_SHIFT_S1], k2 = c[OMEGA_SHIFT_S2];
+    const double shift = -0.25 * (k1 * k1 * (s1s - ls1 * ls1) + k2 * k2 * (s2s - ls2 * ls2) + 2.0 * k1 * k2 * (s12 - ls1 * ls2));
+    f[0] = omega * (1.0 + omega * omega * shift);
+}
+
+// LAL's energy test (XLALSimInspiralSpinTaylorStoppingTest): the PN series of d E / d omega without its factor
+GWSL_HD double lal_energy_test(const double* c, const double* y) {
+    using namespace t4;
+    const double* ln = y + 2;
+    const double* s1 = y + 5;
+    const double* s2 = y + 8;
+    const double v = cbrt(y[1]);
+    const double ls1 = ln[0] * s1[0] + ln[1] * s1[1] + ln[2] * s1[2], ls2 = ln[0] * s2[0] + ln[1] * s2[1] + ln[2] * s2[2];
+    const double s12 = s1[0] * s2[0] + s1[1] * s2[1] + s1[2] * s2[2];
+    const double s1s = s1[0] * s1[0] + s1[1] * s1[1] + s1[2] * s1[2], s2s = s2[0] * s2[0] + s2[1] * s2[1] + s2[2] * s2[2];
+    const double e6 = c[E6_S1S2] * s12 + c[E6_S1OS2O] * ls1 * ls2 + c[E6_S1S1] * s1s + c[E6_S2S2] * s2s
+                    + c[E6_S1OS1O] * ls1 * ls1 + c[E6_S2OS2O] * ls2 * ls2;
+    const double e5 = c[E5_S1O] * ls1 + c[E5_S2O] * ls2;
+    const double e4 = c[E4_S1S2] * s12 + c[E4_S1OS2O] * ls1 * ls2 + c[E4_S1S1] * s1s + c[E4_S2S2] * s2s
+                    + c[E4_S1OS1O] * ls1 * ls1 + c[E4_S2OS2O] * ls2 * ls2;
+    const double e3 = c[E3_S1O] * ls1 + c[E3_S2O] * ls2;
+    const double* e = c + E;
+    return 2.0 + v * v * (4.0 * e[2] + v * (5.0 * (e[3] + e3) + v * (6.0 * (e[4] + e4)
+                          + v * (7.0 * (e[5] + e5) + v * (8.0 * (e[6] + e6) + v * (9.0 * e[7]))))));
+}
+
+struct LalEnd {
+    bool ok;            // the integration ended as LAL's does, within the attempts
+    int samples;        // LAL's time samples, k dt from the start for k = 0 .. samples - 1
+    double h;           // the length of the last step
+};
+
+// LAL's integration forward from the state y (XLALSimInspiralSpinTaylorPNEvolveOrbit, XLALAdaptiveRungeKutta4Hermite),
+// its first step and its samples dt apart, up to the step in which a stopping test fails, and its count of the samples:
+// those before the end of that step, and none after the first above omega_end. Times in units of M.
+GWSL_HD LalEnd lal_integrate(const double* c, const double* y0, double dt, double omega_end, int attempts) {
+    using lal::NY;
+    // GSL's rkf45: the stages, the weights of the solution and those of its error
+    constexpr double ah0 = 1.0 / 4.0, b3[2] = {3.0 / 32.0, 9.0 / 32.0};
+    constexpr double b4[3] = {1932.0 / 2197.0, -7200.0 / 2197.0, 7296.0 / 2197.0};
+    constexpr double b5[4] = {8341.0 / 4104.0, -32832.0 / 4104.0, 29440.0 / 4104.0, -845.0 / 4104.0};
+    constexpr double b6[5] = {-6080.0 / 20520.0, 41040.0 / 20520.0, -28352.0 / 20520.0, 9295.0 / 20520.0,
+                              -5643.0 / 20520.0};
+    constexpr double c1 = 902880.0 / 7618050.0, c3 = 3953664.0 / 7618050.0, c4 = 3855735.0 / 7618050.0;
+    constexpr double c5 = -1371249.0 / 7618050.0, c6 = 277020.0 / 7618050.0;
+    constexpr double ec1 = 1.0 / 360.0, ec3 = -128.0 / 4275.0, ec4 = -2197.0 / 75240.0, ec5 = 1.0 / 50.0, ec6 = 2.0 / 55.0;
+    double y[NY], k1[NY], k2[NY], k3[NY], k4[NY], k5[NY], k6[NY], yt[NY], yn[NY];
+    for (int i = 0; i < NY; ++i) y[i] = y0[i];
+    lal_rhs(c, y, k1);
+    LalEnd r = {false, 1, 0.0};
+    // the stopping test at the start (d omega / dt against 0 there)
+    auto stops = [&](const double* s, double ddomega) {
+        const double omega = s[1];
+        return omega > omega_end || lal_energy_test(c, s) < 0.0 || omega != omega || cbrt(omega) >= 1.0 || ddomega <= 0.0;
+    };
+    if (stops(y, k1[1])) {
+        r.ok = true;
+        return r;
+    }
+    double prev = k1[1], t = 0.0, t_old = 0.0, h = dt;
+    double o_old = 0.0, d_old = 0.0, o_new = 0.0, d6 = 0.0;     // omega and its slopes in the last step (Hermite)
+    bool freq = false, ended = false;
+    int retries = 6;
+    for (int a = 0; a < attempts; ++a) {
+        for (int i = 0; i < NY; ++i) yt[i] = y[i] + ah0 * h * k1[i];
+        bool fail = !(yt[1] > 0.0);
+        lal_rhs(c, yt, k2);
+        for (int i = 0; i < NY; ++i) yt[i] = y[i] + h * (b3[0] * k1[i] + b3[1] * k2[i]);
+        fail = fail || !(yt[1] > 0.0);
+        lal_rhs(c, yt, k3);
+        for (int i = 0; i < NY; ++i) yt[i] = y[i] + h * (b4[0] * k1[i] + b4[1] * k2[i] + b4[2] * k3[i]);
+        fail = fail || !(yt[1] > 0.0);
+        lal_rhs(c, yt, k4);
+        for (int i = 0; i < NY; ++i) yt[i] = y[i] + h * (b5[0] * k1[i] + b5[1] * k2[i] + b5[2] * k3[i] + b5[3] * k4[i]);
+        fail = fail || !(yt[1] > 0.0);
+        lal_rhs(c, yt, k5);
+        for (int i = 0; i < NY; ++i)
+            yt[i] = y[i] + h * (b6[0] * k1[i] + b6[1] * k2[i] + b6[2] * k3[i] + b6[3] * k4[i] + b6[4] * k5[i]);
+        fail = fail || !(yt[1] > 0.0);
+        lal_rhs(c, yt, k6);
+        for (int i = 0; i < NY; ++i) yn[i] = y[i] + h * (c1 * k1[i] + c3 * k3[i] + c4 * k4[i] + c5 * k5[i] + c6 * k6[i]);
+        fail = fail || !(yn[1] > 0.0);
+        // a stage with omega <= 0: LAL's derivatives fail, and LAL tries the step again with h / 10, 6 times at most
+        if (fail) {
+            if (retries <= 0) {
+                ended = true;
+                break;
+            }
+            --retries;
+            h /= 10.0;
+            continue;
+        }
+        retries = 6;
+        // GSL's standard control (gsl_odeiv_control_y_new) of a method of order 5
+        double rmax = 2.2250738585072014e-308;
+        for (int i = 0; i < NY; ++i) {
+            const double e = h * (ec1 * k1[i] + ec3 * k3[i] + ec4 * k4[i] + ec5 * k5[i] + ec6 * k6[i]);
+            rmax = fmax(rmax, fabs(e) / fabs(lal::TOL * fabs(yn[i]) + lal::TOL));
+        }
+        double h_new = h;
+        if (rmax > 1.1) {
+            h_new = fmax(0.9 / pow(rmax, 1.0 / 5.0), 0.2) * h;
+            if (fabs(h_new) < fabs(h) && (t + h) + h_new != t + h) {     // the step is rejected and tried again
+                h = h_new;
+                continue;
+            }
+            h_new = h;
+        } else if (rmax < 0.5) {
+            h_new = fmin(fmax(0.9 / pow(rmax, 1.0 / 6.0), 1.0), 5.0) * h;
+        }
+        // the step is taken
+        o_old = y[1];
+        d_old = k1[1];
+        o_new = yn[1];
+        d6 = k6[1];
+        t_old = t;
+        t = t + h;
+        r.h = h;
+        for (int i = 0; i < NY; ++i) y[i] = yn[i];
+        lal_rhs(c, y, k1);
+        const double ddomega = k1[1] - prev;
+        prev = k1[1];
+        freq = y[1] > omega_end;
+        if (stops(y, ddomega)) {
+            ended = true;
+            break;
+        }
+        h = h_new;
+    }
+    if (!ended) return r;
+    r.ok = true;
+    // the samples before the end of the last step, at times that LAL sums up as it goes
+    double tk = dt;
+    while (tk < t) {
+        // the first sample above omega_end, by LAL's cubic Hermite interpolation in the last step, is the last kept
+        if (freq && tk >= t_old) {
+            const double hs = t - t_old, th = (tk - t_old) / hs;
+            const double i0 = 1.0 + th * th * (3.0 - 4.0 * th), i1 = -th * (th - 1.0), i6 = -4.0 * th * th * (th - 1.0);
+            const double iend = th * th * (4.0 * th - 3.0);
+            if (i0 * o_old + iend * o_new + hs * i1 * d_old + hs * i6 * d6 > omega_end) {
+                ++r.samples;
+                break;
+            }
+        }
+        ++r.samples;
+        tk += dt;
+    }
+    return r;
+}
+
+// The rotation from the J frame of a row to the frame of L at f_ref, LAL's frame of the integration
+GWSL_HD Vec3 from_j(const SpinTaylorRow& row, Vec3 v) {
+    return rotate_z(rotation(row.frame[2]), rotate_y(rotation(row.frame[1]), rotate_z(rotation(row.frame[0]), v)));
+}
+
+// E1 of LAL's state where l is in the J frame (unit) and the minimal-rotation angle G - s alpha is gamma: LAL's E1 is
+// carried along l without a rotation about it, cos(psi) e_theta + sin(psi) e_phi with d psi / dt = -cos(beta) d alpha /
+// dt = d gamma / dt, and psi = gamma + psi0
+GWSL_HD Vec3 e1_of(const double* l, double gamma, double psi0) {
+    const double alpha = atan2(l[1], l[0]), sb = sqrt(l[0] * l[0] + l[1] * l[1]), cb = l[2];
+    const double ca = cos(alpha), sa = sin(alpha), cp = cos(gamma + psi0), sp = sin(gamma + psi0);
+    return {cp * cb * ca - sp * sa, cp * cb * sa + sp * ca, -cp * sb};
+}
+
+// LAL's state at the time t from f_ref (units of M) from the nodes of the solve: the node that holds the time, then a
+// step of the pair from the start of that node, whose values (and the spins kept with its time) are the state there
+GWSL_HD void lal_state_at(const SpinTaylorRow& row, const NodeSlots& slots, const SideResult* r, double t, double psi0,
+                          double* y) {
+    const int side = t < 0.0 ? 0 : 1, count = r[side].count;
+    const double* ct = slots.t[side];
+    // the last node that starts at or before t (side 1) or at or after it (side 0, backward in time)
+    int j = 0;
+    for (int p = 1 << 20; p > 0; p >>= 1) {
+        const int q = j + p;
+        if (q < count && (side == 1 ? ct[(long)q * NODE_T] <= t : ct[(long)q * NODE_T] >= t)) j = q;
+    }
+    const double* a = ct + (long)j * NODE_T;
+    double th = (t - a[0]) / ((a[1] + a[2]) + (a[3] + a[4]));
+    for (int it = 0; it < 6; ++it) {
+        const double v = a[0] + th * (a[1] + th * (a[2] + th * (a[3] + th * a[4]))) - t;
+        const double d = a[1] + th * (2.0 * a[2] + th * (3.0 * a[3] + th * 4.0 * a[4]));
+        th -= v / d;
+    }
+    const double* q = slots.c[side] + (long)j * NODE;
+    const double u0 = slots.u[side][j], hs = th / q[0], s = q[1];
+    double x[10];
+    for (int i = 0; i < 3; ++i) x[i] = q[2 + 5 * i];
+    for (int i = 0; i < 6; ++i) x[3 + i] = a[5 + i];
+    x[9] = q[17];
+    const Consts k = consts_of(row.coef, x);
+    const Tsitouras& ts = tsitouras();
+    double st[6][10], w[10];
+    rhs<double>(consts_ref(k), u0, log(u0), x, s, st[0]);
+    for (int g = 1; g < 7; ++g) {
+        for (int i = 0; i < 10; ++i) {
+            double sum = 0.0;
+            for (int m = 0; m < g; ++m) sum += ts.a[g][m] * st[m][i];
+            w[i] = x[i] + hs * sum;
+        }
+        if (g < 6) rhs<double>(consts_ref(k), u0 + ts.c[g] * hs, log(u0 + ts.c[g] * hs), w, s, st[g]);
+    }
+    const double u = u0 + hs;
+    const Vec3 ln = from_j(row, {w[0], w[1], w[2]}), s1 = from_j(row, {w[3], w[4], w[5]});
+    const Vec3 s2 = from_j(row, {w[6], w[7], w[8]}), e1 = from_j(row, e1_of(w, w[9] - s * atan2(w[1], w[0]), psi0));
+    const double v[lal::NY] = {0.0, 1.0 / (u * u * u), ln.x, ln.y, ln.z, s1.x, s1.y, s1.z, s2.x, s2.y, s2.z,
+                               e1.x, e1.y, e1.z};
+    for (int i = 0; i < lal::NY; ++i) y[i] = v[i];
+}
+
+// LAL's last time sample, after the solve of both sides (each VALID): its index from f_ref on the grid of
+// dt = 0.5 / f_cut, to r[1].last. Where LAL's integration is not reproduced (it does not end within the attempts), the
+// last sample before the root of the test.
+GWSL_HD void spintaylor_end(const SpinTaylorRow& row, const NodeSlots& slots, SideResult* r) {
+    const double dt = 0.5 * PI * row.x_cut, coarse = 10.0 * dt, omega_end = 1.0 / row.x_cut;
+    r[1].last = ceil(r[1].t_end / dt) - 1.0;
+    // psi of E1 at f_ref: LAL's E1 is the x axis of the L frame there (G = 0 in the chart of l there)
+    double psi0;
+    {
+        const Rotation rk = rotation(-row.frame[0]), rt = rotation(-row.frame[1]), rp = rotation(-row.frame[2]);
+        const Vec3 e = rotate_z(rk, rotate_y(rt, rotate_z(rp, {1.0, 0.0, 0.0})));
+        const double* l = row.y0;
+        const double alpha = atan2(l[1], l[0]), sb = sqrt(l[0] * l[0] + l[1] * l[1]), cb = l[2];
+        const double ca = cos(alpha), sa = sin(alpha), s = l[2] >= 0.0 ? 1.0 : -1.0;
+        const double et = e.x * cb * ca + e.y * cb * sa - e.z * sb, ep = -e.x * sa + e.y * ca;
+        psi0 = atan2(ep, et) + s * alpha;
+    }
+    // the samples of the backward and forward integrations from the ends of the sides; the backward ones count only
+    // when there are few (row.back), and side 0 then ends where LAL's backward integration does
+    const int nb = row.rule || row.back ? (int)fmin(floor(-r[0].t_end / coarse) + 1.0, 1e6) : 1000000;
+    int nf = (int)fmax(ceil(r[1].t_end / coarse), 1.0);
+    double y[lal::NY];
+    LalEnd e = {false, 0, 0.0};
+    int m = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        // LAL's stitching: it joins the backward samples (all but the first two) and the forward ones, and restarts at
+        // the tenth sample from the end of the joined series (or its first)
+        const int n = nb + nf - 1, copy = n - 1 - (n - 1 < 9 ? n - 1 : 9);
+        m = copy >= nb - 2 ? copy - (nb - 2) : -(nb - 1 - copy);
+        lal_state_at(row, slots, r, m * coarse, psi0, y);
+        e = lal_integrate(row.coef, y, dt, omega_end, lal::FINE_ATTEMPTS);
+        if (!e.ok || pass == 1) break;
+        // a forward sample just past the root, within LAL's last steps there: LAL's forward integration decides it
+        if (!(nf * coarse - r[1].t_end < 4.0 * e.h)) break;
+        double y0[lal::NY];
+        const Vec3 s1 = from_j(row, {row.y0[3], row.y0[4], row.y0[5]}), s2 = from_j(row, {row.y0[6], row.y0[7], row.y0[8]});
+        const double v[lal::NY] = {0.0, 1.0 / row.x_ref, 0.0, 0.0, 1.0, s1.x, s1.y, s1.z, s2.x, s2.y, s2.z, 1.0, 0.0, 0.0};
+        for (int i = 0; i < lal::NY; ++i) y0[i] = v[i];
+        const LalEnd f = lal_integrate(row.coef, y0, coarse, omega_end, lal::COARSE_ATTEMPTS);
+        if (!f.ok || f.samples == nf) break;
+        nf = f.samples;
+    }
+    if (e.ok) r[1].last = 10.0 * m + e.samples - 1;
 }
 
 // --------------------------------------------------------------------------------------------- l and G at a frequency
@@ -783,6 +1130,7 @@ struct SpinTaylorHead {
     int count[2];           // the nodes of side 0 and of side 1
     double u_ref;           // u at f_ref, or at the first sample of the tail if that is below f_ref
     double u_end, t_end;    // u and the time at the end of the solve (the root of the energy test, or f_cut)
+    double last;            // the index of LAL's last time sample (spintaylor_end)
     double x0;              // Mf of the first sample of the tail: the nodes above it are the spline of the tail
     double f_max, f_trans, f_switch;    // LAL's end of the inspiral angles, the start of the MRD angles and of gamma
     double alpha[3];        // alpha_MRD = -(a + b / Mf^4 + c / Mf^2)
@@ -851,8 +1199,8 @@ GWSL_HD double gamma_F(const SpinTaylorHead& h, const Nodes& n, double mf, doubl
 // LAL has its solution at the times j dt from f_ref, dt = 0.5 / f_cut, up to its stop, and a natural cubic spline of
 // alpha and cos(beta) through these samples. f_max is one frequency step of the data below the last sample, and the MRD
 // continuation attaches to the spline at 0.97 to 1.00 f_max: in the last intervals, where the natural end of the spline
-// is not the solution. Here: the last TAIL samples before the root of the energy test, from the time of the nodes, and
-// the spline through them with the slope of the solution at the first one. Below the first sample the angles come from
+// is not the solution. Here: LAL's last TAIL samples (spintaylor_end), from the time of the nodes (the last node holds
+// the whole step that passes the root of the test, so LAL's samples past the root are in it), and the spline through them with the slope of the solution at the first one. Below the first sample the angles come from
 // the nodes of the solve, which LAL's spline equals there. From the first sample, the spline replaces the solution:
 // TAIL_NODES nodes with the quartics of l and G through points of the spline.
 struct TailSample {
@@ -879,7 +1227,7 @@ struct TailSpline {
 GWSL_HD TailSample tail_sample(const SpinTaylorRow& row, const SpinTaylorHead& h, const Nodes& n,
                                const NodeSlots& slots, int k) {
     const double dt = 0.5 * PI * row.x_cut;
-    const double tj = (ceil(h.t_end / dt) - (double)(TAIL - k)) * dt;
+    const double tj = (h.last - (double)(TAIL - 1 - k)) * dt;
     // The node that holds this time. Side 1: one of its last nodes, so the search goes down from the last one. Side 0
     // has the times before f_ref (f_ref is then less than TAIL samples before the end).
     const int side = tj < 0.0 ? 0 : 1;
