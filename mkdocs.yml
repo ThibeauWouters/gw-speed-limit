@@ -53,6 +53,7 @@ nav:
       - gwsl.de: reference/de.md
       - gwsl.search: reference/search.md
       - gwsl.relbin: reference/relbin.md
+      - gwsl.calibration: reference/calibration.md
       - gwsl.rungs: reference/rungs.md
       - gwsl.injections: reference/injections.md
       - gwsl.pp: reference/pp.md

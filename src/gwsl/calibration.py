@@ -1,0 +1,177 @@
+"""The calibration uncertainty of the detectors, and its analytic marginalisation.
+
+The LVK analyses model the uncertainty in the calibration of each detector, following bilby, by multiplying the
+waveform in that detector by
+
+    K(f) = (1 + dA(f)) (2 + i dphi(f)) / (2 - i dphi(f)),
+
+where dA and dphi are cubic splines in log f through a set of nodes (10 per detector), whose values have independent
+Gaussian priors, given with the analysis (``calibration_prior``). The splines are linear in the values at the nodes,
+dA(f) = sum_k S_k(f) x_k (``spline_basis``).
+
+Rather than sampling the 20 values of each detector, we marginalise over them analytically in every likelihood call:
+
+1. the mean of the prior is applied exactly, by dividing the data by K at the mean and multiplying the PSD by |K|^2
+   there, i.e. by analysing the data calibrated with the mean of the prior;
+2. the fluctuations about the mean, eps, enter <d | h> and <h | h> to first and second order, and the log likelihood,
+   marginalised over the phase, is expanded to second order in eps and integrated against their Gaussian prior in
+   closed form (``marginal``):
+
+       ln L_marg = ln L(0) + g^T (F + Sigma^-1)^-1 g / 2 - ln det(1 + Sigma F) / 2,
+
+   with g and F the gradient and minus the Hessian of ln L at eps = 0, and Sigma the prior covariance.
+"""
+import re
+
+import jax.numpy as jnp
+import numpy as np
+from jax.scipy.special import i0e, i1e
+
+SHIFT_MAX = 3.0        # the largest shift of the calibration preferred by the data for which the expansion is used
+
+
+def calibration_prior(priors, detectors):
+    """The prior on the calibration of each detector, from the LVK priors of an event (``lvk_metadata.json``).
+
+    Returns:
+        For each detector, the node frequencies [Hz] and the means and standard deviations of the amplitude and
+        phase at the nodes, as arrays: ``{"f", "mu_A", "sigma_A", "mu_phi", "sigma_phi"}``.
+    """
+    out = {}
+    for det in detectors:
+        values = {"frequency": {}, "amplitude": {}, "phase": {}}
+        for name, text in priors.items():
+            match = re.fullmatch(rf"recalib_{det}_(frequency|amplitude|phase)_(\d+)", name)
+            if match is None:
+                continue
+            kind, k = match.group(1), int(match.group(2))
+            form = re.match(r"\s*(\w+)\(", text).group(1)
+            args = dict(re.findall(r"(\w+)=([-+0-9.eE]+)(?=[,)])", text))
+            if kind == "frequency":
+                if form != "DeltaFunction":
+                    raise NotImplementedError(f"the node frequency {name} is {form}, not fixed")
+                values[kind][k] = float(args["peak"])
+            else:
+                if form != "Gaussian":
+                    raise NotImplementedError(f"the prior on {name} is {form}, and only Gaussian is implemented")
+                values[kind][k] = (float(args["mu"]), float(args["sigma"]))
+        n = len(values["frequency"])
+        if n == 0 or any(len(values[k]) != n for k in ("amplitude", "phase")):
+            raise ValueError(f"the calibration prior of {det} is incomplete")
+        a = np.array([values["amplitude"][k] for k in range(n)])
+        p = np.array([values["phase"][k] for k in range(n)])
+        out[det] = {"f": np.array([values["frequency"][k] for k in range(n)]), "mu_A": a[:, 0], "sigma_A": a[:, 1],
+                    "mu_phi": p[:, 0], "sigma_phi": p[:, 1]}
+    return out
+
+
+def _node_matrix(n):
+    """The matrix that gives the second derivatives of the spline at the nodes from its values (LIGO-T2300140)."""
+    t1 = np.zeros((n, n))
+    t1[0, :3] = [-1, 2, -1]
+    t1[-1, -3:] = [-1, 2, -1]
+    t2 = np.zeros((n, n))
+    for i in range(1, n - 1):
+        t1[i, i - 1:i + 2] = [1 / 6, 2 / 3, 1 / 6]
+        t2[i, i - 1:i + 2] = [1, -2, 1]
+    return np.linalg.solve(t1, t2)
+
+
+def spline_basis(f, f_nodes):
+    """The basis S (len(f), n) of the spline through nodes equally spaced in log f, as in bilby: the spline through
+    the values x at the nodes is S @ x."""
+    n = len(f_nodes)
+    log_nodes = np.linspace(np.log10(f_nodes[0]), np.log10(f_nodes[-1]), n)
+    if not np.allclose(log_nodes, np.log10(f_nodes), rtol=0, atol=1e-6):
+        raise ValueError("the nodes are not equally spaced in log f")
+    x = (np.log10(f) - log_nodes[0]) / (log_nodes[1] - log_nodes[0])
+    i = np.clip(np.floor(x).astype(int), 0, n - 2)
+    b = x - i
+    a = 1 - b
+    c, d = (a ** 3 - a) / 6, (b ** 3 - b) / 6
+    m = _node_matrix(n)
+    s = np.zeros((len(f), n))
+    rows = np.arange(len(f))
+    s[rows, i] += a
+    s[rows, i + 1] += b
+    s += c[:, None] * m[i] + d[:, None] * m[i + 1]
+    return s
+
+
+def factor(basis, x_A, x_phi):
+    """K(f) for the values x_A and x_phi at the nodes."""
+    d_A, d_phi = basis @ x_A, basis @ x_phi
+    return (1 + d_A) * (2 + 1j * d_phi) / (2 - 1j * d_phi)
+
+
+def _cho_solve(chol, b):
+    """Solve A x = b for a batch of A = L L^T, with L lower triangular (chol, (batch, n, n)) and b of shape (batch, n)
+    or (batch, n, k)."""
+    from jax.scipy.linalg import solve_triangular
+
+    vector = b.ndim == 2
+    y = solve_triangular(chol, b[..., None] if vector else b, lower=True)
+    x = solve_triangular(jnp.swapaxes(chol, -1, -2), y, lower=False)
+    return x[..., 0] if vector else x
+
+
+def marginal(z_parts, hh_parts, bases, sigma2):
+    """The log likelihood, marginalised over the phase and over the fluctuations of the calibration about the mean of
+    its prior, in closed form.
+
+    Args:
+        z_parts: for each detector, the contributions to <d | h> (complex) at a set of frequencies or bins, whose sum
+            is that detector's <d | h>, with the data calibrated with the mean of the prior.
+        hh_parts: the same for <h | h> (real).
+        bases: for each detector, the basis of the spline at the same frequencies or bins (see ``spline_basis``).
+        sigma2: the prior variances, for each detector those of the amplitude and then of the phase at the nodes,
+            concatenated.
+
+    The matrix F + Sigma^-1, of size 2 n_det n, is block diagonal (one block for the amplitude and one for the phase of
+    each detector) up to a correction of rank two from the curvature of the marginalisation over the phase, so the
+    solve and the determinant reduce, with the Woodbury identity and the matrix determinant lemma, to 2 n_det Cholesky
+    factorisations of n x n blocks and a 2 x 2 system. Where the expansion is not valid, i.e. where F + Sigma^-1 is not
+    positive definite or the calibration preferred by the data is more than ``SHIFT_MAX`` standard deviations from the
+    mean of the prior on any node (both happen only for waveforms that fit the data poorly), the log likelihood at the
+    mean of the prior is returned instead. The computation is in the precision of its inputs.
+    """
+    n = bases[0].shape[-1]
+    z0 = sum(jnp.sum(z) for z in z_parts)
+    h0 = sum(jnp.sum(h) for h in hh_parts)
+    az = jnp.abs(z0)
+    u = z0 / az
+    r = i1e(az) / i0e(az)
+    r_prime = 1 - r / az - r * r
+    gs, ws, vs, blocks = [], [], [], []
+    for d, (z, h, s) in enumerate(zip(z_parts, hh_parts, bases, strict=True)):
+        dz_A = jnp.conj(u) * (s.T @ z)
+        dz_phi = -1j * dz_A
+        w = jnp.concatenate([dz_A.real, dz_phi.real])
+        v = jnp.concatenate([dz_A.imag, dz_phi.imag])
+        g_k = s.T @ h
+        g_kl = (s * h[:, None]).T @ s
+        gs.append(r * w - jnp.concatenate([g_k, jnp.zeros_like(g_k)]))
+        ws.append(w)
+        vs.append(v)
+        s2 = sigma2[2 * n * d:2 * n * (d + 1)]
+        blocks += [g_kl + jnp.diag(1 / s2[:n]), g_kl + jnp.diag(1 / s2[n:])]
+    blocks = jnp.stack(blocks)
+    chol = jnp.linalg.cholesky(blocks)
+
+    def solve(x):
+        xb = x.reshape((blocks.shape[0], n) + x.shape[1:])
+        return _cho_solve(chol, xb).reshape(x.shape)
+
+    g = jnp.concatenate(gs)
+    U = jnp.stack([jnp.concatenate(vs), jnp.concatenate(ws)], 1)
+    C = jnp.stack([r / az, r_prime])
+    d_g, d_u = solve(g), solve(U)
+    K = jnp.eye(2, dtype=g.dtype) - C[:, None] * (U.T @ d_u)
+    shift = d_g + d_u @ jnp.linalg.solve(K, C * (U.T @ d_g))
+    det_k = jnp.linalg.det(K)
+    log_det = (jnp.sum(jnp.log(sigma2)) + 2 * jnp.sum(jnp.log(jnp.diagonal(chol, axis1=1, axis2=2)))
+               + jnp.log(jnp.maximum(det_k, 1e-30)))
+    log_l0 = jnp.log(i0e(az)) + az - 0.5 * h0
+    out = log_l0 + 0.5 * (g @ shift) - 0.5 * log_det
+    ok = (det_k > 0) & (jnp.max(jnp.abs(shift) / jnp.sqrt(sigma2)) < SHIFT_MAX) & jnp.isfinite(out)
+    return jnp.where(ok, out, log_l0)
