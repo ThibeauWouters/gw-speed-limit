@@ -5,9 +5,11 @@
     gwsl publish results --repo-id <namespace>/<name>   add the runs to a dataset on Hugging Face, remaking their cards
     gwsl pp GW150914 --n 100 --out results              draw a set of injections, analyse them and score the P-P test
     gwsl catalogue --class BBH --out results            analyse every event of a class in one process (resumable)
+    gwsl catalogue --preset default --waveform IMRPhenomXPHM-SpinTaylor --out results     the catalogue's settings
     gwsl reweight results                               reweight the runs of a catalogue to the exact likelihood (CPU)
 """
 import argparse
+import json
 import shlex
 import sys
 from pathlib import Path
@@ -58,8 +60,16 @@ def main(argv=None):
                                                   "IMRPhenomXPHM-SpinTaylor"],
                            help="the waveform model (default: that of the class of each event)")
     catalogue.add_argument("--seed", type=int, default=1, help="the random seed of every run (default 1)")
-    catalogue.add_argument("--mc-prior", choices=["search", "lvk"], default="search",
-                           help="the chirp-mass prior: from the search (default) or the LVK range")
+    catalogue.add_argument("--preset", choices=["default", "escalated"],
+                           help="the settings of a catalogue run (gwsl.catalogue.PRESETS), which the options below "
+                           "override")
+    catalogue.add_argument("--mc-prior", choices=["search", "lvk", "auto"],
+                           help="the chirp-mass prior: from the search (the default without a preset), the LVK range, "
+                           "or auto (the LVK range where the event has an LVK prior, else the search's)")
+    catalogue.add_argument("--sampler", help="settings of the sampler of the precessing stages as JSON, e.g. "
+                           "'{\"n_candidates\": 8, \"adapt\": null}' (see gwsl.kernels.latent_nested_sampling)")
+    catalogue.add_argument("--no-pilot", action="store_true", help="the precessing stages before the last run with the "
+                           "settings of the last (no pilot)")
     catalogue.add_argument("--n-live", type=int, help="live points of the last stage (default: that of the rung)")
     catalogue.add_argument("--n-delete", type=int, help="points replaced per iteration in the last stage (default: "
                            "that of the rung)")
@@ -80,11 +90,17 @@ def main(argv=None):
         print(f"{len(out)} events -> {Path(args.folder) / 'exact.json'}", flush=True)
         return
     if args.command == "catalogue":
-        from .catalogue import run_catalogue
+        from .catalogue import PRESETS, run_catalogue
 
-        settings = {k: getattr(args, k) for k in ("n_live", "n_delete", "epsilon") if getattr(args, k) is not None}
+        preset = PRESETS[args.preset] if args.preset else {"mc_prior": "search", "settings": {}}
+        settings = dict(preset["settings"])
+        settings.update({k: getattr(args, k) for k in ("n_live", "n_delete", "epsilon") if getattr(args, k) is not None})
+        if args.sampler:
+            settings.update(json.loads(args.sampler))
+        if args.no_pilot:
+            settings["pilot"] = False
         record = run_catalogue(args.out, args.kind, args.waveform, f"rung{args.rung}", args.seed, args.events,
-                               args.revision, log=lambda m: print(m, flush=True), mc_prior=args.mc_prior, **settings)
+                               args.revision, log=lambda m: print(m, flush=True), mc_prior=args.mc_prior or preset["mc_prior"], **settings)
         p = record["processes"][-1]
         print(f"{len(p['events'])} events in this process: start-up {p['time_startup']:.1f} s, "
               f"{p['time_process']:.1f} s in total -> {Path(args.out) / 'catalogue.json'}", flush=True)

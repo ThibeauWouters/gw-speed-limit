@@ -106,7 +106,7 @@ def read_event(folder):
     folder = Path(folder)
     info = json.loads((folder / "event.json").read_text())
     lvk = json.loads((folder / "lvk_metadata.json").read_text())
-    settings = lvk["settings"]
+    settings = config_settings(lvk["settings"], lvk.get("config"))
     strain, psd = {}, {}
     for det in settings["detectors"]:
         with np.load(folder / info["strain"][det]["path"]) as z:
@@ -116,6 +116,57 @@ def read_event(folder):
     calibration = {det: np.loadtxt(folder / c["envelope"]) for det, c in info.get("calibration", {}).items()
                    if "envelope" in c and (folder / c["envelope"]).exists()}
     return Event(info["event"], list(settings["detectors"]), strain, psd, settings, lvk["priors"], info, calibration)
+
+
+def _frequencies(text):
+    """A frequency setting of a bilby_pipe config: '20', or '{ H1:20, L1:20, waveform: 10.0 }' -> a dict (key 'all'
+    for a single value)."""
+    import re
+
+    text = str(text).strip()
+    if text.startswith("{"):
+        return {k.strip("'\""): float(v) for k, v in re.findall(r"([\w'\"]+)\s*:\s*([-+0-9.eE]+)", text)}
+    try:
+        return {"all": float(text)}
+    except ValueError:
+        return {}
+
+
+def config_settings(settings, config):
+    """The analysis settings of an event, with what the LVK's bilby_pipe config states and the settings leave out or
+    assume.
+
+    - ``waveform_f_min``: the frequency from which the LVK generated the waveform (bilby_pipe's ``minimum_frequency``
+      entry ``waveform``), below the band of the likelihood; for IMRPhenomXPHM-SpinTaylor it sets where the PN
+      integration of the angles starts (and so whether LAL falls back to the MSA angles for heavy binaries). Absent
+      when the config gives none, in which case the waveform starts at the band.
+    - ``tukey_roll_off``: the config's, where the settings assumed a default instead.
+
+    The settings are returned as a new dict; what changed is listed under ``from_config``.
+    """
+    out = dict(settings)
+    config = {k.replace("-", "_"): v for k, v in (config or {}).items()}
+    changed = []
+    wf = _frequencies(config.get("minimum_frequency", "")).get("waveform")
+    if wf is not None and wf < min(out["f_min"].values()):
+        out["waveform_f_min"] = wf
+        changed.append(f"waveform_f_min {wf}")
+    try:
+        roll_off = float(config.get("tukey_roll_off"))
+    except (TypeError, ValueError):
+        roll_off = None
+    if roll_off is not None and abs(roll_off - float(out["tukey_roll_off"])) > 1e-9:
+        changed.append(f"tukey_roll_off {out['tukey_roll_off']} -> {roll_off}")
+        out["tukey_roll_off"] = roll_off
+    if changed:
+        out["from_config"] = changed
+    return out
+
+
+def waveform_f_min(event, fd):
+    """The lowest frequency of the waveform: the LVK's ``waveform_f_min`` (see ``config_settings``) where it is below
+    the band of the data ``fd``, else the start of the band."""
+    return min(float(event.settings.get("waveform_f_min", fd.f[0])), float(fd.f[0]))
 
 
 def segment(x, t0, rate, start, duration):

@@ -66,7 +66,7 @@ N_PHASE = 1024         # points of the grid on which a precessing likelihood is 
 
 
 def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPhenomXPHM", settings=None,
-                          n_phase=N_PHASE, calibration=None):
+                          n_phase=N_PHASE, calibration=None, f_min=None):
     """Build the log likelihood of a precessing waveform with higher modes (IMRPhenomXPHM or
     IMRPhenomXPHM-SpinTaylor), marginalised over the reference phase, for the data of one event.
 
@@ -114,7 +114,7 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPheno
     group = jnp.asarray([[float(m == g) for m in xphm.M_PRIME] for g in (1, 2, 3, 4)])       # (4 groups, 5 modes)
     phases = 2 * jnp.pi * jnp.arange(n_phase) / n_phase
     e = jnp.exp(1j * jnp.arange(1, 5)[:, None] * phases[None, :])                              # (4, n_phase)
-    f_min = float(fd.f[0])
+    f_min = float(fd.f[0] if f_min is None else f_min)          # where the waveform starts (the SpinTaylor angles)
 
     def log_likelihood(p):
         iota, chi_1, chi_2 = lal_frame_spins(p, f_ref)
