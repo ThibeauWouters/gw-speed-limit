@@ -202,6 +202,11 @@ def float32_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_de
         return out.astype(dtype)
 
     log_likelihood.n_bins = len(edges) - 1
+    # what the linear-free time of the fourth rung needs: the bins, the signal-to-noise ratio squared of the fiducial
+    # in each, and its phase at the edges (see ``gwsl.coordinates.linear_free_shift``)
+    f_double = fd.f[edges]
+    log_likelihood.linear_free = {"f_centres": 0.5 * (f_double[1:] + f_double[:-1]), "f_edges": f_double,
+                                  "weights": sum(s[det]["B0"] for det in detectors), "phase": phase}
     return log_likelihood
 
 

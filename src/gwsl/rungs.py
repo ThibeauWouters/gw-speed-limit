@@ -11,6 +11,8 @@ that algorithm according to the device.
             point of the second rung of IMRPhenomD
     rung3   the second rung with the binned likelihood in single precision (for IMRPhenomXPHM, everything after the
             waveform)
+    rung4   the third rung, sampled in coordinates in which the posterior is close to uncorrelated (ln q, the effective
+            spin, the distance scaled by the response, and the linear-free time); IMRPhenomD and IMRPhenomD_NRTidalv2
 
 The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
 a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
@@ -22,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .coordinates import SamplingCoordinates, linear_free_shift, network_weights
 from .data import frequency_domain
 from .detectors import detector, response, sidereal_time
 from .relbin import binned_likelihood, float32_binned_likelihood
@@ -63,6 +66,8 @@ DESCRIPTIONS = {
     "rung2": "the fiducial found from the data (a matched-filter search, then refits between stages of sampling) "
              "and the likelihood with relative binning around it",
     "rung3": "the second rung with the binned likelihood in single precision",
+    "rung4": "the third rung, sampled in coordinates in which the posterior is close to uncorrelated, with the "
+             "linear-free arrival time",
 }
 
 
@@ -91,10 +96,11 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
 
 
 def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings, refit_last=False,
-             relbin=binned_likelihood):
+             relbin=binned_likelihood, coordinates=False):
     """The second rung of an aligned-spin waveform; with ``refit_last``, the fiducial is also refitted after the last
     stage, and the best point of that refit (all of its physical parameters) is returned too. ``relbin`` builds the
-    binned likelihood (``gwsl.relbin.binned_likelihood`` or its single-precision form)."""
+    binned likelihood (``gwsl.relbin.binned_likelihood`` or its single-precision form). With ``coordinates``, each stage
+    samples in the coordinates of ``gwsl.coordinates``, with the linear-free time of its fiducial."""
     w = SETTINGS[waveform]
     n_stages, settings = w["n_stages"], {**w["sampler"], **settings}
     s = event.settings
@@ -102,6 +108,7 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     t_trigger = s["trigger_time"] - fd.t_start
     gmst = sidereal_time(s["trigger_time"])
     dets = {name: detector(name) for name in event.detectors}
+    weights = network_weights(fd, event.detectors)
     bank = template_bank(prior.bounds.M_c, prior.bounds.q_min, **w["bank"])
     search = matched_filter(fd, event.detectors, t_trigger, s["f_ref"], **w["filter"])
     if w["refit"] is None:
@@ -138,8 +145,12 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     for stage in range(n_stages):
         t0 = time.perf_counter()
         likelihood = binned(fiducial, t_detectors)
+        stage_prior = prior
+        if coordinates:
+            shift = linear_free_shift(**likelihood.linear_free, waveform=waveform, f_ref=s["f_ref"])
+            stage_prior = SamplingCoordinates(prior, weights, gmst, shift)
         times_fiducial.append(time.perf_counter() - t0)
-        result = nested_sampling(likelihood, prior, seed=seed + 1000 * stage, log=log, **settings)
+        result = nested_sampling(likelihood, stage_prior, seed=seed + 1000 * stage, log=log, **settings)
         time_compile += result.time_compile
         record = {"n_iterations": result.n_iterations, "log_evidence": result.log_evidence,
                   "time_sampling": result.time_sampling, "fiducial": dict(fiducial),
@@ -274,5 +285,16 @@ def rung3(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     return result, extra
 
 
-RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3}
-TOP = "rung3"
+def rung4(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT, **settings):
+    """The fourth rung: the third rung, sampled in the coordinates of ``gwsl.coordinates`` (ln q, the effective spin
+    and the position along the line of constant effective spin, the distance scaled by the response of the network,
+    and the linear-free time, whose shift is fitted to the fiducial of each stage). The prior is unchanged."""
+    if waveform not in SETTINGS:
+        raise NotImplementedError(f"the fourth rung is not built for {waveform} yet")
+    result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
+                                relbin=float32_binned_likelihood, coordinates=True)
+    return result, extra
+
+
+RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4}
+TOP = "rung4"
