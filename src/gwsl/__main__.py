@@ -4,6 +4,7 @@
     gwsl cards results                                  write the cards of a folder of results
     gwsl publish results --repo-id <namespace>/<name>   add the runs to a dataset on Hugging Face, remaking their cards
     gwsl pp GW150914 --n 100 --out results              draw a set of injections, analyse them and score the P-P test
+    gwsl catalogue --class BBH --out results            analyse every event of a class in one process (resumable)
 """
 import argparse
 import shlex
@@ -11,7 +12,7 @@ import sys
 from pathlib import Path
 
 from .data import REVISION
-from .run import analyse, save
+from .run import Stream, analyse, save
 from .rungs import RUNGS, TOP
 
 
@@ -46,7 +47,30 @@ def main(argv=None):
     pp.add_argument("--out", default="results", help="folder for the results (default ./results)")
     pp.add_argument("--only", nargs="+", type=int, help="analyse only these injections of the set (e.g. 0 1 2)")
     pp.add_argument("--score-only", action="store_true", help="only score the injections analysed so far")
+    catalogue = commands.add_parser("catalogue", help="analyse every event of a class of the dataset in one process, "
+                                    "skipping those already saved (see gwsl.catalogue)")
+    catalogue.add_argument("--class", dest="kind", default="BBH", choices=["BBH", "NSBH", "BNS"],
+                           help="the class of the events (default BBH)")
+    catalogue.add_argument("--events", nargs="+", help="only these events of the class")
+    catalogue.add_argument("--rung", choices=[k.removeprefix("rung") for k in RUNGS], default=TOP.removeprefix("rung"))
+    catalogue.add_argument("--waveform", choices=["IMRPhenomD", "IMRPhenomD_NRTidalv2", "IMRPhenomXPHM",
+                                                  "IMRPhenomXPHM-SpinTaylor"],
+                           help="the waveform model (default: that of the class of each event)")
+    catalogue.add_argument("--seed", type=int, default=1, help="the random seed of every run (default 1)")
+    catalogue.add_argument("--mc-prior", choices=["search", "lvk"], default="search",
+                           help="the chirp-mass prior: from the search (default) or the LVK range")
+    catalogue.add_argument("--out", default="results", help="folder for the results (default ./results)")
+    catalogue.add_argument("--revision", default=REVISION, help=f"revision of the dataset (default {REVISION})")
     args = parser.parse_args(argv)
+    if args.command == "catalogue":
+        from .catalogue import run_catalogue
+
+        record = run_catalogue(args.out, args.kind, args.waveform, f"rung{args.rung}", args.seed, args.events,
+                               args.revision, log=lambda m: print(m, flush=True), mc_prior=args.mc_prior)
+        p = record["processes"][-1]
+        print(f"{len(p['events'])} events in this process: start-up {p['time_startup']:.1f} s, "
+              f"{p['time_process']:.1f} s in total -> {Path(args.out) / 'catalogue.json'}", flush=True)
+        return
     if args.command == "pp":
         _pp(args)
         return
@@ -59,16 +83,22 @@ def main(argv=None):
         else:
             print(c.publish(args.root, args.repo_id, message=args.message, log=log), flush=True)
         return
+    stream = Stream()                   # the events run in this process, reusing what the first compiled
     for event in args.events:
         for seed in args.seeds:
+            clock = stream.event()
             sampler = {k: getattr(args, k) for k in ("n_live", "n_delete", "n_inner_per_dim", "n_steps")
                        if getattr(args, k)}
             result, info = analyse(event, seed, f"rung{args.rung}", args.revision, log=lambda m: print(m, flush=True),
                                    waveform=args.waveform, **sampler)
             info["command"] = shlex.join(["gwsl", *(sys.argv[1:] if argv is None else argv)])
-            path = save(result, info, args.out)
+            path = save(result, info, args.out, clock=clock)
             print(f"{info['event']} seed {seed}: ln Z = {result.log_evidence:.2f} +/- {result.log_evidence_error:.2f}, "
-                  f"{result.n_iterations} iterations, {info['time_total']:.0f} s in total -> {path}", flush=True)
+                  f"{result.n_iterations} iterations, {info['time_total']:.2f} s analysis, {info['time_wall']:.2f} s "
+                  f"wall, {info['n_jax_compiles']} compilations -> {path}", flush=True)
+    summary = stream.summary()
+    print(f"{len(summary['events'])} runs: start-up {summary['time_startup']:.1f} s, "
+          f"{summary['time_process']:.1f} s in total", flush=True)
 
 
 def _pp(args):

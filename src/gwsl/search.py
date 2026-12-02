@@ -94,7 +94,8 @@ def matched_filter(fd, detectors, t_trigger, f_ref, window=WINDOW, f_max=None, b
     if not single:
         args = (jnp.asarray(f), jnp.asarray(weight), jnp.asarray(data), jnp.asarray(np.abs(offset) <= window),
                 jnp.asarray(t), f_ref)
-        return lambda M_c, q, chi: _filter(*args, M_c, q, chi, n_fft=n_fft, batch=batch)
+        return lambda M_c, q, chi: _filter(*args, M_c, q, chi, n_fft=n_fft,
+                                           batch=batch or _batch(len(M_c), len(detectors), n_fft))
 
     # rho^2 is unchanged by dividing the weights by c and the weighted data by sqrt(c), and by any scale of the
     # template, which keeps them within the range of single precision
@@ -108,10 +109,23 @@ def matched_filter(fd, detectors, t_trigger, f_ref, window=WINDOW, f_max=None, b
             args = (jnp.asarray(f, jnp.float32), jnp.asarray(weight, jnp.float32), jnp.asarray(data, jnp.complex64),
                     jnp.asarray(np.abs(offset) <= window), jnp.arange(n_fft, dtype=jnp.int32), np.float32(f_ref))
             template = (jnp.asarray(x, jnp.float32) for x in (M_c, q, chi))
-            rho2, index = _filter(*args, *template, n_fft=n_fft, batch=batch, normalise=True)
+            rho2, index = _filter(*args, *template, n_fft=n_fft, batch=batch or _batch(len(M_c), len(detectors), n_fft),
+                                  normalise=True)
         return rho2.astype(jnp.float64), jnp.asarray(t)[index]
 
     return single_filter
+
+
+FILTER_MEMORY = 2 ** 31    # the bytes that the templates filtered at once may take on the device, about 2 GiB
+
+
+def _batch(n_templates, n_detectors, n_fft):
+    """The number of templates to filter at once: all of them if they fit in ``FILTER_MEMORY``, at 32 bytes for each
+    detector and time of each template (the products with the data and their transforms), and otherwise as many as
+    fit. The templates are filtered independently, so the batches do not change the result; a long segment with a high
+    highest frequency (e.g. 16 s up to 3584 Hz with three detectors) would otherwise need more than 10 GiB."""
+    per_template = 32 * n_detectors * n_fft
+    return None if n_templates * per_template <= FILTER_MEMORY else max(1, FILTER_MEMORY // per_template)
 
 
 @partial(jax.jit, static_argnames=("n_fft", "batch", "normalise"))

@@ -14,7 +14,8 @@ deformabilities of the two stars are sampled in addition. Where the dataset does
 the prior is the one published with the LVK analysis (``PUBLISHED``).
 """
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from functools import lru_cache
 
 import jax
 import jax.numpy as jnp
@@ -28,8 +29,9 @@ PERIODIC = {"azimuth": 2 * np.pi, "psi": np.pi}
 
 
 def _arguments(text, name):
-    """The keyword arguments of a prior written as text by bilby, e.g. ``Uniform(minimum=0, maximum=1, ...)``."""
-    match = re.match(r"\s*(\w+)\((.*)\)\s*$", text)
+    """The kind and keyword arguments of a prior written as text by bilby, e.g. ``Uniform(minimum=0, maximum=1, ...)``
+    (or with its module, ``bilby.gw.prior.UniformInComponentsChirpMass(...)``, as the O4 analyses write it)."""
+    match = re.match(r"\s*(?:[\w.]*\.)?(\w+)\((.*)\)\s*$", text)
     if match is None:
         raise ValueError(f"cannot read the prior on {name}: {text}")
     values = {}
@@ -63,27 +65,78 @@ class Bounds:
     t_c: tuple
 
 
-def lvk_bounds(priors, trigger_time):
-    """Read the ranges of the prior from the LVK priors of an event (``lvk_metadata.json``, ``priors``).
+# The ranges of the prior where the dataset holds no LVK prior (the LALInference analyses of GWTC-2.1): the defaults of
+# those analyses for q, the spins and the distance, the chirp masses of the bank of the search and a window of 0.1 s
+# about the trigger
+DEFAULT_BOUNDS = {"M_c": (4.0, 200.0), "q_min": 0.05, "a_max": 0.99, "d_L": (10.0, 10000.0), "t_c": (-0.1, 0.1)}
 
-    Only the forms of the prior used by the LVK analyses that this code reproduces are accepted, and anything else
-    raises an error rather than being silently replaced.
+
+def _time_prior(priors):
+    """The name of the prior on the arrival time: at the centre of the Earth (``geocent_time``), or at a detector
+    (``H1_time``, ``L1_time``, ...), as the O4 analyses sample it."""
+    names = [k for k in priors if k == "geocent_time" or re.fullmatch(r"[A-Z]\d_time", k)]
+    if len(names) != 1:
+        raise NotImplementedError(f"no single prior on the arrival time: {names}")
+    return names[0]
+
+
+def lvk_bounds(priors, trigger_time):
+    """Read the ranges of the prior from the LVK priors of an event (``lvk_metadata.json``, ``priors``), or take
+    ``DEFAULT_BOUNDS`` where the dataset holds none.
+
+    The analysis keeps one form of prior for every event: masses uniform in the components, spins uniform in
+    magnitude, the distance proportional to d_L^2 and the time uniform, over the ranges of the LVK prior. Where the
+    LVK prior on the distance is uniform in the source frame (``UniformSourceFrame``, as in O4) we take its range and
+    keep d_L^2, and where it is on the arrival time at a detector we take its window as that of the time at the
+    centre of the Earth; ``lvk_prior`` records both, so that a comparison with the LVK posterior can reweight it.
+    Other forms raise an error rather than being silently replaced.
     """
-    expected = {"chirp_mass": "UniformInComponentsChirpMass", "mass_ratio": "UniformInComponentsMassRatio",
-                "a_1": "Uniform", "a_2": "Uniform", "luminosity_distance": "PowerLaw", "geocent_time": "Uniform"}
+    if not priors:
+        return Bounds(**DEFAULT_BOUNDS)
+    expected = {"chirp_mass": ["UniformInComponentsChirpMass"], "mass_ratio": ["UniformInComponentsMassRatio"],
+                "a_1": ["Uniform"], "a_2": ["Uniform"], "luminosity_distance": ["PowerLaw", "UniformSourceFrame"],
+                _time_prior(priors): ["Uniform"]}
     args = {}
-    for name, form in expected.items():
+    for name, forms in expected.items():
         kind, args[name] = _arguments(priors[name], name)
-        if kind != form:
-            raise NotImplementedError(f"the prior on {name} is {kind}, and only {form} is implemented")
-    if args["luminosity_distance"]["alpha"] != 2 or args["a_1"] != args["a_2"] or args["mass_ratio"]["maximum"] != 1:
+        if kind not in forms:
+            raise NotImplementedError(f"the prior on {name} is {kind}, and only {' or '.join(forms)} are implemented")
+    if args["luminosity_distance"].get("alpha", 2) != 2 or args["a_1"] != args["a_2"] or args["mass_ratio"]["maximum"] != 1:
         raise NotImplementedError("only a distance prior proportional to d_L^2, the same prior on both spins and "
                                   "mass ratios up to 1 are implemented")
-    time = args["geocent_time"]
+    time = args[_time_prior(priors)]
     return Bounds(M_c=(args["chirp_mass"]["minimum"], args["chirp_mass"]["maximum"]),
                   q_min=args["mass_ratio"]["minimum"], a_max=args["a_1"]["maximum"],
                   d_L=(args["luminosity_distance"]["minimum"], args["luminosity_distance"]["maximum"]),
                   t_c=(time["minimum"] - trigger_time, time["maximum"] - trigger_time))
+
+
+def lvk_prior(priors, bounds):
+    """What the LVK prior of an event was, where the analysis departs from it (see ``lvk_bounds``): whether the
+    ranges are the defaults, the form of the distance prior and its cosmology, the prior on the time, and the
+    constraints on the component masses, which the analysis records but does not apply, with whether they cut into
+    the prior."""
+    m_1, m_2 = component_masses(bounds.M_c[1], bounds.q_min)[0], component_masses(bounds.M_c[0], bounds.q_min)[1]
+    out = {"source": "LVK" if priors else "defaults", "mass_constraints_cut": bool(m_2 < 1 or m_1 > 1000)}
+    if priors:
+        distance = priors["luminosity_distance"]
+        cosmology = re.search(r"cosmology='?(\w+)", distance)
+        out.update(d_L_prior=_arguments(distance, "luminosity_distance")[0],
+                   d_L_cosmology=cosmology.group(1) if cosmology else None, time_prior=_time_prior(priors),
+                   mass_constraints={k: priors[k] for k in ("mass_1", "mass_2") if k in priors})
+    return out
+
+
+@lru_cache
+def _sky_frame(detectors):
+    """The first detector, and the basis of the sky coordinates about the line from the second detector to the first
+    (see ``Prior``), or for a single detector about its zenith."""
+    first = detector(detectors[0])
+    baseline = first.vertex - detector(detectors[1]).vertex if len(detectors) > 1 else first.vertex
+    e_z = baseline / np.linalg.norm(baseline)
+    e_x = np.cross([0.0, 0.0, 1.0], e_z)
+    e_x /= np.linalg.norm(e_x)
+    return first, np.stack([e_x, np.cross(e_z, e_x), e_z], axis=1)
 
 
 class Prior:
@@ -100,13 +153,8 @@ class Prior:
     """
 
     def __init__(self, bounds, detectors, gmst):
-        self.bounds, self.gmst = bounds, gmst
-        self.first = detector(detectors[0])
-        baseline = self.first.vertex - detector(detectors[1]).vertex
-        e_z = baseline / np.linalg.norm(baseline)
-        e_x = np.cross([0.0, 0.0, 1.0], e_z)
-        e_x /= np.linalg.norm(e_x)
-        self.basis = np.stack([e_x, np.cross(e_z, e_x), e_z], axis=1)
+        self.bounds, self.gmst, self.detectors = bounds, gmst, tuple(detectors)
+        self.first, self.basis = _sky_frame(self.detectors)
         delay = np.linalg.norm(self.first.vertex) / 299792458.0
         self.box = {"M_c": bounds.M_c, "q": (bounds.q_min, 1.0), "chi_1": (-bounds.a_max, bounds.a_max),
                     "chi_2": (-bounds.a_max, bounds.a_max), "d_L": bounds.d_L, "iota": (0.0, np.pi),
@@ -119,11 +167,7 @@ class Prior:
         lo, hi = bounds.d_L
         self.log_norm_d_L = np.log((hi ** 3 - lo ** 3) / 3)
         self.log_norm_t = np.log(bounds.t_c[1] - bounds.t_c[0])
-        # the LVK priors also require 1 <= m_2 <= m_1 <= 1000; we check that this never cuts into the prior here
-        m_1, m_2 = component_masses(bounds.M_c[1], bounds.q_min)[0], component_masses(bounds.M_c[0], bounds.q_min)[1]
-        if m_2 < 1 or m_1 > 1000:
-            raise NotImplementedError("the constraint 1 <= m_2 <= m_1 <= 1000 cuts into the prior of this event")
-        self._log_prior_many = jax.jit(jax.vmap(self.log_prior))
+        # the LVK priors also require 1 <= m_2 <= m_1 <= 1000, which is recorded (see ``lvk_prior``) but not applied
         self.sampled, self.periodic = SAMPLED, PERIODIC
 
     def sky(self, zenith, azimuth):
@@ -176,7 +220,7 @@ class Prior:
             c["azimuth"], c["psi"] = 2 * np.pi * u["azimuth"], np.pi * u["psi"]
             lo, hi = self.box["t_det"]
             c["t_det"] = lo + u["t_det"] * (hi - lo)
-            ok = np.isfinite(np.asarray(self._log_prior_many({k: jnp.asarray(v) for k, v in c.items()})))
+            ok = np.isfinite(np.asarray(_log_prior_many(self, {k: jnp.asarray(v) for k, v in c.items()})))
             for k in SAMPLED:
                 out[k].extend(c[k][ok])
         return {k: np.array(v[:n]) for k, v in out.items()}
@@ -347,7 +391,58 @@ class PrecessingPrior(Prior):
             c["psi"] = np.pi * u["psi"]
             lo, hi = self.box["t_det"]
             c["t_det"] = lo + u["t_det"] * (hi - lo)
-            ok = np.isfinite(np.asarray(self._log_prior_many({k: jnp.asarray(v) for k, v in c.items()})))
+            ok = np.isfinite(np.asarray(_log_prior_many(self, {k: jnp.asarray(v) for k, v in c.items()})))
             for k in self.sampled:
                 out[k].extend(c[k][ok])
         return {k: np.array(v[:n]) for k, v in out.items()}
+
+
+# The priors are pytrees whose leaves are the numbers of an event (the ranges, the sidereal time, the normalisations),
+# and whose structure is what fixes the code (the class, the detectors, the sampled coordinates). A compiled function
+# that takes a prior as an argument is then compiled once for all the events of the same kind, rather than once for
+# each prior, as it would be if the numbers were constants of the function.
+
+def _pytree(cls, numbers, layout):
+    """Register a class of prior as a pytree, with the attributes ``numbers`` as its leaves and ``layout`` as its
+    static structure; the first detector and the basis of the sky follow from the detectors."""
+
+    def flatten(p):
+        aux = tuple(_frozen(getattr(p, k)) for k in layout)
+        return [getattr(p, k) for k in numbers], aux
+
+    def unflatten(aux, leaves):
+        p = object.__new__(cls)
+        for k, v in zip(layout, aux, strict=True):
+            setattr(p, k, _thawed(v))
+        for k, v in zip(numbers, leaves, strict=True):
+            setattr(p, k, v)
+        if "detectors" in layout:
+            p.first, p.basis = _sky_frame(p.detectors)
+        return p
+
+    jax.tree_util.register_pytree_node(cls, flatten, unflatten)
+
+
+def _frozen(x):
+    if isinstance(x, dict):
+        return ("dict", tuple(x.items()))
+    return ("list", tuple(x)) if isinstance(x, list) else ("value", x)
+
+
+def _thawed(x):
+    kind, v = x
+    return dict(v) if kind == "dict" else list(v) if kind == "list" else v
+
+
+jax.tree_util.register_pytree_node(Bounds, lambda b: ([getattr(b, f.name) for f in fields(b)], None),
+                                   lambda _, leaves: Bounds(*leaves))
+_NORMS = ["log_norm_q", "log_norm_M_c", "log_norm_d_L", "log_norm_t"]
+_pytree(Prior, ["bounds", "gmst", "box", *_NORMS], ["detectors", "sampled", "periodic"])
+_pytree(PrecessingPrior, ["bounds", "gmst", "box", *_NORMS], ["detectors", "sampled", "periodic"])
+_pytree(TidalPrior, ["bounds", "lambda_max", "ra", "dec", "box", "log_norm"], ["sampled", "periodic"])
+
+
+@jax.jit
+def _log_prior_many(prior, c):
+    """The log prior density of a batch of points, compiled once for all the priors of the same kind."""
+    return jax.vmap(prior.log_prior)(c)

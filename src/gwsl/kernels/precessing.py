@@ -2,6 +2,7 @@
 equations, as a compiled kernel (``likelihood/precessing.h`` and ``waveforms/xphm/``)."""
 import ctypes
 
+import jax.numpy as jnp
 import numpy as np
 
 from ..calibration import SHIFT_MAX as CALIBRATION_SHIFT_MAX
@@ -20,6 +21,7 @@ class CompiledPrecessingLikelihood:
     def __init__(self, arrays, stage_attributes, n_bins, linear_free):
         register()
         self.arrays, self.stage_attributes, self.n_bins, self.linear_free = arrays, stage_attributes, n_bins, linear_free
+        self.stage_arrays = [jnp.asarray(a) for a in arrays]          # on the device, passed to the compiled stages
 
 
 def _spline_tables(f_edges, f_nodes, basis):
@@ -27,10 +29,10 @@ def _spline_tables(f_edges, f_nodes, basis):
     the place of each bin in its interval of the spline, the first bin of each interval (and the end of the last), and
     K1, KK such that the spline is S_bj = sum_m phi_bm K1[i][m][j] and S_bj S_bk = sum_(m <= m') phi_bm phi_bm'
     KK[i][mm'][jk] (pairs j <= k), checked against the basis of the JAX likelihood."""
-    from ..calibration import _node_matrix
+    from ..calibration import _node_matrix, within_nodes
 
     n = len(f_nodes)
-    centres = 0.5 * (f_edges[1:] + f_edges[:-1])
+    centres = within_nodes(0.5 * (f_edges[1:] + f_edges[:-1]), f_nodes)
     log_nodes = np.linspace(np.log10(f_nodes[0]), np.log10(f_nodes[-1]), n)
     x = (np.log10(centres) - log_nodes[0]) / (log_nodes[1] - log_nodes[0])
     interval = np.clip(np.floor(x).astype(int), 0, n - 2)

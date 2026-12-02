@@ -68,8 +68,10 @@ def calibration_prior(priors, detectors):
 
 # Events whose LVK priors on the calibration are not in the dataset: the prior is built from the released envelope as
 # the analysis built it (the number of nodes, and whether the envelope is a correction of the data or of the template,
-# as in LALInference for GWTC-1).
-ENVELOPE = {"GW170817": {"n": 10, "correction": "template"}}
+# as in LALInference for GWTC-1 and for the LALInference analyses of GWTC-2.1).
+ENVELOPE = {name: {"n": 10, "correction": "template"}
+            for name in ("GW170817", "GW170608", "GW190707_093326", "GW190720_000836", "GW190725_174728",
+                         "GW190728_064510", "GW190924_021846")}
 
 
 def envelope_prior(envelope, f_lo, f_hi, n=10, correction="data"):
@@ -132,6 +134,15 @@ def _node_matrix(n):
     return np.linalg.solve(t1, t2)
 
 
+def within_nodes(f, f_nodes):
+    """The frequencies, with those outside the nodes of a spline (by more than rounding) moved to the nearest end. A
+    detector whose band starts above the lowest frequency of the analysis has no weight there (see
+    ``gwsl.data.frequency_domain``), and its spline is held constant there rather than extrapolated as a cubic."""
+    f = np.asarray(f, float)
+    lo, hi = f_nodes[0] * (1 - 1e-9), f_nodes[-1] * (1 + 1e-9)
+    return np.where(f < lo, f_nodes[0], np.where(f > hi, f_nodes[-1], f))
+
+
 def spline_basis(f, f_nodes):
     """The basis S (len(f), n) of the spline through nodes equally spaced in log f, as in bilby: the spline through
     the values x at the nodes is S @ x."""
@@ -139,7 +150,7 @@ def spline_basis(f, f_nodes):
     log_nodes = np.linspace(np.log10(f_nodes[0]), np.log10(f_nodes[-1]), n)
     if not np.allclose(log_nodes, np.log10(f_nodes), rtol=0, atol=1e-6):
         raise ValueError("the nodes are not equally spaced in log f")
-    x = (np.log10(f) - log_nodes[0]) / (log_nodes[1] - log_nodes[0])
+    x = (np.log10(within_nodes(f, f_nodes)) - log_nodes[0]) / (log_nodes[1] - log_nodes[0])
     i = np.clip(np.floor(x).astype(int), 0, n - 2)
     b = x - i
     a = 1 - b

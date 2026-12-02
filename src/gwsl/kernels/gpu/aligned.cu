@@ -71,9 +71,12 @@ __global__ void density_kernel(Chart c, Tables t, const float* u, int n, int d, 
 
 static ffi::Error density_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Floats points, Floats chart,
                                Floats edges, Floats widths, Floats bins, Floats detectors, Floats basis,
-                               Floats variances, Floats qnm_ringdown, Floats qnm_damping, float f_ref, float df,
-                               float gmst, float inv_scale, float shift_max, float calibration_shift_max,
-                               int32_t waveform, ffi::ResultBuffer<ffi::F32> out) {
+                               Floats variances, Floats qnm_ringdown, Floats qnm_damping, Floats scalars,
+                               float shift_max, float calibration_shift_max, int32_t waveform,
+                               ffi::ResultBuffer<ffi::F32> out) {
+    float v[4];                                     // 1 / the scale of the fiducial, f_ref, df and gmst
+    host_floats(stream, scalars, v, 4);
+    const float inv_scale = v[0], f_ref = v[1], df = v[2], gmst = v[3];
     Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
                       inv_scale, shift_max, calibration_shift_max, waveform);
     StageTables stage;
@@ -126,10 +129,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_density_cuda, gwsl::density_cuda,
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
-                                  .Attr<float>("f_ref")
-                                  .Attr<float>("df")
-                                  .Attr<float>("gmst")
-                                  .Attr<float>("inv_scale")
+                                  .Arg<gwsl::Floats>()  // (4,): 1 / the scale of the fiducial, f_ref, df, gmst
                                   .Attr<float>("shift_max")
                                   .Attr<float>("calibration_shift_max")
                                   .Attr<int32_t>("waveform")

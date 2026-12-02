@@ -209,9 +209,11 @@ static uint64_t seed_of(const ffi::Buffer<ffi::U32>& words) {
 // ------------------------------------------------------------------------------------- the aligned-spin handlers
 // The density ln(L pi V) of points of the unit cube (density.h)
 static ffi::Error density_cpu(Floats points, Floats chart, Floats edges, Floats widths, Floats bins, Floats detectors,
-                              Floats basis, Floats variances, Floats qnm_ringdown, Floats qnm_damping, float f_ref,
-                              float df, float gmst, float inv_scale, float shift_max, float calibration_shift_max,
-                              int32_t waveform, ffi::ResultBuffer<ffi::F32> log_density_out) {
+                              Floats basis, Floats variances, Floats qnm_ringdown, Floats qnm_damping, Floats scalars,
+                              float shift_max, float calibration_shift_max, int32_t waveform,
+                              ffi::ResultBuffer<ffi::F32> log_density_out) {
+    const float* v = scalars.typed_data();          // 1 / the scale of the fiducial, f_ref, df and gmst
+    const float inv_scale = v[0], f_ref = v[1], df = v[2], gmst = v[3];
     Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
                       inv_scale, shift_max, calibration_shift_max, waveform);
     if (chart.element_count() != CHART_SIZE) return ffi::Error::InvalidArgument("the chart has the wrong size");
@@ -224,12 +226,13 @@ static ffi::Error density_cpu(Floats points, Floats chart, Floats edges, Floats 
 
 static ffi::Error de_stage_cpu(Floats u0, Floats l0, Floats log_x0, ffi::Buffer<ffi::U32> seed_words, Floats chart,
                                Floats edges, Floats widths, Floats bins, Floats detectors, Floats basis,
-                               Floats variances, Floats qnm_ringdown, Floats qnm_damping, float f_ref, float df,
-                               float gmst, float inv_scale, float shift_max, float calibration_shift_max,
-                               int32_t waveform, int32_t n_delete, int32_t n_steps, int32_t max_iter, float dlogz,
-                               ffi::ResultBuffer<ffi::S32> iterations, ffi::ResultBuffer<ffi::F32> live_u,
-                               ffi::ResultBuffer<ffi::F32> live_l, ffi::ResultBuffer<ffi::F32> dead_u,
-                               ffi::ResultBuffer<ffi::F32> dead_l) {
+                               Floats variances, Floats qnm_ringdown, Floats qnm_damping, Floats scalars,
+                               float shift_max, float calibration_shift_max, int32_t waveform, int32_t n_delete,
+                               int32_t n_steps, int32_t max_iter, float dlogz, ffi::ResultBuffer<ffi::S32> iterations,
+                               ffi::ResultBuffer<ffi::F32> live_u, ffi::ResultBuffer<ffi::F32> live_l,
+                               ffi::ResultBuffer<ffi::F32> dead_u, ffi::ResultBuffer<ffi::F32> dead_l) {
+    const float* v = scalars.typed_data();          // 1 / the scale of the fiducial, f_ref, df and gmst
+    const float inv_scale = v[0], f_ref = v[1], df = v[2], gmst = v[3];
     Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
                       inv_scale, shift_max, calibration_shift_max, waveform);
     Chart c = chart_from(chart.typed_data());
@@ -254,15 +257,17 @@ static LatentSettings latent_settings(int N, int32_t n_delete, int32_t n_candida
 // One stage of the sampler of gwsl.latent (latent.h)
 static ffi::Error latent_stage_cpu(Floats u0, Floats l0, Floats log_x0, ffi::Buffer<ffi::U32> seed_words, Floats chart,
                                    Floats mirrors, Floats edges, Floats widths, Floats bins, Floats detectors,
-                                   Floats basis, Floats variances, Floats qnm_ringdown, Floats qnm_damping, float f_ref,
-                                   float df, float gmst, float inv_scale, float shift_max, float calibration_shift_max,
-                                   int32_t waveform, int32_t n_delete, int32_t n_candidates, int32_t n_modes,
-                                   int32_t n_blocks, int32_t max_iter, int32_t mode_mask, int32_t adapt, float width,
-                                   float rscale, float dlogz, float initial_blocks, float min_blocks, float target,
-                                   float smooth, float factor, std::string_view head, std::string_view block,
+                                   Floats basis, Floats variances, Floats qnm_ringdown, Floats qnm_damping,
+                                   Floats scalars, float shift_max, float calibration_shift_max, int32_t waveform,
+                                   int32_t n_delete, int32_t n_candidates, int32_t n_modes, int32_t n_blocks,
+                                   int32_t max_iter, int32_t mode_mask, int32_t adapt, float width, float rscale,
+                                   float dlogz, float initial_blocks, float min_blocks, float target, float smooth,
+                                   float factor, std::string_view head, std::string_view block,
                                    ffi::ResultBuffer<ffi::S32> iterations, ffi::ResultBuffer<ffi::F32> live_u,
                                    ffi::ResultBuffer<ffi::F32> live_l, ffi::ResultBuffer<ffi::F32> dead_u,
                                    ffi::ResultBuffer<ffi::F32> dead_l) {
+    const float* v = scalars.typed_data();          // 1 / the scale of the fiducial, f_ref, df and gmst
+    const float inv_scale = v[0], f_ref = v[1], df = v[2], gmst = v[3];
     Tables t = tables(edges, widths, bins, detectors, basis, variances, qnm_ringdown, qnm_damping, f_ref, df, gmst,
                       inv_scale, shift_max, calibration_shift_max, waveform);
     Chart c = chart_from(chart.typed_data());
@@ -359,10 +364,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_density_cpu, gwsl::density_cpu,
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
-                                  .Attr<float>("f_ref")
-                                  .Attr<float>("df")
-                                  .Attr<float>("gmst")
-                                  .Attr<float>("inv_scale")
+                                  .Arg<gwsl::Floats>()  // (4,): 1 / the scale of the fiducial, f_ref, df, gmst
                                   .Attr<float>("shift_max")
                                   .Attr<float>("calibration_shift_max")
                                   .Attr<int32_t>("waveform")
@@ -385,10 +387,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_de_stage_cpu, gwsl::de_stage_cpu,
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
-                                  .Attr<float>("f_ref")
-                                  .Attr<float>("df")
-                                  .Attr<float>("gmst")
-                                  .Attr<float>("inv_scale")
+                                  .Arg<gwsl::Floats>()  // (4,): 1 / the scale of the fiducial, f_ref, df, gmst
                                   .Attr<float>("shift_max")
                                   .Attr<float>("calibration_shift_max")
                                   .Attr<int32_t>("waveform")
@@ -418,10 +417,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_latent_stage_cpu, gwsl::latent_stage_cpu,
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
                                   .Arg<gwsl::Floats>()
-                                  .Attr<float>("f_ref")
-                                  .Attr<float>("df")
-                                  .Attr<float>("gmst")
-                                  .Attr<float>("inv_scale")
+                                  .Arg<gwsl::Floats>()  // (4,): 1 / the scale of the fiducial, f_ref, df, gmst
                                   .Attr<float>("shift_max")
                                   .Attr<float>("calibration_shift_max")
                                   .Attr<int32_t>("waveform")

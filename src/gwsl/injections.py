@@ -172,8 +172,13 @@ def _draw(simulator, bank, parameters, seed, i, snr_min):
             "snr_search": snr, "kept": snr >= snr_min}
 
 
+_SIMULATOR = []           # the simulator of the last event, reused by ``rebuild`` with its compiled signal
+
+
 def rebuild(event, record, seed=SEED):
     """The simulated event of a draw, from its record (see ``draw_set``)."""
+    if not _SIMULATOR or _SIMULATOR[0].event is not event:
+        _SIMULATOR[:] = [Simulator(event)]
     rng = np.random.default_rng([seed, 1, record["draw"]])
     rng.random()
-    return Simulator(event).event_with(record["parameters"], record["phase"], rng)
+    return _SIMULATOR[0].event_with(record["parameters"], record["phase"], rng)

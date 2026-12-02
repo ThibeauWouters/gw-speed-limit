@@ -55,3 +55,13 @@ def test_the_single_precision_filter_finds_the_same_template_and_times_with_nois
     j = np.argmax(double[0].sum(axis=1))
     assert np.argmax(single[0].sum(axis=1)) == j and np.array_equal(single[1][j], double[1][j])
     assert np.allclose(single[0], double[0], rtol=1e-3)
+
+
+def test_the_chirp_mass_prior_from_the_search_spans_the_candidates():
+    from gwsl.rungs import search_mc_range
+
+    M_c = np.array([5.0, 10.0, 20.0, 40.0])
+    rho2 = np.array([7.0, 9.5, 10.0, 6.0]) ** 2          # the candidates are within 2 of the loudest: 10 and 20
+    (lo, hi), (a, b) = search_mc_range(M_c, rho2)
+    assert (lo, hi) == (10.0, 20.0)
+    assert np.isclose(a, 10 * np.exp(-0.25)) and np.isclose(b, 20 * np.exp(0.8))

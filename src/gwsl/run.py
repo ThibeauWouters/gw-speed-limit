@@ -13,6 +13,7 @@ import subprocess
 import time
 from dataclasses import asdict
 from datetime import UTC, datetime
+from functools import lru_cache
 from importlib import metadata
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from . import __version__
 from .data import DATASET, REVISION, Event, event_folder, frequency_domain, read_event
 from .detectors import sidereal_time
 from .likelihood import phase_marginalised_likelihood
-from .prior import PUBLISHED, PrecessingPrior, Prior, TidalPrior, component_masses, lvk_bounds
+from .prior import PUBLISHED, PrecessingPrior, Prior, TidalPrior, component_masses, lvk_bounds, lvk_prior
 from .rungs import RUNGS, TOP
 
 WAVEFORM = "IMRPhenomD"
@@ -51,6 +52,24 @@ def get_event(event, revision=REVISION):
     files = [event.info[kind][det]["path"] for kind in ("strain", "psd") for det in event.detectors]
     source["sha256"] = {name: hashlib.sha256((path / name).read_bytes()).hexdigest() for name in files}
     return event, source
+
+
+def finite_detectors(event):
+    """The event without the detectors whose strain is not finite throughout the analysis segment (e.g. Virgo in
+    GW190720_000836, whose LVK analysis used only the LIGO detectors), and the names of those left out."""
+    from dataclasses import replace
+
+    from .data import segment
+
+    s = event.settings
+    start = s["trigger_time"] + s["post_trigger_duration"] - s["duration"]
+    left_out = [det for det in event.detectors
+                if not np.all(np.isfinite(segment(*event.strain[det], start, s["duration"])[0]))]
+    if not left_out:
+        return event, []
+    if len(left_out) == len(event.detectors):
+        raise ValueError("no detector has finite strain throughout the analysis segment")
+    return replace(event, detectors=[det for det in event.detectors if det not in left_out]), left_out
 
 
 def waveform_of(event):
@@ -129,6 +148,7 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None
     started = _now()
     t0 = time.perf_counter()
     event, data = get_event(event, revision)
+    event, left_out = finite_detectors(event)
     event, waveform, log_likelihood, prior = setup(event, waveform=waveform)
     time_setup = time.perf_counter() - t0
     result, extra = RUNGS[rung](event, log_likelihood, prior, waveform=waveform, seed=seed, log=log, **settings)
@@ -136,17 +156,26 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None
     analysis = {"detectors": event.detectors, "trigger_time": s["trigger_time"], "duration": s["duration"],
                 "post_trigger_duration": s["post_trigger_duration"], "f_min": s["f_min"], "f_max": s["f_max"],
                 "tukey_roll_off": s["tukey_roll_off"], "f_ref": s["f_ref"], "prior": asdict(prior.bounds)}
+    if left_out:
+        analysis["detectors_left_out"] = left_out
+    if "prior_M_c" in extra.get("trigger", {}):        # the chirp-mass prior from the search (see gwsl.rungs)
+        analysis["prior"]["M_c"] = list(extra["trigger"]["prior_M_c"])
+        analysis["mc_prior"] = "search"
     if isinstance(prior, TidalPrior):
         analysis["prior"].update(lambda_max=prior.lambda_max, ra=prior.ra, dec=prior.dec)
+    else:
+        analysis["lvk_prior"] = lvk_prior(event.priors, prior.bounds)
     info = {"event": event.name, "waveform": waveform, "rung": rung, "data": data, "analysis": analysis,
             "code": environment(), "hardware": hardware(), "started": started, "finished": _now(),
             "time_setup": time_setup, **extra}
     return result, info
 
 
+@lru_cache
 def environment():
     """The version and git commit of the code, the versions of Python and of the packages it depends on, the sha256 of
-    ``uv.lock`` in a checkout, and ``XLA_FLAGS``, which can change both the speed and the results of a run."""
+    ``uv.lock`` in a checkout, and ``XLA_FLAGS``, which can change both the speed and the results of a run (found once
+    in a process)."""
     packages = {}
     for name in PACKAGES:
         try:
@@ -159,8 +188,9 @@ def environment():
             "xla_flags": os.environ.get("XLA_FLAGS")}
 
 
+@lru_cache
 def hardware():
-    """The hardware the analysis runs on.
+    """The hardware the analysis runs on (found once in a process).
 
     Returns:
         A dictionary with the platform (``cpu`` or ``gpu``), the name of the chip (e.g. ``NVIDIA RTX 4500 Ada
@@ -182,19 +212,88 @@ def hardware():
             "driver": None if device.platform == "cpu" else _gpu_driver()}
 
 
+# The compilations of JAX in this process, for the record of each event: their number and the time of tracing,
+# lowering and compiling them
+_COMPILES = {"n": 0, "time": 0.0}
+_COMPILE_EVENTS = ("/jax/core/compile/jaxpr_trace_duration", "/jax/core/compile/jaxpr_to_mlir_module_duration",
+                   "/jax/core/compile/backend_compile_duration")
+
+
+def _count_compiles(event, duration, **_):
+    if event in _COMPILE_EVENTS:
+        _COMPILES["time"] += duration
+        _COMPILES["n"] += event == _COMPILE_EVENTS[-1]
+
+
+jax.monitoring.register_event_duration_secs_listener(_count_compiles)
+
+
+def _process_age():
+    """The time since this process started [s], from /proc on Linux (None elsewhere)."""
+    try:
+        start = int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]) / os.sysconf("SC_CLK_TCK")
+        boot = next(float(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime"))
+    except (OSError, ValueError, StopIteration):
+        return None
+    return time.time() - boot - start
+
+
+class Stream:
+    """The times of a process that analyses many events one after the other, with the compiled functions of the
+    first reused by the others.
+
+    ``event()`` starts the clock of an event (before its data are loaded or simulated), and is passed to ``save``,
+    which records in the event's ``result.json`` its wall time to the files saved (``time_wall``) and the time it spent
+    tracing and compiling JAX functions (``time_jax_compile``, ``n_jax_compiles``), next to the time of the analysis
+    itself (``time_total``). ``summary()`` gives the start-up of the process (from its start to that of the first
+    event, mostly imports), its total wall time and the record of each event.
+    """
+
+    def __init__(self):
+        self.t_start = time.perf_counter()
+        age = _process_age()
+        self.time_before = 0.0 if age is None else age            # from the start of the process to this object
+        self.events = []
+
+    def event(self):
+        return _EventClock(self)
+
+    def summary(self):
+        first = self.events[0]["start"] if self.events else 0.0
+        return {"time_startup": self.time_before + first, "time_process": self.time_before + time.perf_counter()
+                - self.t_start, "compiles": dict(_COMPILES), "events": self.events}
+
+
+class _EventClock:
+    def __init__(self, stream):
+        self.stream, self.t0, self.compiles = stream, time.perf_counter(), dict(_COMPILES)
+
+    def record(self):
+        return {"time_wall": time.perf_counter() - self.t0, "time_jax_compile": _COMPILES["time"] - self.compiles["time"],
+                "n_jax_compiles": _COMPILES["n"] - self.compiles["n"]}
+
+    def done(self, info):
+        """Add the record of the event, with what ``info`` says of it, to the stream."""
+        keys = ("time_total", "time_wall", "time_jax_compile", "n_jax_compiles")
+        self.stream.events.append({"event": info["event"], "start": self.t0 - self.stream.t_start,
+                                   **{k: info[k] for k in keys}})
+
+
 def folder(out, event, seed, waveform=WAVEFORM, rung=TOP, label=None):
     """The folder of one run: ``<out>/<event>/<waveform>/<rung>/<hardware label>/seed<seed>``."""
     return Path(out) / event / waveform / rung / (label or hardware()["label"]) / f"seed{seed}"
 
 
-def save(result, info, out, path=None):
+def save(result, info, out, path=None, clock=None):
     """Write the result of a run to its folder under ``out`` (see ``folder``), or to ``path`` if given, and return the
     folder.
 
     ``result.json`` holds the evidence, the number of iterations, the effective sample size, the times, the settings
     of the sampler and ``info``. ``samples.npz`` holds the samples (one array per parameter, in the sampled
     coordinates and in the physical parameters), their posterior weights, their log likelihoods and their log prior
-    densities.
+    densities. With ``clock`` (from ``Stream.event``), ``result.json`` also holds the wall time of the event to its
+    files saved and the compilation it paid (see ``Stream``).
     """
     if path is None:
         path = folder(out, info["event"], result.settings["seed"], info["waveform"], info["rung"],
@@ -203,9 +302,14 @@ def save(result, info, out, path=None):
     summary = {**info, "log_evidence": result.log_evidence, "log_evidence_error": result.log_evidence_error,
                "n_iterations": result.n_iterations, "n_samples": len(result.weights), "ess": float(result.ess),
                "time_sampling": result.time_sampling, "time_compile": result.time_compile, "settings": result.settings}
-    (path / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
     extra = {k: getattr(result, k) for k in ("log_likelihood", "log_prior") if getattr(result, k) is not None}
     np.savez(path / "samples.npz", weights=result.weights, **extra, **result.samples)
+    if clock is not None:
+        times = clock.record()
+        info.update(times)
+        summary.update(times)
+        clock.done(info)
+    (path / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
     return path
 
 

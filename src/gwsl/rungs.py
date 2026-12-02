@@ -27,6 +27,7 @@ a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 st
 for IMRPhenomXPHM-SpinTaylor, whose likelihood is dominated by the integration of the spins.
 """
 import time
+from dataclasses import replace
 
 import jax
 import jax.numpy as jnp
@@ -142,8 +143,9 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
 
 def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings, refit_last=False,
              relbin=binned_likelihood, coordinates=False, de=False, single_loop=False, calibration=False,
-             single_search=False, pilot=None, latent=False, compiled_refit=False):
-    """The second rung of an aligned-spin waveform; with ``refit_last``, the fiducial is also refitted after the last
+             single_search=False, pilot=None, latent=False, compiled_refit=False, mc_prior="lvk"):
+    """The second rung of an aligned-spin waveform (with ``mc_prior="search"``, the chirp-mass prior of
+    ``search_mc_range``); with ``refit_last``, the fiducial is also refitted after the last
     stage, and the best point of that refit (all of its physical parameters) is returned too. ``relbin`` builds the
     binned likelihood (``gwsl.relbin.binned_likelihood`` or its single-precision form). With ``coordinates``, each stage
     samples in the coordinates of ``gwsl.coordinates``, with the linear-free time of its fiducial, and with ``de``,
@@ -163,7 +165,7 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     gmst = sidereal_time(s["trigger_time"])
     dets = {name: detector(name) for name in event.detectors}
     weights = network_weights(fd, event.detectors)
-    bank = template_bank(prior.bounds.M_c, prior.bounds.q_min, **w["bank"])
+    bank = template_bank(SEARCH_MC if mc_prior == "search" else prior.bounds.M_c, prior.bounds.q_min, **w["bank"])
     search = matched_filter(fd, event.detectors, t_trigger, s["f_ref"], single=single_search, **w["filter"])
     extra_relbin = {}
     if calibration:
@@ -186,8 +188,9 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
                                                   t_detectors, waveform=waveform, **w["relbin"], **extra_relbin)
     keys = INTRINSIC[waveform] + EXTRINSIC
 
+    padded = _padded_bank(bank)
     t0 = time.perf_counter()
-    jax.block_until_ready(search(*bank))                                     # compile
+    jax.block_until_ready(search(*padded))                                   # compile
     guess = {"M_c": float(bank[0][0]), "q": float(bank[1][0]), "chi_1": 0.0, "chi_2": 0.0, **w["fiducial"]}
     binned(guess, dict.fromkeys(event.detectors, t_trigger))
     response(dets[event.detectors[0]], 1.0, 0.0, 0.0, gmst)
@@ -196,7 +199,7 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     time_compile = time.perf_counter() - t0
 
     t0 = time.perf_counter()
-    rho2, arrival = (np.asarray(x) for x in search(*bank))
+    rho2, arrival = (np.asarray(x) for x in search(*padded))
     j = int(np.argmax(rho2.sum(axis=1)))
     fiducial = {"M_c": float(bank[0][j]), "q": float(bank[1][j]), "chi_1": float(bank[2][j]),
                 "chi_2": float(bank[2][j]), **w["fiducial"]}
@@ -204,6 +207,9 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     time_search = time.perf_counter() - t0
     trigger = {**fiducial, "snr": float(np.sqrt(rho2[j].sum())), "n_templates": len(bank[0]),
                "t_detectors": {det: t - t_trigger for det, t in t_detectors.items()}}
+    if mc_prior == "search":                # the chirp-mass prior from the search, in place of the LVK range
+        trigger["candidates_M_c"], trigger["prior_M_c"] = search_mc_range(bank[0], rho2.sum(axis=1)[:len(bank[0])])
+        prior = type(prior)(replace(prior.bounds, M_c=trigger["prior_M_c"]), prior.detectors, prior.gmst)
     if log is not None:
         log(f"search: {len(bank[0])} templates in {time_search:.2f} s, M_c {fiducial['M_c']:.4f}, q {fiducial['q']}, "
             f"chi {fiducial['chi_1']}, network SNR {trigger['snr']:.1f}")
@@ -249,6 +255,38 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     return result, extra, (p if refit_last else None)
 
 
+BANK_BLOCK = 256       # the smallest number of templates the bank is filtered in (see ``_padded_bank``)
+
+
+def _padded_bank(bank):
+    """The bank padded to a power of two times ``BANK_BLOCK`` templates with copies of its last one, so that the
+    filter is compiled for a few sizes of bank only (for the events of a catalogue, whose priors differ). Each template
+    is filtered on its own, and the copies come after the template they copy, so the loudest template is unchanged."""
+    n = len(bank[0])
+    pad = BANK_BLOCK * 2 ** max(0, int(np.ceil(np.log2(n / BANK_BLOCK)))) - n
+    return tuple(np.concatenate([b, np.full(pad, b[-1])]) for b in bank)
+
+
+SEARCH_MC = (4.0, 200.0)   # the chirp masses of the bank of the search with a prior from the search [M_sun]
+CANDIDATE_SNR = 2.0        # the templates within this of the loudest network SNR are the candidates of the search
+
+
+def search_mc_range(M_c, rho2):
+    """The chirp-mass prior from the search: uniform in M_c over [M_lo e^-d_lo, M_hi e^d_hi], with M_lo and M_hi the
+    smallest and largest chirp masses of the candidates (the templates whose network SNR is within ``CANDIDATE_SNR`` of
+    the loudest), d_lo = min(0.1 + 0.015 M_lo, 1) and d_hi = min(0.2 + 0.03 M_hi, 1.5). It serves events whose LVK
+    range is wider than needed or not known, and is wider than the LVK range for most events.
+
+    Returns:
+        (M_lo, M_hi) and the range of the prior.
+    """
+    snr = np.sqrt(rho2)
+    candidates = M_c[snr >= snr.max() - CANDIDATE_SNR]
+    lo, hi = float(candidates.min()), float(candidates.max())
+    d_lo, d_hi = min(0.1 + 0.015 * lo, 1.0), min(0.2 + 0.03 * hi, 1.5)
+    return (lo, hi), (float(lo * np.exp(-d_lo)), float(hi * np.exp(d_hi)))
+
+
 def _sample(likelihood, prior, seed, log, settings, de, single_loop=False, double_density=False):
     """One stage of sampling: the nested slice sampler, or the differential-evolution sampler on the box of the
     sampling coordinates, with its loop in double or single precision (``single_loop``); ``double_density`` keeps the
@@ -283,7 +321,7 @@ def from_aligned(p):
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
                      single=False, coordinates=False, de=False, single_loop=False, calibration=False, compiled=False,
-                     **settings):
+                     mc_prior="lvk", **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
     along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
@@ -316,7 +354,10 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
                                                        n_refit, {"sampler": "compiled"}, refit_last=True,
                                                        relbin=kernels.binned_likelihood, coordinates=True, de=True,
                                                        single_loop=True, calibration=True, single_search=True,
-                                                       pilot=PILOT, compiled_refit=True)
+                                                       pilot=PILOT, compiled_refit=True, mc_prior=mc_prior)
+        if mc_prior == "search":
+            prior = type(prior)(replace(prior.bounds, M_c=aligned_extra["trigger"]["prior_M_c"]), prior.detectors,
+                                prior.gmst)
     else:
         aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log,
                                                        n_refit, w["aligned"]["sampler"], refit_last=True,
@@ -544,7 +585,8 @@ def rung11(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=prin
     return rung10(event, log_likelihood, prior, waveform, seed, log, n_refit, **{"adapt": ADAPT, **settings})
 
 
-def rung12(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT_TOP, **settings):
+def rung12(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT_TOP, mc_prior="lvk",
+           **settings):
     """The twelfth rung: the ninth rung with the whole loop of each stage compiled for the device (``gwsl.kernels``):
     the density (the chart, the prior and the likelihood) and the sampler, one call of the kernel a stage. For
     IMRPhenomXPHM (with the angles of the multiple-scale analysis or of the SpinTaylor equations), the aligned-spin
@@ -555,13 +597,13 @@ def rung12(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=prin
     if waveform in PRECESSING:
         return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, single=True,
                                 coordinates=True, de=True, single_loop=True, calibration=True, compiled=True,
-                                **settings)
+                                mc_prior=mc_prior, **settings)
     if waveform not in kernels.WAVEFORMS:
         raise NotImplementedError(f"the twelfth rung is not built for {waveform} yet")
     result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit,
                                 {"sampler": "compiled", **settings}, relbin=kernels.binned_likelihood, coordinates=True,
                                 de=True, single_loop=True, calibration=True, single_search=True, pilot=PILOT,
-                                compiled_refit=True)
+                                compiled_refit=True, mc_prior=mc_prior)
     return result, extra
 
 
