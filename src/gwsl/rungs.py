@@ -9,7 +9,8 @@ that algorithm according to the device.
     rung2   the fiducial found from the data, and relative binning around it: a search gives the first fiducial, and
             the fiducial is refitted between stages of sampling; for IMRPhenomXPHM, the first fiducial is the best
             point of the second rung of IMRPhenomD
-    rung3   the second rung with the binned likelihood in single precision (IMRPhenomD and IMRPhenomD_NRTidalv2)
+    rung3   the second rung with the binned likelihood in single precision (for IMRPhenomXPHM, everything after the
+            waveform)
 
 The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
 a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
@@ -182,7 +183,7 @@ def from_aligned(p):
 
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
-                     **settings):
+                     single=False, **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
     along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
@@ -192,7 +193,8 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
 
     The aligned-spin analysis, the fiducial of each stage and the stages are timed separately, excluding compilation,
     and their sum is the total time of the analysis. The stages of each waveform use the seeds
-    ``seed + 1000 * stage``.
+    ``seed + 1000 * stage``. With ``single``, both binned likelihoods are computed in single precision, as in the
+    third rung.
     """
     from .relbin import precessing_binned_likelihood
     from .run import setup
@@ -201,12 +203,13 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     s = event.settings
     _, aligned, aligned_likelihood, aligned_prior = setup(event, waveform=w["aligned"]["waveform"])
     aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log, n_refit,
-                                                   w["aligned"]["sampler"], refit_last=True)
+                                                   w["aligned"]["sampler"], refit_last=True,
+                                                   relbin=float32_binned_likelihood if single else binned_likelihood)
     time_compile = aligned_result.time_compile
     fd = frequency_domain(event)
     exact = jax.jit(jax.vmap(log_likelihood))
     binned = lambda fiducial: precessing_binned_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], fiducial,
-                                                           **w["relbin"])
+                                                           single=single, **w["relbin"])
     fiducial = from_aligned(best)
 
     t0 = time.perf_counter()
@@ -259,7 +262,11 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
 def rung3(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT, **settings):
     """The third rung: the second rung with the binned likelihood in single precision
     (``gwsl.relbin.float32_binned_likelihood``). The search, the summary data and the refits of the fiducial stay in
-    double precision."""
+    double precision. For IMRPhenomXPHM, the waveform itself also stays in double precision, and everything after it
+    is in single precision (``gwsl.relbin.precessing_binned_likelihood`` with ``single=True``), as is the third rung of
+    IMRPhenomD from which its first fiducial comes."""
+    if waveform in PRECESSING:
+        return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, single=True, **settings)
     if waveform not in SETTINGS:
         raise NotImplementedError(f"the third rung is not built for {waveform} yet")
     result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,

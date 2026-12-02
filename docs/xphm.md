@@ -76,3 +76,28 @@ frequencies.
 ```bash
 gwsl run GW150914 --rung 2 --waveform IMRPhenomXPHM --seeds 1 2 3
 ```
+
+## The third rung
+
+The third rung computes the binned likelihood in single precision, as for IMRPhenomD (see
+[Rung 3](rung3.md)), but only after the waveform: the co-precessing modes, the angles and the twist stay in double
+precision, since the set-up of the angles of the multiple-scale analysis fails in single precision. Everything after
+them (the ratios $u_k$, the time shifts, the sums over the bins, the inner products of the modes and the
+marginalisation over the phase) is in single precision (`gwsl.relbin.precessing_binned_likelihood` with
+`single=True`), with the following changes:
+
+- the time shift enters as the difference between the arrival time and that of the fiducial in each detector;
+- $u_k$ and the summary data of each detector are scaled by $\kappa = \sqrt{\max |B_0|}$, such that the inner
+  products are of order one;
+- the matrix products use the full single precision, since JAX by default uses a reduced precision (TF32, with a
+  10-bit mantissa) for them on recent NVIDIA GPUs, which alone would give errors of about 0.1 in $\ln \mathcal{L}$.
+
+The first fiducial comes from the third rung of IMRPhenomD. On simulated data with a precessing signal (network
+signal-to-noise ratio of about 25), at 256 points around it, the single-precision likelihood differs from the
+double-precision one by a standard deviation of $8 \times 10^{-5}$ and at most $5 \times 10^{-4}$, and by at most
+$1.5 \times 10^{-4}$ within 20 of the largest $\ln \mathcal{L}$. Since the waveform dominates the cost of a likelihood
+call, the gain in speed is expected to be small.
+
+```bash
+gwsl run GW150914 --rung 3 --waveform IMRPhenomXPHM --seeds 1 2 3
+```
