@@ -44,7 +44,7 @@ def bucket(row):
 
 
 def run_catalogue(out, kind="BBH", waveform=None, rung=TOP, seed=1, events=None, revision=REVISION, log=print,
-                  mc_prior="search"):
+                  mc_prior="search", **settings):
     """Analyse the events of a class of the dataset (or those named in ``events``) in this process, in groups of the
     same shapes, skipping those already saved under ``out``, and keep ``<out>/catalogue.json`` up to date.
 
@@ -59,6 +59,9 @@ def run_catalogue(out, kind="BBH", waveform=None, rung=TOP, seed=1, events=None,
         log: a function to report progress, or None.
         mc_prior: "search" for the chirp-mass prior from the search (``gwsl.rungs.search_mc_range``), the same rule
             for every event, or "lvk" for the range of the LVK prior.
+        **settings: settings of the analysis that differ from those of the rung (e.g. ``n_live`` and ``n_delete`` of
+            the last stage, or ``epsilon``, the phase tolerance of the bins of a precessing waveform; see
+            ``gwsl.rungs.rung12``), the same for every event and recorded with each process.
 
     Returns:
         The record of the catalogue (the contents of ``catalogue.json``).
@@ -72,6 +75,8 @@ def run_catalogue(out, kind="BBH", waveform=None, rung=TOP, seed=1, events=None,
     path = Path(out) / "catalogue.json"
     record = json.loads(path.read_text()) if path.exists() else {"events": {}, "processes": []}
     process = {"started": _now(), "rung": rung, "waveform": waveform, "n_buckets": len(shapes), "events": []}
+    if settings:
+        process["settings"] = settings
     record["processes"].append(process)
     label = hardware()["label"]
     for row in rows:
@@ -84,7 +89,8 @@ def run_catalogue(out, kind="BBH", waveform=None, rung=TOP, seed=1, events=None,
         entry = {"bucket": shapes.index(bucket(row)), "shape": dict(zip(SHAPE, bucket(row), strict=True)),
                  "waveform": model, "path": str(target)}
         try:
-            result, info = analyse(name, seed, rung, revision, log=None, waveform=waveform, mc_prior=mc_prior)
+            result, info = analyse(name, seed, rung, revision, log=None, waveform=waveform, mc_prior=mc_prior,
+                                   **settings)
             save(result, info, out, target, clock=clock)
             entry.update(status="done", log_evidence=result.log_evidence, log_evidence_error=result.log_evidence_error,
                          n_iterations=result.n_iterations, snr=info["trigger"]["snr"], n_bins=info["n_bins"],
