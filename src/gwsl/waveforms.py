@@ -8,10 +8,18 @@ frequency, such that the time and phase are set later by the detector response a
 Every model is also available in ``WAVEFORMS`` as a function of the frequencies, a dictionary of parameters and the
 reference frequency, together with ``INTRINSIC``, the parameters that set the shape of its waveform (as opposed to
 the distance, orientation, sky position and time, which only scale, rotate and shift it).
+
+For the likelihood in single precision, ``AMPLITUDE_PHASE`` gives the (2, 2) mode of each model as an amplitude and a
+phase, h = A exp(i Psi), at a distance of 1 Mpc and face on, from which the polarisations follow as
+h_+ = h (1 + cos^2 iota) / 2 and h_x = -i h cos iota.
 """
 import jax.numpy as jnp
+from ripplegw.conversions import Mc_eta_to_ms
+from ripplegw.waveforms.cbc.IMRPhenom_NRTidal import IMRPhenomD_NRTidalv2 as nrtidal
 from ripplegw.waveforms.cbc.IMRPhenom_NRTidal.IMRPhenomD_NRTidalv2 import gen_IMRPhenomD_NRTidalv2_hphc
+from ripplegw.waveforms.cbc.IMRPhenomD import IMRPhenomD as phenomd_
 from ripplegw.waveforms.cbc.IMRPhenomD.IMRPhenomD import gen_IMRPhenomD_hphc
+from ripplegw.waveforms.cbc.IMRPhenomD.IMRPhenomD_utils import get_coeffs
 
 
 def symmetric_mass_ratio(q):
@@ -53,6 +61,33 @@ WAVEFORMS = {
     "IMRPhenomD_NRTidalv2": lambda f, p, f_ref: phenomd_nrtidalv2(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"],
                                                                   p["lambda_1"], p["lambda_2"], p["d_L"], p["iota"],
                                                                   f_ref),
+}
+
+
+def phenomd_amplitude_phase(f, M_c, q, chi_1, chi_2, f_ref):
+    """The amplitude and phase of the (2, 2) mode of IMRPhenomD at 1 Mpc, in the precision of the parameters."""
+    m_1, m_2 = Mc_eta_to_ms(jnp.stack([M_c, symmetric_mass_ratio(q)]))
+    theta = jnp.stack([m_1, m_2, chi_1, chi_2])
+    coeffs = get_coeffs(theta)
+    extrinsic = jnp.array([1.0, 0.0, 0.0], theta.dtype)
+    return (phenomd_._amplitude_of(f, theta, extrinsic, coeffs),
+            phenomd_._phase_of(f, theta, extrinsic, coeffs, f_ref))
+
+
+def phenomd_nrtidalv2_amplitude_phase(f, M_c, q, chi_1, chi_2, lambda_1, lambda_2, f_ref):
+    """The amplitude and phase of the (2, 2) mode of IMRPhenomD_NRTidalv2 at 1 Mpc, in the precision of the
+    parameters."""
+    m_1, m_2 = Mc_eta_to_ms(jnp.stack([M_c, symmetric_mass_ratio(q)]))
+    theta = jnp.stack([m_1, m_2, chi_1, chi_2, lambda_1, lambda_2])
+    extrinsic = jnp.array([1.0, 0.0, 0.0], theta.dtype)
+    amplitude, phase = nrtidal._bbh_amp_psi(f, theta, extrinsic, f_ref)
+    return nrtidal._amplitude_of(f, theta, extrinsic, amplitude), nrtidal._phase_of(f, theta, phase)
+
+
+AMPLITUDE_PHASE = {
+    "IMRPhenomD": lambda f, p, f_ref: phenomd_amplitude_phase(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"], f_ref),
+    "IMRPhenomD_NRTidalv2": lambda f, p, f_ref: phenomd_nrtidalv2_amplitude_phase(
+        f, p["M_c"], p["q"], p["chi_1"], p["chi_2"], p["lambda_1"], p["lambda_2"], f_ref),
 }
 INTRINSIC = {"IMRPhenomD": ["M_c", "q", "chi_1", "chi_2"],
              "IMRPhenomD_NRTidalv2": ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2"]}
