@@ -1,0 +1,62 @@
+# The catalogue
+
+`gwsl catalogue` analyses every event of a class in the dataset (by default the binary black holes) in one process,
+compiling each function once for each group of events with the same shapes (`gwsl.catalogue`). The catalogue of
+IMRPhenomXPHM-SpinTaylor at rung 12 is made in four steps, each a command (`gwsl.workflow`).
+
+## 1. Two seeds at the default settings
+
+```bash
+gwsl catalogue run --preset default --waveform IMRPhenomXPHM-SpinTaylor --seed 1 --out cat/seed1
+gwsl catalogue run --preset default --waveform IMRPhenomXPHM-SpinTaylor --seed 2 --out cat/seed2
+gwsl reweight cat/seed1 && gwsl reweight cat/seed2                       # the exact likelihood, on the CPU
+gwsl catalogue compare cat/seed1 --jobs 8 && gwsl catalogue compare cat/seed2 --jobs 8
+```
+
+The presets (`gwsl.catalogue.PRESETS`) are
+
+| | default | escalated |
+|---|---|---|
+| live points, replaced per iteration | 4096, 1024 | 8192, 2048 |
+| blocks of moves per iteration | 2 x (I + 11 G) | 2 x (I + 23 G) |
+| candidates per move | 8 | 12 |
+| modes (k-means, 4) in | phi_jl, cos_theta_jn | phi_jl, cos_theta_jn, zenith, azimuth |
+| phase tolerance of the bins | 0.05 | 0.05 |
+| pilot stages | none | none |
+| chirp-mass prior | the LVK's range where the event has an LVK prior, the search's otherwise | the same |
+
+`gwsl catalogue run` is also `gwsl catalogue` without an action, and its options override those of a preset.
+
+`gwsl catalogue compare` compares each run with the LVK posterior of its event, both on the prior of our run
+(`gwsl.compare`): the largest Jensen-Shannon divergence over M_c, q, chi_eff, chi_p, d_L, theta_jn, ra and dec, before
+and after the reweighting to the exact likelihood, the ESS fraction of that reweighting, and ln Z under the exact
+likelihood taken to the LVK prior, against the LVK's ln BF (`dlnz`).
+
+## 2. Escalation
+
+```bash
+gwsl catalogue escalate cat                                              # -> cat/escalate.txt
+gwsl catalogue run --preset escalated --waveform IMRPhenomXPHM-SpinTaylor --seed 1 --events $(cat cat/escalate.txt) \
+    --out cat/escalated/seed1                                            # and seed 2; then reweight and compare both
+```
+
+The seeds of an event disagree when the largest JSD between their posteriors under the exact likelihood is above 30
+millibits, or their ln Z under the exact likelihood differ by more than 0.5. Those events run again at the escalated
+preset, both seeds.
+
+## 3. The chosen run and the flags
+
+```bash
+gwsl catalogue summarise cat         # -> summary_rows.json, escalate.txt, escalation_rows.json, decisions.json, summary.md
+```
+
+The run of an event is seed 1 at the default settings, or seed 1 at the escalated settings if the event was escalated,
+unless the escalated run's ESS fraction is below 0.9 while the default's is not. A run is flagged for a largest JSD
+against the LVK (after the reweighting) above 50 millibits (`jsd>50mbit`), an ESS fraction below 0.9 (`ess<0.9`), a
+detector of the LVK analysis without usable data here (`detector_left_out`), or over 1% of its posterior in the outer
+1% of its chirp-mass prior (`mc_rail`). `decisions.json` holds, for each event, the flags of each run and the chosen
+run.
+
+`summarise` reads the folders `seed1`, `seed2` and `escalated/{seed1,seed2}` of the root by default, or those given by
+`--seed1`, `--seed2` and `--escalated` (several folders of escalated runs, each with `seed1` and `seed2`). The paths of
+the runs in `catalogue.json` are relative to the folder the catalogue was run from (`--root`).
