@@ -305,3 +305,65 @@ def phase_terms(y, gram, basis, sigma2, e):
                      - 0.5 * jnp.sum(jnp.log(s2)))
         ok = ok & (jnp.max(jnp.abs(shift) / jnp.sqrt(s2)[None], axis=1) < SHIFT_MAX)
     return jnp.where(ok & jnp.isfinite(out), out, 0.0)
+
+
+def conditional_nodes(y, gram, basis, sigma2, e):
+    """The posterior of the fluctuations of the calibration of one detector about the mean of its prior, conditional on
+    the source parameters, at each phase: the Gaussian whose integral ``phase_terms`` takes, with the same arguments.
+
+    At a phase, the log likelihood is quadratic in the fluctuations eps (to second order, as the marginal assumes), and
+    eps has the posterior N(M^-1 g, M^-1), with the amplitude and the phase independent (``phase_terms``). Over the
+    phase it is the mixture of these with the posterior weights of the phases (``draw_nodes``).
+
+    Returns:
+        The mean (phases, 2 nodes) and the covariance (phases, 2, nodes, nodes) of the fluctuations of the amplitude
+        and then of the phase at the nodes; where the expansion is not valid (``phase_terms``) the mean is not finite.
+    """
+    from jax import lax
+
+    highest = lax.Precision.HIGHEST
+    n = basis.shape[1]
+    z = jnp.matmul(e.T, y, precision=highest)
+    t = jnp.einsum("pj,pab->jab", basis, gram, precision=highest)
+    q = jnp.einsum("pj,pk,pab->abjk", basis, basis, gram, precision=highest)
+    w = jnp.conj(e)[:, None, :] * e[None, :, :]
+    hh = jnp.real(jnp.einsum("abn,jab->nj", w, t, precision=highest))
+    h = jnp.real(jnp.einsum("abn,abjk->njk", w, q, precision=highest))
+    means, covs = [], []
+    for g, s2 in ((jnp.real(z) - hh, sigma2[:n]), (-jnp.imag(z), sigma2[n:])):
+        chol = jnp.linalg.cholesky(h + jnp.diag(1 / s2)[None])
+        eye = jnp.broadcast_to(jnp.eye(n, dtype=chol.dtype), chol.shape)
+        cov = _cho_solve(chol, eye)
+        mean = jnp.einsum("pjk,pk->pj", cov, g)
+        ok = jnp.max(jnp.abs(mean) / jnp.sqrt(s2)[None], axis=1) < SHIFT_MAX
+        means.append(jnp.where(ok[:, None], mean, jnp.nan))
+        covs.append(cov)
+    return jnp.concatenate(means, axis=1), jnp.stack(covs, axis=1)
+
+
+def draw_nodes(log_l, conditional, prior, rng):
+    """One draw of the values at the nodes of every detector from their posterior conditional on the source
+    parameters: a phase drawn with weights exp(log_l), then the values from the Gaussian at that phase.
+
+    Args:
+        log_l: (phases,) the log likelihood at each phase, with the calibration marginal.
+        conditional: for each detector, the mean and covariance of ``conditional_nodes``.
+        prior: the prior on the calibration (``calibration_prior``), whose means are added.
+        rng: a ``numpy.random.Generator``.
+
+    Returns:
+        For each detector, ``(x_A, x_phi)``, the values of the amplitude and the phase at the nodes, and the phase.
+    """
+    log_l = np.asarray(log_l, float)
+    p = np.exp(log_l - log_l.max())
+    j = rng.choice(len(p), p=p / p.sum())
+    out = {}
+    for det, (mean, cov) in conditional.items():
+        mean, cov = np.asarray(mean[j], float), np.asarray(cov[j], float)
+        n = cov.shape[-1]
+        if not np.all(np.isfinite(mean)):           # the expansion is not valid here: the prior (no correction)
+            mean, cov = np.zeros(2 * n), np.stack([np.diag(prior[det]["sigma_A"] ** 2),
+                                                   np.diag(prior[det]["sigma_phi"] ** 2)])
+        eps = [rng.multivariate_normal(mean[k * n:(k + 1) * n], cov[k]) for k in range(2)]
+        out[det] = (prior[det]["mu_A"] + eps[0], prior[det]["mu_phi"] + eps[1])
+    return out, j
