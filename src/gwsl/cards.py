@@ -15,9 +15,16 @@ times, and the agreement between the runs. The layout is as follows:
 
 A card depends only on the runs in the folder of its setup (and on the data of the event, from the dataset), so adding
 runs to a setup and remaking its card is all that is needed to update it, whoever made the runs and whenever.
+
+A rerun of a seed with other settings or code goes in ``seed<N>-<variant>`` (e.g. ``seed1-escalated``) next to
+``seed<N>``, and the card says what its runs do differently. Where a run has been reweighted to the exact likelihood
+(``exact.npz``, see ``gwsl.reweight``), its posterior and evidence are those of the exact likelihood. The grey reference
+under the runs is the previous rung of the same waveform, or with ``reference="lvk"`` the LVK posterior of the event
+reweighted to the prior of the runs (``gwsl.lvk``).
 """
 import csv
 import json
+import textwrap
 from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
@@ -29,9 +36,11 @@ from .run import _commit
 from .rungs import DESCRIPTIONS
 
 PARAMETERS = ["M_c", "q", "chi_1", "chi_2", "d_L", "iota", "ra", "dec", "psi", "t_c"]
+PRECESSING = ["M_c", "q", "chi_eff", "chi_p", "d_L", "theta_jn", "ra", "dec", "psi", "t_c"]   # those of the card
 LABELS = {"M_c": r"$\mathcal{M}$ [M$_\odot$]", "q": r"$q$", "chi_1": r"$\chi_1$", "chi_2": r"$\chi_2$",
           "d_L": r"$d_L$ [Mpc]", "iota": r"$\iota$", "ra": r"$\alpha$", "dec": r"$\delta$", "psi": r"$\psi$",
-          "t_c": r"$t_c - t_{\rm trig}$ [ms]"}
+          "t_c": r"$t_c - t_{\rm trig}$ [ms]", "chi_eff": r"$\chi_{\rm eff}$", "chi_p": r"$\chi_p$",
+          "theta_jn": r"$\theta_{JN}$"}
 LINESTYLES = ["-", "--", ":", "-."]   # one per kind of hardware; each run has its own colour
 N_DRAWS = 200          # posterior draws for the waveform reconstruction
 N_JSD = 5000           # equal-weight samples per run for the Jensen-Shannon divergences
@@ -41,7 +50,8 @@ def find_runs(root):
     """Every run under ``root``, as a list of dictionaries with the folder of the run (``dir``) and its
     ``result.json`` (``info``), sorted by setup, hardware and seed."""
     runs = [{"dir": p.parent, "info": json.loads(p.read_text())} for p in Path(root).glob("*/*/*/*/seed*/result.json")]
-    return sorted(runs, key=lambda r: (*setup_of(r), r["info"]["hardware"]["label"], r["info"]["settings"]["seed"]))
+    return sorted(runs, key=lambda r: (*setup_of(r), r["info"]["hardware"]["label"], variant(r),
+                                       r["info"]["settings"]["seed"]))
 
 
 def setup_of(run):
@@ -50,14 +60,57 @@ def setup_of(run):
     return i["event"], i["waveform"], i["rung"]
 
 
+def variant(run):
+    """The variant of a rerun, from its folder ``seed<N>-<variant>``, or "" for a run in ``seed<N>``."""
+    return run["dir"].name.partition("-")[2]
+
+
+def parameters(waveform):
+    """The parameters on the card of a waveform: for the precessing ones, the effective spins rather than the six
+    spin parameters."""
+    return PRECESSING if waveform.startswith("IMRPhenomXPHM") else PARAMETERS
+
+
 def load_samples(run, keys=PARAMETERS):
-    """The samples of the physical parameters of a run (``t_c`` in ms), and their normalised weights."""
+    """The samples of the physical parameters of a run (``t_c`` in ms), and their normalised weights: those of the
+    exact likelihood where the run has been reweighted to it (``exact.npz``). For a precessing waveform every sampled
+    parameter is kept (the reconstruction needs them), with chi_eff and chi_p."""
+    from .rungs import PRECESSING_PARAMETERS
+
+    precessing = "chi_eff" in keys
     with np.load(run["dir"] / "samples.npz") as z:
-        x = {k: np.asarray(z[k], dtype=float) for k in keys}
+        x = {k: np.asarray(z[k], dtype=float) for k in (PRECESSING_PARAMETERS if precessing else keys)}
         w = np.asarray(z["weights"], dtype=float)
+    if (run["dir"] / "exact.npz").exists():
+        with np.load(run["dir"] / "exact.npz") as e:
+            x = {k: v[e["index"]] for k, v in x.items()}
+            w = np.asarray(e["weights"], dtype=float)
+    if precessing:
+        x["chi_eff"], x["chi_p"] = effective_spins(x)
     if "t_c" in x:
         x["t_c"] = 1e3 * x["t_c"]
     return x, w / w.sum()
+
+
+def effective_spins(x):
+    """chi_eff and the single-spin chi_p, as in the LVK releases, from the spin magnitudes and tilts."""
+    q = x["q"]
+    chi_eff = (x["a_1"] * np.cos(x["tilt_1"]) + q * x["a_2"] * np.cos(x["tilt_2"])) / (1 + q)
+    chi_p = np.maximum(x["a_1"] * np.sin(x["tilt_1"]), (4 * q + 3) / (4 + 3 * q) * q * x["a_2"] * np.sin(x["tilt_2"]))
+    return chi_eff, chi_p
+
+
+def evidence(run):
+    """The log evidence of a run and its error, and the ESS fraction of its reweighting to the exact likelihood:
+    those of the exact likelihood where the run has been reweighted to it, else the sampler's (and no ESS)."""
+    from .reweight import exact_evidence
+
+    if "exact" not in run:
+        run["exact"] = exact_evidence(run["dir"])
+    e, i = run["exact"], run["info"]
+    if e is None:
+        return i["log_evidence"], i["log_evidence_error"], None
+    return e["log_evidence_exact"], e["log_evidence_exact_error"], e["ess_fraction"]
 
 
 def equal_weight(x, w, n, rng):
@@ -100,7 +153,7 @@ def reconstruction(run, draws, rng):
 
     from .data import frequency_domain
     from .detectors import OMEGA_EARTH, detector, project, response, sidereal_time
-    from .run import get_event
+    from .run import finite_detectors, get_event
     from .waveforms import phenomd
 
     data = run["info"]["data"]
@@ -110,29 +163,33 @@ def reconstruction(run, draws, rng):
         event, _ = get_event(data["source"])
     else:
         return None
+    event, _ = finite_detectors(event)
     s = event.settings
     fd = frequency_domain(event)
     f = jnp.asarray(fd.f)
     gmst = sidereal_time(s["trigger_time"])
     t_trigger = s["trigger_time"] - fd.t_start
     dets = [detector(name) for name in event.detectors]
-
-    def signal(p):
-        h_plus, h_cross = phenomd(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"], p["d_L"], p["iota"], s["f_ref"])
-        out = []
-        for det in dets:
-            f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])
-            out.append(project(f, h_plus, h_cross, f_plus, f_cross, t_trigger + p["t_c"] + delay))
-        return jnp.stack(out)
-
-    p = {k: jnp.asarray(v) for k, v in draws.items()}
-    p["t_c"] = p["t_c"] / 1e3
-    h = np.asarray(jax.jit(jax.vmap(signal))(p))
     weight = np.stack([4 * fd.df / fd.psd[det] for det in event.detectors])
     d = np.stack([fd.data[det] for det in event.detectors])
-    d_h = np.sum(np.conj(d) * weight * h, axis=(1, 2))
-    phase = rng.vonmises(-np.angle(d_h), np.abs(d_h))
-    h = h * np.exp(1j * phase)[:, None, None]
+    p = {k: jnp.asarray(v) for k, v in draws.items()}
+    p["t_c"] = p["t_c"] / 1e3
+
+    if run["info"]["waveform"].startswith("IMRPhenomXPHM"):
+        h = _precessing_signals(run["info"], event, fd, p, d, weight, rng)
+    else:
+        def signal(p):
+            h_plus, h_cross = phenomd(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"], p["d_L"], p["iota"], s["f_ref"])
+            out = []
+            for det in dets:
+                f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])
+                out.append(project(f, h_plus, h_cross, f_plus, f_cross, t_trigger + p["t_c"] + delay))
+            return jnp.stack(out)
+
+        h = np.asarray(jax.jit(jax.vmap(signal))(p))
+        d_h = np.sum(np.conj(d) * weight * h, axis=(1, 2))
+        phase = rng.vonmises(-np.angle(d_h), np.abs(d_h))
+        h = h * np.exp(1j * phase)[:, None, None]
     out = {}
     duration = s["duration"]
     for j, det in enumerate(event.detectors):
@@ -144,6 +201,59 @@ def reconstruction(run, draws, rng):
     return out
 
 
+def _precessing_signals(info, event, fd, p, d, weight, rng):
+    """The signal of each draw in each detector for a precessing waveform with higher modes, with the phase drawn from
+    its conditional posterior: as in ``gwsl.likelihood.precessing_likelihood``, the signal is sum_m R_m exp(i m phi),
+    so the likelihood of each phase on a grid follows from <d | R_m> and <R_m | R_m'>."""
+    import jax
+    import jax.numpy as jnp
+
+    from . import xphm, xphm_st
+    from .data import waveform_f_min
+    from .detectors import OMEGA_EARTH, detector, response, sidereal_time
+    from .likelihood import N_PHASE
+    from .prior import component_masses, lal_frame_spins
+    from .rungs import PRECESSING_PARAMETERS
+
+    s = event.settings
+    f = jnp.asarray(fd.f)
+    if info["waveform"] == "IMRPhenomXPHM":
+        pieces = xphm.mode_pieces
+    else:                                   # the static settings of the SpinTaylor angles, as in the run
+        prior = info["analysis"]["prior"]
+        f_min = waveform_f_min(event, fd)
+        total_mass = sum(component_masses(prior["M_c"][0], 1.0))
+        eta = prior["q_min"] / (1 + prior["q_min"]) ** 2
+        static = xphm_st.settings(f_min, s["f_ref"], fd.df, float(fd.f[-1]), 0.99 * total_mass, 0.99 * eta)
+        pieces = lambda *args: xphm_st.mode_pieces(*args, f_min, fd.df, **static)
+    dets = [detector(name) for name in event.detectors]
+    gmst = sidereal_time(s["trigger_time"])
+    t_trigger = s["trigger_time"] - fd.t_start
+    group = jnp.asarray([[float(m == g) for m in xphm.M_PRIME] for g in (1, 2, 3, 4)])
+
+    def modes(p):
+        iota, chi_1, chi_2 = lal_frame_spins(p, s["f_ref"])
+        m_1, m_2 = component_masses(p["M_c"], p["q"])
+        h, t_plus, t_cross, _ = pieces(m_1, m_2, chi_1, chi_2, p["d_L"], iota, 0.0, f, s["f_ref"])
+        out = []
+        for det in dets:
+            f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])
+            shift = jnp.exp(-2j * jnp.pi * f * (t_trigger + p["t_c"] + delay))
+            out.append(group @ (h * (f_plus * t_plus + f_cross * t_cross)) * shift)
+        return jnp.stack(out)
+
+    r = np.asarray(jax.jit(lambda q: jax.lax.map(modes, q, batch_size=10))({k: p[k] for k in PRECESSING_PARAMETERS}))
+    z = np.einsum("dn,xdmn,dn->xm", np.conj(d), r, weight)                            # <d | R_m>, (draws, 4)
+    g = np.einsum("xdmn,xdkn,dn->xmk", np.conj(r), r, weight)                          # <R_m | R_k>
+    phases = 2 * np.pi * np.arange(N_PHASE) / N_PHASE
+    e = np.exp(1j * np.arange(1, 5)[:, None] * phases[None, :])                        # (4, phases)
+    log_l = np.real(z @ e) - 0.5 * np.real(np.einsum("mp,xmk,kp->xp", np.conj(e), g, e))
+    prob = np.exp(log_l - log_l.max(axis=1, keepdims=True))
+    pick = np.array([rng.choice(N_PHASE, p=row / row.sum()) for row in prob])
+    phi = phases[pick] + rng.uniform(0, 2 * np.pi / N_PHASE, len(pick))
+    return np.einsum("xdmn,xm->xdn", r, np.exp(1j * np.arange(1, 5)[None, :] * phi[:, None]))
+
+
 def _whiten(x, i0, norm, n):
     """The whitened time series of a Fourier transform held from frequency bin i0 on, for a segment of n samples, in
     units of the standard deviation of the noise (norm is the square root of S_n T / 2)."""
@@ -153,13 +263,13 @@ def _whiten(x, i0, norm, n):
 
 
 
-def compare(runs, samples, rng):
+def compare(runs, samples, rng, keys=PARAMETERS):
     """The pooled equal-weight samples of all the runs, and for each parameter the largest Jensen-Shannon divergence
     between the one-dimensional marginals of any two runs [bits], with the two runs."""
     draws = [equal_weight(x, w, N_JSD, rng) for x, w in samples]
     pooled = _pool(draws)
     worst = {}
-    for k in PARAMETERS:
+    for k in keys:
         pairs = [(jsd(draws[a][k], draws[b][k]), a, b) for a, b in combinations(range(len(runs)), 2)]
         worst[k] = max(pairs) if pairs else None
     return pooled, worst
@@ -177,27 +287,50 @@ def find_reference(root, event, waveform, rung):
     return {"name": _rung(previous), "runs": runs} if runs else None
 
 
-def _reference(reference, rng):
-    """The pooled equal-weight samples, evidences and total times of the runs of a reference."""
-    samples = [load_samples(r) for r in reference["runs"]]
-    pooled = _pool([equal_weight(x, w, N_JSD, rng) for x, w in samples])
-    z = np.array([r["info"]["log_evidence"] for r in reference["runs"]])
-    spread = np.std(z, ddof=1) if len(z) > 1 else reference["runs"][0]["info"]["log_evidence_error"]
+def lvk_reference(runs):
+    """The reference of a setup in the LVK's posterior for its event, reweighted to the prior of its runs."""
+    return {"name": "LVK", "lvk": runs[0]["info"]}
+
+
+def _reference(reference, rng, keys=PARAMETERS):
+    """The pooled equal-weight samples, evidence (or None), total times and description of a reference."""
+    if "lvk" in reference:
+        from .lvk import reweighted
+
+        lvk = reweighted(reference["lvk"])
+        x = dict(lvk["samples"])
+        x["chi_eff"], x["chi_p"] = effective_spins(x)
+        x["t_c"] = 1e3 * x["t_c"]
+        z, dz = lvk["log_bayes_factor"], lvk["log_bayes_factor_error"]
+        text = (f"Reference: the LVK posterior ({lvk['analysis']}), reweighted to the prior of the runs (ESS "
+                f"{lvk['ess']:,.0f})" + (f", with ln BF = {z:.2f} +/- {dz or 0:.2f} on that prior" if z is not None
+                                         else "; the LVK released no evidence on this prior"))
+        return {**reference, "label": "LVK, reweighted to our prior", "text": text,
+                "pooled": equal_weight({k: x[k] for k in keys}, lvk["weights"], N_JSD, rng),
+                "log_evidence": z, "log_evidence_spread": dz or 0.0, "times": {}}
+    samples = [load_samples(r, keys) for r in reference["runs"]]
+    pooled = _pool([equal_weight({k: x[k] for k in keys}, w, N_JSD, rng) for x, w in samples])
+    z = np.array([evidence(r)[0] for r in reference["runs"]])
+    spread = np.std(z, ddof=1) if len(z) > 1 else evidence(reference["runs"][0])[1]
     times = {}
     for r in reference["runs"]:
         times.setdefault(r["info"]["hardware"]["label"], []).append(_total(r["info"]))
-    return {**reference, "pooled": pooled, "log_evidence": float(z.mean()), "log_evidence_spread": float(spread),
-            "times": {label: float(np.median(t)) for label, t in times.items()}}
+    text = (f"Reference: {reference['name']} ({_count(len(reference['runs']), 'run')}), with ln Z = {z.mean():.2f} "
+            f"+/- {spread:.2f}")
+    return {**reference, "label": reference["name"], "text": text, "pooled": pooled, "log_evidence": float(z.mean()),
+            "log_evidence_spread": float(spread), "times": {label: float(np.median(t)) for label, t in times.items()}}
 
 
 def card(runs, folder, reference=None, rng=None):
     """Make the card of a setup from its runs: ``card.pdf`` and ``card.png`` in ``folder``.
 
-    The ``reference`` (see ``find_reference``) is drawn in grey under the runs, with the Jensen-Shannon divergence of
-    all the runs together against it, its evidence, and its total time on the same hardware.
+    The ``reference`` (see ``find_reference`` and ``lvk_reference``) is drawn in grey under the runs, with the
+    Jensen-Shannon divergence of all the runs together against it, its evidence, and its total time on the same
+    hardware.
     """
     import corner
     from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
     from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, MaxNLocator, NullFormatter
 
     from .plotting import C, use_style
@@ -205,11 +338,11 @@ def card(runs, folder, reference=None, rng=None):
     rng = np.random.default_rng(0) if rng is None else rng
     plt = use_style()
     tex = plt.rcParams["text.usetex"]
-    keys = PARAMETERS
+    keys = parameters(runs[0]["info"]["waveform"])
     K = len(keys)
-    samples = [load_samples(r) for r in runs]
-    pooled, worst = compare(runs, samples, rng)
-    ref = _reference(reference, rng) if reference else None
+    samples = [load_samples(r, keys) for r in runs]
+    pooled, worst = compare(runs, samples, rng, keys)
+    ref = _reference(reference, rng, keys) if reference else None
     to_ref = {k: jsd(pooled[k], ref["pooled"][k]) for k in keys} if ref else None
     i = rng.choice(len(pooled["M_c"]), N_DRAWS, replace=False)
     rec = reconstruction(runs[0], {k: v[i] for k, v in pooled.items()}, rng)
@@ -218,6 +351,7 @@ def card(runs, folder, reference=None, rng=None):
     style = {label: LINESTYLES[j % len(LINESTYLES)] for j, label in enumerate(labels)}
     info = runs[0]["info"]
     differ = _differences(runs)
+    variants = any(variant(r) for r in runs)
 
     # the page is laid out in inches from the top left; the top holds the text and the table of runs, the bottom the
     # corner plot (left) and the reconstruction, evidences, times and agreement between the runs (right)
@@ -226,7 +360,7 @@ def card(runs, folder, reference=None, rng=None):
     y_table = 1.25 + 0.24 * len(settings) + 0.15
     y_bottom = y_table + row * (len(runs) + 1) + 0.45
     n_det = len(info["analysis"]["detectors"])
-    right = [("rec", 1.25 * n_det + 0.15), ("runs", 1.9), ("table", row * (K + 1) + 0.1)]
+    right = [("rec", 1.25 * n_det + 0.15), ("runs", 1.9 + 0.5 * variants), ("table", row * (K + 1) + 0.1)]
     side = sum(h for _, h in right) + 0.75 * len(right)
     H = y_bottom + max(9.2, side + 0.25) + 0.3
     fig = plt.figure(figsize=(W, H))
@@ -253,6 +387,10 @@ def card(runs, folder, reference=None, rng=None):
                       range=ranges, bins=30, smooth=1.0, levels=(0.68, 0.95), color=C["reference"],
                       plot_datapoints=False, fill_contours=True, max_n_ticks=3, label_kwargs={"fontsize": 15},
                       labelpad=0.1, hist_kwargs={"density": True, "histtype": "stepfilled", "alpha": 0.5, "lw": 0})
+    if ref:
+        fig.legend(handles=[Patch(color=C["reference"], alpha=0.5, lw=0, label=_tex(ref["label"], tex))],
+                   loc="upper right", bbox_to_anchor=((x0 + size) / W, 1 - (y0 - 0.05) / H), fontsize=12,
+                   frameon=False)
     for r, (x, w), c in zip(runs, samples, colours, strict=True):
         label = r["info"]["hardware"]["label"]
         corner.corner(np.column_stack([x[k] for k in keys]), weights=w, fig=fig, labels=[LABELS[k] for k in keys],
@@ -284,16 +422,22 @@ def card(runs, folder, reference=None, rng=None):
         fig.text(0.5 / W, 1 - (1.3 + 0.24 * j) / H, text, fontsize=10.5, va="top", color=c)
 
     # the runs
-    cols = [("", 0.5), ("Hardware", 0.8), ("Seed", 5.0), (r"$\ln Z$", 5.6), ("Iterations", 7.0), ("ESS", 8.0),
-            ("Total", 8.9), ("Compilation", 10.0), ("JAX", 11.2), ("Code", 12.0), ("Finished", 13.2)]
+    exact = any(evidence(r)[2] is not None for r in runs)
+    cols = [("", 0.5), ("Hardware", 0.8), ("Seed", 4.0 if variants else 5.0), (r"$\ln Z$", 5.6), ("Iterations", 7.0),
+            ("ESS", 8.0), ("Total", 8.9), ("Compilation", 10.0), ("JAX", 11.2), ("Code", 12.0), ("Finished", 13.2)]
+    if exact:          # the ESS of the reweighting to the exact likelihood, and narrower columns after it
+        cols = cols[:6] + [("Exact ESS", 8.8), ("Total", 10.0), ("Compilation", 10.9), ("JAX", 12.0), ("Code", 12.6),
+                           ("Finished", 13.6)]
     rows = []
     for r in runs:
         i_ = r["info"]
-        rows.append(["", _tex(_chip(i_["hardware"]), tex), str(i_["settings"]["seed"]),
-                     rf"${i_['log_evidence']:.2f} \pm {i_['log_evidence_error']:.2f}$", str(i_["n_iterations"]),
-                     f"{i_['ess']:,.0f}", _duration(_total(i_)), _duration(i_["time_compile"]),
-                     i_["code"].get("packages", {}).get("jax", "-"), f"{(i_['code']['commit'] or 'unknown')[:7]}",
-                     i_["finished"][:16].replace("T", " ")])
+        z, dz, ess = evidence(r)
+        rows.append(["", _tex(_chip(i_["hardware"]), tex), _tex(_seed(r), tex), rf"${z:.2f} \pm {dz:.2f}$",
+                     str(i_["n_iterations"]), f"{i_['ess']:,.0f}"] + ([f"{ess:.3f}" if ess is not None else "-"]
+                                                                       if exact else [])
+                    + [_duration(_total(i_)), _duration(i_["time_compile"]),
+                       i_["code"].get("packages", {}).get("jax", "-"), f"{(i_['code']['commit'] or 'unknown')[:7]}",
+                       i_["finished"][:16].replace("T", " ")])
     _table(fig, W, H, cols, rows, y_table, row, 16.0, fontsize=10.5)
     for j, r in enumerate(runs):
         y = 1 - (y_table + row * (j + 1.5)) / H
@@ -337,19 +481,20 @@ def card(runs, folder, reference=None, rng=None):
         for r in runs:
             if r["info"]["hardware"]["label"] == label:
                 xs.append(pos)
-                ticks.append(str(r["info"]["settings"]["seed"]))
+                ticks.append(_tex(_seed(r), tex))
                 pos += 1
         pos += 1
     ordered = [r for label in labels for r in runs if r["info"]["hardware"]["label"] == label]
     t = np.array([_total(r["info"]) for r in ordered])
     for xx, r in zip(xs, ordered, strict=True):
         c = colours[runs.index(r)]
-        a.errorbar(xx, r["info"]["log_evidence"], r["info"]["log_evidence_error"], fmt="o", color=c, ms=5, lw=1.5)
+        a.errorbar(xx, *evidence(r)[:2], fmt="o", color=c, ms=5, lw=1.5)
         b.plot(xx, _total(r["info"]), "o", color=c, ms=5)
-    if ref:
+    if ref and ref["log_evidence"] is not None:
         z, dz = ref["log_evidence"], ref["log_evidence_spread"]
         a.axhspan(z - dz, z + dz, color=C["reference"], alpha=0.3, lw=0)
         a.axhline(z, color=C["reference"], lw=1.0)
+        a.text(0.02, 0.96, _tex(ref["name"], tex), transform=a.transAxes, fontsize=9, color=C["reference"], va="top")
         start = 0
         for label in labels:
             n = sum(r["info"]["hardware"]["label"] == label for r in runs)
@@ -367,12 +512,12 @@ def card(runs, folder, reference=None, rng=None):
     b.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
     b.yaxis.set_minor_formatter(NullFormatter())
     for ax in (a, b):
-        ax.set_xticks(xs, ticks)
+        ax.set_xticks(xs, ticks, rotation=90 if variants else 0)
         ax.set_xlim(-0.8, pos - 1.2)
         ax.set_xlabel("seed", fontsize=13)
         ax.tick_params(labelsize=9)
         ax.minorticks_off()
-    y += 1.9 + 0.75
+    y += 1.9 + 0.75 + 0.5 * variants
 
     cols = [("Parameter", xr), ("Median, 90\\%" if tex else "Median, 90%", xr + 1.45),
             ("Largest JSD [bits]", xr + 2.75)] + ([(f"JSD to {ref['name']} [bits]", xr + 4.2)] if ref else [])
@@ -388,7 +533,9 @@ def card(runs, folder, reference=None, rng=None):
                                     f"{_count(len(runs), 'run')} in {info['event']}/{info['waveform']}/{info['rung']}. "
                                     "Each colour is one run and each line style one kind of hardware, and the contours "
                                     "hold 68 and 95 per cent of each run's posterior"
-                                    + (f", with {ref['name']} in grey" if ref else "") + ".\nThe signal is reconstructed from "
+                                    + (f", with {ref['label']} in grey" if ref else "")
+                                    + (" (posteriors and ln Z under the exact likelihood)" if exact else "")
+                                    + ".\nThe signal is reconstructed from "
                                     f"{N_DRAWS} draws from all the runs together, with the phase drawn from its "
                                     "conditional posterior, and the largest JSD is between the one-dimensional marginals "
                                     f"of any two runs, from {N_JSD} samples of each.", tex), fontsize=9,
@@ -424,15 +571,18 @@ def _settings_lines(info, differ, tex, runs=(), ref=None):
     """The lines that say what was run and what it is compared with, with a warning if the runs do not share it."""
     from .plotting import C
 
-    a, d, s = info["analysis"], info["data"], info["settings"]
+    plain = [r for r in runs if not variant(r)] or list(runs)
+    a, d, s = plain[0]["info"]["analysis"], info["data"], plain[0]["info"]["settings"]
     data = (f"{d['source']} at {d['revision']} (commit {d['commit'][:12]})" if "revision" in d else
             f"read from {d['source']}")
     lines = [(f"Data: {data}; {'+'.join(a['detectors'])}; a {a['duration']:g} s segment ending "
              f"{a['post_trigger_duration']:g} s after the trigger time, GPS {a['trigger_time']}; the band {_band(a)}; "
              f"a reference frequency of {a['f_ref']:g} Hz."),
              f"Prior: {_prior(a['prior'])}.",
-             "Sampler: " + ", ".join(f"{k} = {v}" for k, v in s.items() if k != "seed") + ".",
-             f"{_rung(info['rung']).capitalize()}: {DESCRIPTIONS.get(info['rung'], info['rung'])}."]
+             "Sampler: " + ", ".join(f"{k} = {v}" for k, v in s.items() if k not in PER_RUN) + "."]
+    if info["rung"] in DESCRIPTIONS:
+        lines.append(f"{_rung(info['rung']).capitalize()}: {DESCRIPTIONS[info['rung']]}.")
+    lines += _variant_lines(runs, plain[0])
     if ref:
         speed = []
         for label in dict.fromkeys(r["info"]["hardware"]["label"] for r in runs):
@@ -440,10 +590,8 @@ def _settings_lines(info, differ, tex, runs=(), ref=None):
                 mine = np.median([_total(r["info"]) for r in runs if r["info"]["hardware"]["label"] == label])
                 name = _chip(next(r["info"]["hardware"] for r in runs if r["info"]["hardware"]["label"] == label))
                 speed.append(f"{ref['times'][label] / mine:.1f} times faster on the {name}")
-        lines.append(f"Reference: {ref['name']} ({_count(len(ref['runs']), 'run')}), with ln Z = "
-                     f"{ref['log_evidence']:.2f} +/- {ref['log_evidence_spread']:.2f}"
-                     + (f"; this rung is {', '.join(speed)} (median total time)" if speed else "") + ".")
-    out = [(_tex(line, tex), "k") for line in lines]
+        lines.append(ref["text"] + (f"; this rung is {', '.join(speed)} (median total time)" if speed else "") + ".")
+    out = [(_tex(part, tex), "k") for line in lines for part in textwrap.wrap(line, 215, subsequent_indent="    ")]
     if differ:
         out.append((_tex(f"Warning: the runs do not all share the same {', '.join(differ)}.", tex), C["comparison"]))
     return out
@@ -469,10 +617,13 @@ def _chip(hw):
 def setup_readme(folder, runs):
     """The README of a setup, which shows the card."""
     event, waveform, rung = setup_of(runs[0])
+    reruns = sorted({variant(r) for r in runs} - {""})
     text = (f"# {event}: {waveform}, {_rung(rung)}\n\n"
             f"Every run of {waveform} at {_rung(rung)} on {event}: {_count(len(runs), 'run')} on "
             f"{_count(len({r['info']['hardware']['label'] for r in runs}), 'kind')} of hardware. The card is "
-            "[card.pdf](card.pdf), and each run is in `<hardware>/seed<N>/`.\n\n![The card](card.png)\n")
+            "[card.pdf](card.pdf), and each run is in `<hardware>/seed<N>/`"
+            + (f" (the reruns in `<hardware>/seed<N>-<variant>/`: {', '.join(reruns)})" if reruns else "")
+            + ".\n\n![The card](card.png)\n")
     (folder / "README.md").write_text(text)
 
 
@@ -485,29 +636,44 @@ def event_card(root, event, setups):
     (Path(root) / event / "README.md").write_text("\n".join(lines) + "\n")
 
 
-def dataset_card(root, setups, repo_id=None):
-    """Write the README of the whole folder, and ``runs.csv``."""
+LADDER = """The runs of the ladder of [gw-speed-limit](https://github.com/speed-limits/gw-speed-limit), i.e. every rung of every
+ladder, each run with several seeds and on several kinds of hardware, so that both the posteriors and the run times
+can be compared."""
+
+
+def dataset_card(root, setups, repo_id=None, title="gw-speed-limit: the ladder", about=LADDER, notes=""):
+    """Write the README of the whole folder, and ``runs.csv``. The ``title``, the paragraph ``about`` the runs and
+    the ``notes`` after the layout (Markdown) say what the folder is; by default, the ladder."""
     root = Path(root)
     repo_id = repo_id or "<namespace>/<name>"
-    columns = ["event", "waveform", "rung", "hardware", "seed", "log_evidence", "log_evidence_error", "n_iterations",
-               "ess", "time_total", "time_sampling", "time_compile", "code_commit", "data_revision", "finished", "path"]
+    columns = ["event", "waveform", "rung", "hardware", "seed", "variant", "log_evidence", "log_evidence_error",
+               "log_evidence_exact", "log_evidence_exact_error", "ess_exact", "n_iterations", "ess", "time_total",
+               "time_sampling", "time_compile", "code_commit", "data_revision", "finished", "path"]
     with open(root / "runs.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(columns)
         for s in setups:
             for r in s["runs"]:
                 i = r["info"]
+                z, dz, ess = evidence(r)
+                exact = [f"{z:.4f}", f"{dz:.4f}", f"{ess:.4f}"] if ess is not None else ["", "", ""]
                 w.writerow([i["event"], i["waveform"], i["rung"], i["hardware"]["label"], i["settings"]["seed"],
-                            f"{i['log_evidence']:.4f}", f"{i['log_evidence_error']:.4f}", i["n_iterations"],
-                            f"{i['ess']:.1f}", f"{_total(i):.2f}", f"{i['time_sampling']:.2f}", f"{i['time_compile']:.2f}",
-                            i["code"]["commit"], i["data"].get("revision", i["data"]["source"]), i["finished"],
-                            _rel(r["dir"], root)])
+                            variant(r), f"{i['log_evidence']:.4f}", f"{i['log_evidence_error']:.4f}", *exact,
+                            i["n_iterations"], f"{i['ess']:.1f}", f"{_total(i):.2f}", f"{i['time_sampling']:.2f}",
+                            f"{i['time_compile']:.2f}", i["code"]["commit"], i["data"].get("revision", i["data"]["source"]),
+                            i["finished"], _rel(r["dir"], root)])
     n_runs = sum(len(s["runs"]) for s in setups)
     example = (f"root = snapshot_download(\"{repo_id}\", repo_type=\"dataset\", allow_patterns=\"{setups[0]['event']}/"
                f"{setups[0]['waveform']}/{setups[0]['rung']}/*\")") if setups else ""
+    extra = ""
+    if any((r["dir"] / "exact.npz").exists() for s in setups for r in s["runs"]):
+        extra += "\n  exact.npz                                the posterior reweighted to the exact likelihood (gwsl reweight)"
+    if any(variant(r) for s in setups for r in s["runs"]):
+        extra += ("\n<event>/<waveform>/<rung>/<hardware>/seed<N>-<variant>/"
+                  "\n                                           a rerun of seed N with other settings or code, as above")
     text = f"""---
 license: cc-by-4.0
-pretty_name: gw-speed-limit, the ladder
+pretty_name: {title.replace(":", ",")}
 tags:
 - gravitational-waves
 - parameter-estimation
@@ -518,11 +684,9 @@ configs:
     path: runs.csv
 ---
 
-# gw-speed-limit: the ladder
+# {title}
 
-The runs of the ladder of [gw-speed-limit](https://github.com/speed-limits/gw-speed-limit), i.e. every rung of every
-ladder, each run with several seeds and on several kinds of hardware, so that both the posteriors and the run times
-can be compared. The data for every event come from
+{about} The data for every event come from
 [speed-limits/lvk-catalogue](https://huggingface.co/datasets/speed-limits/lvk-catalogue), and every run records the
 revision of the dataset it used. At present there {'is' if len(setups) == 1 else 'are'} {_count(len(setups), 'setup')}
 and {_count(n_runs, 'run')}:
@@ -540,7 +704,7 @@ runs.csv                                   one row per run
 <event>/<waveform>/<rung>/card.pdf         every run of a setup on one page (card.png is the same page)
 <event>/<waveform>/<rung>/<hardware>/seed<N>/
   result.json                              what was run and on what, the evidence and the run times
-  samples.npz                              samples, posterior weights, log likelihoods and log priors
+  samples.npz                              samples, posterior weights, log likelihoods and log priors{extra}
 ```
 
 The hardware folders are named by a short label of the chip, e.g. `rtx-4500-ada` or `a100-sxm4-80gb` for a GPU, and
@@ -552,30 +716,51 @@ from huggingface_hub import snapshot_download
 {example}
 ```
 
-The cards are made from the runs alone by `gwsl cards`.
-"""
+The cards are made from the runs by `gwsl cards`.
+""" + (f"\n{notes.strip()}\n" if notes else "")
     (root / "README.md").write_text(text)
 
 
-def build(root, repo_id=None, only=None, log=print):
+def build(root, repo_id=None, only=None, log=print, reference="rung", jobs=1, **readme):
     """Make the card of every setup under ``root`` (or only of the setups in ``only``, a set of (event, waveform,
-    rung)), and the READMEs of the events and of the folder."""
+    rung)), and the READMEs of the events and of the folder (``readme``: the arguments of ``dataset_card``).
+
+    The reference of each card is the previous rung (``reference="rung"``) or the LVK posterior (``"lvk"``). With
+    ``jobs`` > 1 the cards are made in that many processes."""
     runs = find_runs(root)
-    setups = []
+    setups, todo = [], []
     for key in sorted({setup_of(r) for r in runs}):
         mine = [r for r in runs if setup_of(r) == key]
         folder = Path(root).joinpath(*key)
         if only is None or key in only:
-            if log:
-                log(f"{'/'.join(key)}: {_count(len(mine), 'run')}")
-            card(mine, folder, find_reference(root, *key))
-            setup_readme(folder, mine)
+            ref = lvk_reference(mine) if reference == "lvk" else find_reference(root, *key)
+            todo.append((key, mine, folder, ref))
         setups.append({"event": key[0], "waveform": key[1], "rung": key[2], "runs": mine, "folder": folder,
                        "hardware": _by_hardware(mine)})
+    if jobs > 1:
+        from multiprocessing import get_context
+
+        with get_context("spawn").Pool(jobs) as pool:
+            for key, n in pool.imap_unordered(_setup_card, todo):
+                if log:
+                    log(f"{'/'.join(key)}: {_count(n, 'run')}")
+    else:
+        for item in todo:
+            if log:
+                log(f"{'/'.join(item[0])}: {_count(len(item[1]), 'run')}")
+            _setup_card(item)
     for event in sorted({s["event"] for s in setups}):
         event_card(root, event, [s for s in setups if s["event"] == event])
-    dataset_card(root, setups, repo_id)
+    dataset_card(root, setups, repo_id, **readme)
     return setups
+
+
+def _setup_card(item):
+    """The card and README of one setup."""
+    key, runs, folder, ref = item
+    card(runs, folder, ref)
+    setup_readme(folder, runs)
+    return key, len(runs)
 
 
 def publish(root, repo_id, private=True, message=None, log=print):
@@ -608,9 +793,10 @@ def publish(root, repo_id, private=True, message=None, log=print):
         for r in local:
             path = r["dir"].relative_to(root)
             (stage / path).mkdir(parents=True, exist_ok=True)
-            for name in ("result.json", "samples.npz"):
-                shutil.copyfile(r["dir"] / name, stage / path / name)
-                files.append(path / name)
+            for name in ("result.json", "samples.npz", "exact.npz"):
+                if (r["dir"] / name).exists():
+                    shutil.copyfile(r["dir"] / name, stage / path / name)
+                    files.append(path / name)
         build(stage, repo_id, only=touched, log=log)
         files += [Path(*k) / name for k in sorted(touched) for name in ("card.pdf", "card.png", "README.md")]
         files += [Path(e) / "README.md" for e in sorted({k[0] for k in touched})] + [Path("README.md"), Path("runs.csv")]
@@ -625,7 +811,11 @@ def _rung(rung):
 
 
 def _tex(text, tex):
-    return text.replace("_", r"\_").replace("%", r"\%") if tex else text
+    if not tex:
+        return text
+    for c in "_%&#{}":
+        text = text.replace(c, "\\" + c)
+    return text
 
 
 def _rel(path, start):
@@ -660,7 +850,7 @@ def _by_hardware(runs):
 
 def _setup_row(s, start):
     runs = s["runs"]
-    z = [r["info"]["log_evidence"] for r in runs]
+    z = [evidence(r)[0] for r in runs if not variant(r)] or [evidence(r)[0] for r in runs]    # the reruns aside
     times = "; ".join(f"{name.replace('NVIDIA ', '')}: {_duration(np.median([_total(r['info']) for r in rs]))}"
                       for name, rs in s["hardware"].items())
     lnz = f"{np.mean(z):.2f} ± {np.std(z, ddof=1):.2f}" if len(z) > 1 else f"{z[0]:.2f}"
@@ -681,14 +871,37 @@ def _prior(p):
             f"{p['d_L'][1]:g} Mpc and an arrival time within {p['t_c'][0]:+.3g} to {p['t_c'][1]:+.3g} s of the trigger")
 
 
+PER_RUN = ("seed", "log_x0")       # sampler settings of each run: its seed, and the start of its prior volume
+CHECKS = {"data": lambda i: {k: v for k, v in i["data"].items() if k != "source"},
+          "analysis settings": lambda i: i["analysis"],
+          "sampler settings": lambda i: {k: v for k, v in i["settings"].items() if k not in PER_RUN}}
+
+
 def _differences(runs):
-    """The parts of the record that should be shared by every run of a setup, but are not."""
+    """The parts of the record that should be shared by the runs of a setup of the same variant, but are not."""
     out = []
-    first = runs[0]["info"]
-    checks = {"data": lambda i: {k: v for k, v in i["data"].items() if k != "source"},
-              "analysis settings": lambda i: i["analysis"],
-              "sampler settings": lambda i: {k: v for k, v in i["settings"].items() if k != "seed"}}
-    for name, get in checks.items():
-        if any(get(r["info"]) != get(first) for r in runs[1:]):
-            out.append(name)
-    return out
+    for v in dict.fromkeys(variant(r) for r in runs):
+        mine = [r["info"] for r in runs if variant(r) == v]
+        out += [name for name, get in CHECKS.items() if any(get(i) != get(mine[0]) for i in mine[1:])]
+    return list(dict.fromkeys(out))
+
+
+def _variant_lines(runs, plain):
+    """One line per variant of rerun: what its runs do differently from the plain runs (``plain`` is one of them)."""
+    lines = []
+    for v in dict.fromkeys(variant(r) for r in runs if variant(r)):
+        i, p = next(r["info"] for r in runs if variant(r) == v), plain["info"]
+        diff = [f"{k} = {i['settings'][k]}" for k in i["settings"]
+                if k not in PER_RUN and i["settings"][k] != p["settings"].get(k)]
+        diff += [name for name in ("data", "analysis settings") if CHECKS[name](i) != CHECKS[name](p)]
+        if i["code"].get("commit") != p["code"].get("commit"):
+            diff.append(f"code {(i['code'].get('commit') or 'unknown')[:7]}")
+        lines.append(f"Runs marked {v}: " + (", ".join(diff) if diff else "the same recorded settings as the others")
+                     + ".")
+    return lines
+
+
+def _seed(run):
+    """The seed of a run as the card shows it, with its variant."""
+    v = variant(run)
+    return str(run["info"]["settings"]["seed"]) + (f" {v}" if v else "")

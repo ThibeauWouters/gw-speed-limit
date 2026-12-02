@@ -38,6 +38,12 @@ def main(argv=None):
     cards = commands.add_parser("cards", help="write the cards of a folder of results")
     cards.add_argument("root", nargs="?", default="results", help="the folder of results (default ./results)")
     cards.add_argument("--repo-id", help="the Hugging Face dataset the folder is published to, for the cards")
+    cards.add_argument("--reference", choices=["rung", "lvk"], default="rung",
+                       help="the grey reference of each card: the previous rung (default) or the LVK posterior")
+    cards.add_argument("--jobs", type=int, default=1, help="make the cards in this many processes")
+    cards.add_argument("--title", help="the title of the folder's README (default: the ladder)")
+    cards.add_argument("--about", help="a Markdown file with the paragraph that says what the runs are")
+    cards.add_argument("--notes", help="a Markdown file of notes for the end of the folder's README")
     publish = commands.add_parser("publish", help="add the runs in a folder to a dataset on Hugging Face and remake their cards")
     publish.add_argument("root", nargs="?", default="results", help="the folder of results (default ./results)")
     publish.add_argument("--repo-id", required=True, help="the Hugging Face dataset, e.g. speed-limits/gw-speed-limit-ladder")
@@ -107,7 +113,10 @@ def main(argv=None):
 
         log = lambda m: print(m, flush=True)
         if args.command == "cards":
-            c.build(args.root, args.repo_id, log=log)
+            readme = {k: v for k, v in (("title", args.title),
+                                         ("about", args.about and Path(args.about).read_text().strip()),
+                                         ("notes", args.notes and Path(args.notes).read_text())) if v}
+            c.build(args.root, args.repo_id, log=log, reference=args.reference, jobs=args.jobs, **readme)
         else:
             print(c.publish(args.root, args.repo_id, message=args.message, log=log), flush=True)
         return
