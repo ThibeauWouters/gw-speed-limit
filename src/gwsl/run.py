@@ -158,6 +158,9 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None
                 "tukey_roll_off": s["tukey_roll_off"], "f_ref": s["f_ref"], "prior": asdict(prior.bounds)}
     if left_out:
         analysis["detectors_left_out"] = left_out
+    if "prior_M_c" in extra.get("trigger", {}):        # the chirp-mass prior from the search (see gwsl.rungs)
+        analysis["prior"]["M_c"] = list(extra["trigger"]["prior_M_c"])
+        analysis["mc_prior"] = "search"
     if isinstance(prior, TidalPrior):
         analysis["prior"].update(lambda_max=prior.lambda_max, ra=prior.ra, dec=prior.dec)
     else:

@@ -43,7 +43,8 @@ def bucket(row):
     return tuple(row[k] for k in SHAPE)
 
 
-def run_catalogue(out, kind="BBH", waveform=None, rung=TOP, seed=1, events=None, revision=REVISION, log=print):
+def run_catalogue(out, kind="BBH", waveform=None, rung=TOP, seed=1, events=None, revision=REVISION, log=print,
+                  mc_prior="search"):
     """Analyse the events of a class of the dataset (or those named in ``events``) in this process, in groups of the
     same shapes, skipping those already saved under ``out``, and keep ``<out>/catalogue.json`` up to date.
 
@@ -56,6 +57,8 @@ def run_catalogue(out, kind="BBH", waveform=None, rung=TOP, seed=1, events=None,
         events: the names of the events to run (full or short), by default all those of the class.
         revision: the revision of the dataset.
         log: a function to report progress, or None.
+        mc_prior: "search" for the chirp-mass prior from the search (``gwsl.rungs.search_mc_range``), the same rule
+            for every event, or "lvk" for the range of the LVK prior.
 
     Returns:
         The record of the catalogue (the contents of ``catalogue.json``).
@@ -81,10 +84,11 @@ def run_catalogue(out, kind="BBH", waveform=None, rung=TOP, seed=1, events=None,
         entry = {"bucket": shapes.index(bucket(row)), "shape": dict(zip(SHAPE, bucket(row), strict=True)),
                  "waveform": model, "path": str(target)}
         try:
-            result, info = analyse(name, seed, rung, revision, log=None, waveform=waveform)
+            result, info = analyse(name, seed, rung, revision, log=None, waveform=waveform, mc_prior=mc_prior)
             save(result, info, out, target, clock=clock)
             entry.update(status="done", log_evidence=result.log_evidence, log_evidence_error=result.log_evidence_error,
                          n_iterations=result.n_iterations, snr=info["trigger"]["snr"], n_bins=info["n_bins"],
+                         prior_M_c=info["analysis"]["prior"]["M_c"], flags=flags(result, info),
                          **{k: info[k] for k in ("time_total", "time_wall", "time_jax_compile", "n_jax_compiles")})
         except Exception as error:                                  # noqa: BLE001 - one event must not stop the rest
             entry.update(status="failed", error=repr(error), traceback=traceback.format_exc(),
@@ -102,6 +106,24 @@ def run_catalogue(out, kind="BBH", waveform=None, rung=TOP, seed=1, events=None,
     process.update(stream.summary() | {"events": process["events"], "finished": _now()})
     _write(path, record)
     return record
+
+
+RAIL = 0.01     # an event is flagged mc_rail if more than this of its weight lies in the outer RAIL of the M_c range
+
+
+def flags(result, info):
+    """What a reader of the catalogue should know about a run: ``mc_rail`` if the posterior reaches a bound of the
+    chirp-mass prior (more than ``RAIL`` of the weight in the outer ``RAIL`` of the range on either side), and
+    ``detector_left_out`` if a detector of the LVK analysis had no finite strain in the segment."""
+    out = []
+    lo, hi = info["analysis"]["prior"]["M_c"]
+    m, w = result.samples["M_c"], result.weights
+    edge = RAIL * (hi - lo)
+    if w[m < lo + edge].sum() > RAIL or w[m > hi - edge].sum() > RAIL:
+        out.append("mc_rail")
+    if info["analysis"].get("detectors_left_out"):
+        out.append("detector_left_out")
+    return out
 
 
 def _write(path, record):
