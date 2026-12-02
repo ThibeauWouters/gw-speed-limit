@@ -43,6 +43,7 @@ LABELS = {"M_c": r"$\mathcal{M}$ [M$_\odot$]", "q": r"$q$", "chi_1": r"$\chi_1$"
           "theta_jn": r"$\theta_{JN}$"}
 LINESTYLES = ["-", "--", ":", "-."]   # one per kind of hardware; each run has its own colour
 N_DRAWS = 200          # posterior draws for the waveform reconstruction
+N_CALIBRATION = 200    # posterior draws for the calibration of the detectors (IMRPhenomXPHM-SpinTaylor)
 N_JSD = 5000           # equal-weight samples per run for the Jensen-Shannon divergences
 JSD_UNIT = ("mbit", 1e3)               # the unit the card quotes the Jensen-Shannon divergences in, per bit
 
@@ -243,7 +244,12 @@ def _precessing_signals(info, event, fd, p, d, weight, rng):
             out.append(group @ (h * (f_plus * t_plus + f_cross * t_cross)) * shift)
         return jnp.stack(out)
 
-    r = np.asarray(jax.jit(lambda q: jax.lax.map(modes, q, batch_size=10))({k: p[k] for k in PRECESSING_PARAMETERS}))
+    from .kernels import available
+
+    if info["waveform"] != "IMRPhenomXPHM" and available("cpu"):          # the compiled waveform: nothing to compile
+        r = kernel_responses(info, event, fd, {k: np.asarray(p[k], float) for k in PRECESSING_PARAMETERS})
+    else:
+        r = np.asarray(jax.jit(lambda q: jax.lax.map(modes, q, batch_size=10))({k: p[k] for k in PRECESSING_PARAMETERS}))
     z = np.einsum("dn,xdmn,dn->xm", np.conj(d), r, weight)                            # <d | R_m>, (draws, 4)
     g = np.einsum("xdmn,xdkn,dn->xmk", np.conj(r), r, weight)                          # <R_m | R_k>
     phases = 2 * np.pi * np.arange(N_PHASE) / N_PHASE
@@ -253,6 +259,128 @@ def _precessing_signals(info, event, fd, p, d, weight, rng):
     pick = np.array([rng.choice(N_PHASE, p=row / row.sum()) for row in prob])
     phi = phases[pick] + rng.uniform(0, 2 * np.pi / N_PHASE, len(pick))
     return np.einsum("xdmn,xm->xdn", r, np.exp(1j * np.arange(1, 5)[None, :] * phi[:, None]))
+
+
+def kernel_responses(info, event, fd, p, chunk=16):
+    """The groups of modes R_m of IMRPhenomXPHM-SpinTaylor projected on each detector (draws, detectors, 4, n_freq),
+    as in ``gwsl.likelihood.precessing_likelihood``, from the compiled waveform on the CPU (``xphm_st.h``, the
+    waveform of the exact likelihood) at every frequency of ``fd``, with the end of the SpinTaylor angles of the run.
+    ``p``: arrays of the parameters of ``gwsl.rungs.PRECESSING_PARAMETERS`` (t_c in seconds)."""
+    import jax
+
+    from .data import waveform_f_min
+    from .detectors import OMEGA_EARTH, detector, response, sidereal_time
+    from .kernels import SPINTAYLOR_TOLERANCE, spintaylor_pieces_many
+    from .kernels.exact import _source
+    from .xphm import M_PRIME
+
+    s = event.settings
+    f = np.asarray(fd.f, float)
+    end = info.get("settings", {}).get("spintaylor_end", "root")
+    pieces = spintaylor_pieces_many(waveform_f_min(event, fd), fd.df, float(f[-1]), SPINTAYLOR_TOLERANCE, end)
+    keys = ("M_c", "q", "a_1", "a_2", "tilt_1", "tilt_2", "phi_12", "phi_jl", "theta_jn")
+    frame = np.asarray(_source({k: jax.numpy.asarray(p[k]) for k in keys}, float(s["f_ref"])), float)
+    params = np.concatenate([frame[:, :8], np.asarray(p["d_L"], float)[:, None], frame[:, 8:9]], axis=1)
+    gmst = sidereal_time(s["trigger_time"])
+    t_trigger = s["trigger_time"] - fd.t_start
+    group = np.asarray([[float(m == g) for m in M_PRIME] for g in (1, 2, 3, 4)])          # (4 groups, 5 modes)
+    projections = []
+    for name in event.detectors:
+        det = detector(name)
+        fp, fx, delay = (np.asarray(v, float) for v in jax.jit(jax.vmap(
+            lambda ra, dec, psi, t, det=det: response(det, ra, dec, psi, gmst + OMEGA_EARTH * t)))(
+            *(jax.numpy.asarray(p[k]) for k in ("ra", "dec", "psi", "t_c"))))
+        projections.append((fp, fx, np.asarray(p["t_c"], float) + delay))
+    out = np.empty((len(params), len(event.detectors), 4, len(f)), complex)
+    for start in range(0, len(params), chunk):
+        part = slice(start, start + chunk)
+        z, ok = pieces(params[part], f, float(s["f_ref"]))
+        h, t_plus, t_cross = z[:, 0], z[:, 1], z[:, 2]                                      # (n, 5, n_freq)
+        for d, (fp, fx, time) in enumerate(projections):
+            shift = np.exp(-2j * np.pi * f[None, :] * (t_trigger + time[part])[:, None])
+            pattern = fp[part, None, None] * t_plus + fx[part, None, None] * t_cross
+            out[part, d] = np.einsum("gm,nmf->ngf", group, h * pattern) * shift[:, None, :]
+        out[part][~ok] = np.nan
+    return out
+
+
+def calibration_draws(run, n, rng):
+    """Draws of the calibration of each detector from its posterior under a run of IMRPhenomXPHM-SpinTaylor: for each
+    of n draws of the run's posterior (under the exact likelihood where the run was reweighted to it), a phase and then
+    the values at the nodes from the Gaussian of the analytic calibration marginal at that phase
+    (``gwsl.calibration.conditional_nodes`` and ``draw_nodes``). The algebra is in NumPy, as XLA's linear algebra on
+    the CPU can hang in worker processes. Returns the prior (``calibration_prior``) and, for each detector, the values
+    (n, 2, nodes) of the amplitude and the phase at the nodes; None where the run has no data or calibration."""
+    from .calibration import SHIFT_MAX, calibrated, draw_nodes, event_calibration, spline_basis, variances
+    from .data import frequency_domain
+    from .likelihood import N_PHASE
+    from .run import finite_detectors, get_event
+    from .rungs import PRECESSING_PARAMETERS
+
+    info = run["info"]
+    if "revision" not in info["data"]:
+        return None
+    event, _ = get_event(info["event"], info["data"]["commit"])
+    event, _ = finite_detectors(event)
+    prior = event_calibration(event)
+    if prior is None:
+        return None
+    fd = frequency_domain(event)
+    z = np.load(Path(run["dir"]) / "samples.npz")
+    if (Path(run["dir"]) / "exact.npz").exists():
+        e = np.load(Path(run["dir"]) / "exact.npz")
+        pick = e["index"][rng.choice(len(e["index"]), n, p=e["weights"])]
+    else:
+        w = np.asarray(z["weights"], float)
+        pick = rng.choice(len(w), n, p=w / w.sum())
+    r = kernel_responses(info, event, fd, {k: np.asarray(z[k], float)[pick] for k in PRECESSING_PARAMETERS})
+    fc = calibrated(fd, prior)
+    phases = 2 * np.pi * np.arange(N_PHASE) / N_PHASE
+    e = np.exp(1j * np.arange(1, 5)[:, None] * phases[None, :])                        # (4, phases)
+    host = {}
+    for name in event.detectors:
+        weight = 4 * fc.df / np.asarray(fc.psd[name])
+        basis = spline_basis(fc.f, prior[name]["f"])
+        pairs = (basis[:, :, None] * basis[:, None, :]).reshape(len(basis), -1)          # (n_freq, nodes^2)
+        host[name] = (np.conj(np.asarray(fc.data[name])) * weight, weight, basis, np.asarray(variances(prior, [name])),
+                      pairs)
+    out = {name: np.empty((n, 2, len(prior[name]["f"]))) for name in event.detectors}
+    for i in range(n):
+        log_l, conditional = 0.0, {}
+        for d, name in enumerate(event.detectors):
+            data, weight, basis, s2, pairs = host[name]
+            x = r[i, d]                                                                 # (4, n_freq)
+            nodes = basis.shape[1]
+            g0 = (np.conj(x) * weight) @ x.T
+            log_l = log_l + np.real((x @ data) @ e) - 0.5 * np.real(np.einsum("an,ab,bn->n", np.conj(e), g0, e))
+            y = (x * data) @ basis
+            gram = (np.conj(x).T[:, :, None] * x.T[:, None, :] * weight[:, None, None]).reshape(len(weight), 16)
+            zz = e.T @ y
+            t = (basis.T @ gram).reshape(nodes, 4, 4)                                   # (nodes, a, b)
+            q = (pairs.T @ gram).reshape(nodes, nodes, 4, 4).transpose(2, 3, 0, 1)      # (a, b, nodes, nodes)
+            ww = np.conj(e)[:, None, :] * e[None, :, :]
+            hh = np.real(np.einsum("abn,jab->nj", ww, t))
+            hq = np.real(np.einsum("abn,abjk->njk", ww, q))
+            term, ok, means, covs = 0.0, True, [], []
+            for g, v in ((np.real(zz) - hh, s2[:nodes]), (-np.imag(zz), s2[nodes:])):
+                m = hq + np.diag(1 / v)[None]
+                cov = np.linalg.inv(m)
+                cov = (cov + np.swapaxes(cov, 1, 2)) / 2
+                mean = np.einsum("pjk,pk->pj", cov, g)
+                logdet = np.linalg.slogdet(m)[1]
+                term = term + 0.5 * np.einsum("pj,pj->p", g, mean) - 0.5 * logdet - 0.5 * np.sum(np.log(v))
+                good = np.max(np.abs(mean) / np.sqrt(v)[None], axis=1) < SHIFT_MAX
+                ok = ok & good
+                means.append(np.where(good[:, None], mean, np.nan))
+                covs.append(cov)
+            log_l = log_l + np.where(ok & np.isfinite(term), term, 0.0)
+            conditional[name] = (np.concatenate(means, axis=1), np.stack(covs, axis=1))
+        if not np.all(np.isfinite(log_l)):
+            log_l = np.zeros(N_PHASE)
+        draw, _ = draw_nodes(log_l, conditional, prior, rng)
+        for name in event.detectors:
+            out[name][i] = draw[name]
+    return prior, out
 
 
 def _whiten(x, i0, norm, n):
@@ -322,13 +450,14 @@ def _reference(reference, rng, keys=PARAMETERS):
             "log_evidence_spread": float(spread), "times": {label: float(np.median(t)) for label, t in times.items()}}
 
 
-def card(runs, folder, reference=None, rng=None, warnings=()):
+def card(runs, folder, reference=None, rng=None, warnings=(), chosen=None):
     """Make the card of a setup from its runs: ``card.pdf`` and ``card.png`` in ``folder``.
 
     The ``reference`` (see ``find_reference`` and ``lvk_reference``) is drawn in grey under the runs, with the
     Jensen-Shannon divergence of all the runs together against it, its evidence, and its total time on the same
     hardware. The ``warnings`` (lines of text, e.g. flags from a comparison made elsewhere) go under what was run, in
-    the colour of a warning.
+    the colour of a warning. For IMRPhenomXPHM-SpinTaylor the card also shows the calibration of each detector under
+    the run named ``chosen`` (the folder of the run, e.g. ``seed1-escalated``; the first run if None).
     """
     import corner
     from matplotlib.lines import Line2D
@@ -348,6 +477,13 @@ def card(runs, folder, reference=None, rng=None, warnings=()):
     to_ref = {k: jsd(pooled[k], ref["pooled"][k]) for k in keys} if ref else None
     i = rng.choice(len(pooled["M_c"]), N_DRAWS, replace=False)
     rec = reconstruction(runs[0], {k: v[i] for k, v in pooled.items()}, rng)
+    cal_run = next((r for r in runs if Path(r["dir"]).name == chosen), runs[0])
+    cal = None
+    if runs[0]["info"]["waveform"] == "IMRPhenomXPHM-SpinTaylor":
+        try:
+            cal = calibration_draws(cal_run, N_CALIBRATION, np.random.default_rng(1))
+        except Exception:                                       # noqa: BLE001 - the card is made without it
+            cal = None
     labels = list(dict.fromkeys(r["info"]["hardware"]["label"] for r in runs))
     colours = run_colours(len(runs))
     style = {label: LINESTYLES[j % len(LINESTYLES)] for j, label in enumerate(labels)}
@@ -365,6 +501,8 @@ def card(runs, folder, reference=None, rng=None, warnings=()):
     y_bottom = y_table + row * (len(runs) + 1) + 0.45
     n_det = len(info["analysis"]["detectors"])
     right = [("rec", 1.25 * n_det + 0.15), ("runs", 1.9 + 0.5 * variants), ("table", row * (K + 1) + 0.1)]
+    if cal is not None:
+        right.append(("calibration", 1.25 * n_det + 0.15))
     side = sum(h for _, h in right) + 0.75 * len(right)
     H = y_bottom + max(9.2, side + 0.25) + 0.3
     fig = plt.figure(figsize=(W, H))
@@ -532,6 +670,9 @@ def card(runs, folder, reference=None, rng=None, warnings=()):
         rows.append([LABELS[k], _interval(pooled[k]), "-" if v is None else f"{per_bit * v:.1f}"]
                     + ([f"{per_bit * to_ref[k]:.1f}"] if ref else []))
     _table(fig, W, H, cols, rows, y, row, xr + wr, fontsize=10.5)
+    y += row * (K + 1) + 0.1 + 0.75
+    if cal is not None:
+        _calibration_panels(fig, box, cal, xr, y, wr, tex, _tex(_seed(cal_run), tex), C)
 
     made = f"gwsl {__version__} ({(_commit() or 'unknown commit')[:7]})"
     fig.text(0.5 / W, 0.2 / H, _tex(f"Made by {made} on {datetime.now(UTC):%Y-%m-%d} from the "
@@ -543,12 +684,55 @@ def card(runs, folder, reference=None, rng=None, warnings=()):
                                     + ".\nThe signal is reconstructed from "
                                     f"{N_DRAWS} draws from all the runs together, with the phase drawn from its "
                                     "conditional posterior, and the largest JSD (in millibits, mbit) is between the one-dimensional marginals "
-                                    f"of any two runs, from {N_JSD} samples of each.", tex), fontsize=9,
+                                    f"of any two runs, from {N_JSD} samples of each."
+                                    + (f" The calibration is drawn from its posterior under {_seed(cal_run)} at "
+                                       f"{N_CALIBRATION} draws of that run's posterior, against the 90 per cent of its "
+                                       "prior (dashed)." if cal is not None else ""), tex), fontsize=9,
              color=C["reference"], va="bottom", linespacing=1.5)
     folder.mkdir(parents=True, exist_ok=True)
     fig.savefig(folder / "card.pdf", bbox_inches=None)
     fig.savefig(folder / "card.png", dpi=110, bbox_inches=None)
     plt.close(fig)
+
+
+def _calibration_panels(fig, box, cal, x0, y0, width, tex, name, C):
+    """The amplitude and the phase of the calibration of each detector: the median and 90 per cent of the posterior
+    draws of ``calibration_draws`` (orange) and the 90 per cent of the prior (dashed), against frequency."""
+    from .calibration import spline_basis
+
+    prior, draws = cal
+    pct = r"\%" if tex else "%"
+    rng = np.random.default_rng(2)
+    for j, det in enumerate(draws):
+        nodes = np.asarray(prior[det]["f"], float)
+        f = np.geomspace(nodes[0], nodes[-1], 200)
+        basis = spline_basis(f, nodes)
+        mu = np.stack([prior[det]["mu_A"], prior[det]["mu_phi"]])
+        sd = np.stack([prior[det]["sigma_A"], prior[det]["sigma_phi"]])
+        sampled = mu[None] + sd[None] * rng.standard_normal((5000, 2, len(nodes)))
+        for c, (scale, unit) in enumerate(((100.0, rf"$\delta A$ [{pct}]"), (180 / np.pi, r"$\delta\phi$ [deg]"))):
+            ax = fig.add_axes(box(x0 + c * (width / 2 + 0.3), y0 + 1.25 * j, width / 2 - 0.3, 1.15))
+            lo, hi = np.percentile((sampled[:, c] @ basis.T) * scale, [5, 95], axis=0)
+            ax.plot(f, lo, "k--", lw=0.8)
+            ax.plot(f, hi, "k--", lw=0.8)
+            q5, q50, q95 = np.percentile((draws[det][:, c] @ basis.T) * scale, [5, 50, 95], axis=0)
+            ax.fill_between(f, q5, q95, color=C["main"], alpha=0.4, lw=0)
+            ax.plot(f, q50, color=C["main"], lw=1.2)
+            ax.axhline(0, color="k", lw=0.5, alpha=0.3)
+            ax.set_xscale("log")
+            ax.set_xlim(f[0], f[-1])
+            ax.minorticks_off()
+            ticks = [t for t in (20, 50, 100, 200, 500, 1000, 2000) if f[0] <= t <= f[-1]]
+            ax.set_xticks(ticks, [str(t) for t in ticks])
+            ax.tick_params(labelsize=8)
+            ax.set_ylabel(unit, fontsize=10)
+            ax.text(0.98, 0.92, det, transform=ax.transAxes, fontsize=11, va="top", ha="right")
+            if j == len(draws) - 1:
+                ax.set_xlabel("frequency [Hz]", fontsize=10)
+            else:
+                ax.set_xticklabels([])
+            if j == 0 and c == 0:
+                ax.set_title(f"calibration under {name}", fontsize=10, loc="left")
 
 
 def run_colours(n):
@@ -747,7 +931,10 @@ def build(root, repo_id=None, only=None, log=print, reference="rung", jobs=1, an
         folder = Path(root).joinpath(*key)
         if only is None or key in only:
             ref = lvk_reference(mine) if reference == "lvk" else find_reference(root, *key)
-            todo.append((key, mine, folder, ref, annotations.get("setups", {}).get("/".join(key), [])))
+            chosen = next((Path(r["dir"]).name for r in mine
+                           if "chosen" in annotations.get("runs", {}).get(_rel(r["dir"], root), {}).get("flags", [])),
+                          None)
+            todo.append((key, mine, folder, ref, annotations.get("setups", {}).get("/".join(key), []), chosen))
         setups.append({"event": key[0], "waveform": key[1], "rung": key[2], "runs": mine, "folder": folder,
                        "hardware": _by_hardware(mine)})
     if jobs > 1:
@@ -770,8 +957,8 @@ def build(root, repo_id=None, only=None, log=print, reference="rung", jobs=1, an
 
 def _setup_card(item):
     """The card and README of one setup."""
-    key, runs, folder, ref, warnings = item
-    card(runs, folder, ref, warnings=warnings)
+    key, runs, folder, ref, warnings, chosen = item
+    card(runs, folder, ref, warnings=warnings, chosen=chosen)
     setup_readme(folder, runs)
     return key, len(runs)
 
