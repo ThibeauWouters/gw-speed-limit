@@ -140,6 +140,41 @@ def binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_detectors,
     return log_likelihood
 
 
+def single_precision_tables(fd, detectors, trigger_time, f_ref, fiducial, t_detectors, epsilon=EPSILON, df_max=None,
+                            waveform="IMRPhenomD", calibration=None):
+    """What the single-precision likelihood needs for a fiducial, built in double precision and stored in single
+    precision (see ``float32_binned_likelihood``, whose arguments these are): the edges of the bins and their widths,
+    the amplitude (divided by its largest value, ``scale``) and phase of the fiducial at the edges, the arrival time of
+    the fiducial in each detector relative to the trigger, the summary data of each detector, and, with calibration,
+    the spline basis at the centres of the bins and the prior variances. ``linear_free`` holds what the linear-free time
+    of the fourth rung needs (see ``gwsl.coordinates.linear_free_shift``): the bins, the signal-to-noise ratio squared
+    of the fiducial in each, and its phase at the edges."""
+    from .calibration import calibrated, spline_basis, variances
+
+    if calibration is not None:
+        fd = calibrated(fd, calibration)
+    edges = bin_edges(fd.f, epsilon, df_max)
+    f_double = fd.f[edges]
+    s = summary_data(fd, detectors, fiducial, t_detectors, f_ref, edges, waveform)
+    amplitude, phase = (np.asarray(x) for x in _amplitude_phase(
+        jnp.asarray(f_double), {k: jnp.asarray(float(v)) for k, v in fiducial.items()}, f_ref, waveform))
+    scale = amplitude.max()
+    t_trigger = trigger_time - fd.t_start
+    out = {"f_edges": f_double.astype(np.float32), "widths": np.diff(f_double).astype(np.float32), "scale": scale,
+           "a_0": (amplitude / scale).astype(np.float32), "phi_0": phase.astype(np.float32),
+           "detectors": [detector(name) for name in detectors], "gmst": sidereal_time(trigger_time),
+           "t_0": {det: np.float32(t_detectors[det] - t_trigger) for det in detectors},
+           "bins": {det: {k: s[det][k].astype(np.complex64 if k.startswith("A") else np.float32)
+                          for k in ("A0", "A1", "B0", "B1", "B2")} for det in detectors},
+           "linear_free": {"f_centres": 0.5 * (f_double[1:] + f_double[:-1]), "f_edges": f_double,
+                           "weights": sum(s[det]["B0"] for det in detectors), "phase": phase}}
+    if calibration is not None:
+        centres = 0.5 * (fd.f[edges[1:]] + fd.f[edges[:-1]])
+        out["bases"] = [spline_basis(centres, calibration[det]["f"]).astype(np.float32) for det in detectors]
+        out["sigma2"] = variances(calibration, detectors).astype(np.float32)
+    return out
+
+
 def float32_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_detectors, epsilon=EPSILON, df_max=None,
                               waveform="IMRPhenomD", calibration=None):
     """The likelihood of ``binned_likelihood``, computed in single precision.
@@ -165,29 +200,15 @@ def float32_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_de
     of the prior before the summary data are built, the contribution of each bin to <d | h> and <h | h> is kept rather
     than summed, and the splines of the calibration are evaluated at the centres of the bins.
     """
-    from .calibration import calibrated, marginal, spline_basis, variances
+    from .calibration import marginal
 
-    if calibration is not None:
-        fd = calibrated(fd, calibration)
-    edges = bin_edges(fd.f, epsilon, df_max)
-    f_e = fd.f[edges]
-    s = summary_data(fd, detectors, fiducial, t_detectors, f_ref, edges, waveform)
+    t = single_precision_tables(fd, detectors, trigger_time, f_ref, fiducial, t_detectors, epsilon, df_max, waveform,
+                                calibration)
     model = AMPLITUDE_PHASE[waveform]
-    amplitude, phase = (np.asarray(x) for x in _amplitude_phase(
-        jnp.asarray(f_e), {k: jnp.asarray(float(v)) for k, v in fiducial.items()}, f_ref, waveform))
-    scale = amplitude.max()
-    dets = [detector(name) for name in detectors]
-    gmst = sidereal_time(trigger_time)
-    t_trigger = trigger_time - fd.t_start
-    f_e, width = f_e.astype(np.float32), np.diff(f_e).astype(np.float32)
-    a_0, phi_0 = (amplitude / scale).astype(np.float32), phase.astype(np.float32)
-    t_0 = {det: np.float32(t_detectors[det] - t_trigger) for det in detectors}
-    x = {det: {k: s[det][k].astype(np.complex64 if k.startswith("A") else np.float32)
-               for k in ("A0", "A1", "B0", "B1", "B2")} for det in detectors}
+    f_e, width, scale, a_0, phi_0, t_0, x = (t[k] for k in ("f_edges", "widths", "scale", "a_0", "phi_0", "t_0", "bins"))
+    dets, gmst = t["detectors"], t["gmst"]
     if calibration is not None:
-        centres = 0.5 * (fd.f[edges[1:]] + fd.f[edges[:-1]])
-        bases = [spline_basis(centres, calibration[det]["f"]).astype(np.float32) for det in detectors]
-        sigma2 = variances(calibration, detectors).astype(np.float32)
+        bases, sigma2 = t["bases"], t["sigma2"]
 
     def log_likelihood(p):
         dtype = jnp.result_type(*p.values())
@@ -217,12 +238,8 @@ def float32_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_de
                 out = marginal(z_parts, hh_parts, bases, sigma2)
         return out.astype(dtype)
 
-    log_likelihood.n_bins = len(edges) - 1
-    # what the linear-free time of the fourth rung needs: the bins, the signal-to-noise ratio squared of the fiducial
-    # in each, and its phase at the edges (see ``gwsl.coordinates.linear_free_shift``)
-    f_double = fd.f[edges]
-    log_likelihood.linear_free = {"f_centres": 0.5 * (f_double[1:] + f_double[:-1]), "f_edges": f_double,
-                                  "weights": sum(s[det]["B0"] for det in detectors), "phase": phase}
+    log_likelihood.n_bins = len(width)
+    log_likelihood.linear_free = t["linear_free"]
     return log_likelihood
 
 

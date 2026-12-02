@@ -90,7 +90,10 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
     """Run nested sampling with differential-evolution moves for one event.
 
     Args:
-        log_likelihood: the log likelihood as a function of the physical parameters.
+        log_likelihood: the log likelihood as a function of the physical parameters. If it has a method ``with_shift``
+            (see ``gwsl.kernels.CompiledLikelihood``), which takes the parameters with the time before the
+            linear-free shift and returns the log likelihood and the shift, the shift is taken from it rather than
+            computed by the coordinates.
         prior: the prior and sampling coordinates (e.g. a ``gwsl.coordinates.SamplingCoordinates``).
         box: the range of each sampled coordinate, a dictionary of (lower, upper); the unit cube maps onto it. Where
             the box reaches beyond the prior, the prior density is zero, which the start of the run accounts for.
@@ -125,7 +128,11 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
 
     def body(u):
         c = to_coordinates(u)
-        lp, ll = prior.log_prior(c), log_likelihood(prior.to_physical(c))
+        if hasattr(log_likelihood, "with_shift"):           # a likelihood that also gives the linear-free shift
+            ll, shift = log_likelihood.with_shift(prior.to_physical(c, shift=0.0))
+            lp = prior.log_prior(c, shift)
+        else:
+            lp, ll = prior.log_prior(c), log_likelihood(prior.to_physical(c))
         return jnp.where(jnp.isfinite(lp) & jnp.isfinite(ll), ll + lp + log_volume, -jnp.inf)
 
     def log_density(u):

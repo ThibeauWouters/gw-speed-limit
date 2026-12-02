@@ -16,6 +16,7 @@ that algorithm according to the device.
     rung5   the fourth rung with the nested sampler of ``gwsl.de``: differential-evolution moves, compiled as one loop
     rung6   the fifth rung with the loop of the sampler in single precision
     rung7   the sixth rung marginalised over the calibration uncertainty
+    rung8   the seventh rung with its binned likelihood as a compiled kernel for the CPU or the GPU (``gwsl.kernels``)
 
 The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
 a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
@@ -405,6 +406,23 @@ def rung7(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     return result, extra
 
 
+def rung8(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT, **settings):
+    """The eighth rung: the seventh rung with its binned likelihood, and the linear-free shift that comes with it, as
+    a compiled kernel (``gwsl.kernels``) on the device on which JAX runs, called from the loop of the sampler. The
+    kernel computes what the JAX likelihood of the seventh rung computes, in single precision."""
+    from . import kernels
+
+    if waveform not in kernels.WAVEFORMS:
+        raise NotImplementedError(f"the eighth rung is not built for {waveform} yet")
+    platform = "CUDA" if jax.default_backend() == "gpu" else "cpu"
+    if not kernels.available(platform):
+        raise RuntimeError(f"the kernel for {platform} is not built (see gwsl.kernels.build)")
+    result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
+                                relbin=kernels.binned_likelihood, coordinates=True, de=True, single_loop=True,
+                                calibration=True)
+    return result, extra
+
+
 RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4, "rung5": rung5, "rung6": rung6,
-         "rung7": rung7}
+         "rung7": rung7, "rung8": rung8}
 TOP = "rung7"

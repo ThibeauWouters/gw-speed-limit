@@ -39,6 +39,7 @@ nav:
   - "Rung 5: differential evolution": rung5.md
   - "Rung 6: the sampler in single precision": rung6.md
   - "Rung 7: the calibration uncertainty": rung7.md
+  - "Rung 8: compiled kernels": rung8.md
   - Injections and the P-P test: injections.md
   - IMRPhenomXPHM: xphm.md
   - IMRPhenomXPHM-SpinTaylor: xphm_st.md
@@ -55,6 +56,7 @@ nav:
       - gwsl.search: reference/search.md
       - gwsl.relbin: reference/relbin.md
       - gwsl.calibration: reference/calibration.md
+      - gwsl.kernels: reference/kernels.md
       - gwsl.rungs: reference/rungs.md
       - gwsl.injections: reference/injections.md
       - gwsl.pp: reference/pp.md
