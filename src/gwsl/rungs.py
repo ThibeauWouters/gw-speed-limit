@@ -38,8 +38,8 @@ from .data import frequency_domain
 from .de import de_nested_sampling
 from .detectors import detector, response, sidereal_time
 from .latent import latent_nested_sampling
-from .prior import component_masses
 from .likelihood import calibrated_likelihood, precessing_likelihood
+from .prior import component_masses
 from .relbin import binned_likelihood, float32_binned_likelihood
 from .sampler import nested_sampling
 from .search import matched_filter, template_bank
@@ -502,7 +502,7 @@ def rung8(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
         raise NotImplementedError(f"the eighth rung is not built for {waveform} yet")
     platform = "CUDA" if jax.default_backend() == "gpu" else "cpu"
     if not kernels.available(platform):
-        raise RuntimeError(f"the kernel for {platform} is not built (see gwsl.kernels.build)")
+        raise RuntimeError(f"the kernel for {platform} is not built (see scripts/build_kernels.sh)")
     result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
                                 relbin=kernels.binned_likelihood, coordinates=True, de=True, single_loop=True,
                                 calibration=True)

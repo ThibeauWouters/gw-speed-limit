@@ -1,5 +1,5 @@
-"""The compiled IMRPhenomXPHM (src/gwsl/kernels/xphm) against the JAX waveforms of gwsl.xphm and gwsl.xphm_st, in
-double precision.
+"""The compiled IMRPhenomXPHM (src/gwsl/kernels/waveforms/xphm) against the JAX waveforms of gwsl.xphm and
+gwsl.xphm_st, in double precision.
 
 The headers are compiled for the CPU with the entry of ``xphm_kernel.cc`` and called with ctypes. The pieces of
 ``gwsl.xphm.mode_pieces`` (the co-precessing modes h and their twist factors t_plus and t_cross) are compared at 200
@@ -56,6 +56,15 @@ N_SOURCES = 200
 F_REF = 20.0
 FREQUENCIES = np.geomspace(20.0, 1024.0, 60)
 MODES = ["(2,1)", "(2,2)", "(3,2)", "(3,3)", "(4,4)"]
+
+
+@pytest.fixture(autouse=True)
+def jax_on_the_cpu():
+    """The JAX waveforms on the CPU, whatever JAX's default device: the kernel here is compiled for the CPU, and the
+    comparison is of the two in double precision on the same processor (on a GPU, XLA's double-precision functions
+    differ, and the MSA angles of gwsl.xphm move by much more than the tolerances below)."""
+    with jax.default_device(jax.devices("cpu")[0]):
+        yield
 
 
 @pytest.fixture(scope="module")
