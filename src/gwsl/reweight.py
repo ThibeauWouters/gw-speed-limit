@@ -102,13 +102,7 @@ def reweight(run, n_draws=N_DRAWS, seed=0, exact=None, log=None, spintaylor_end=
     ln_exact = np.concatenate(values)
     delta = ln_exact - binned
     ok = np.isfinite(delta)
-    d = np.where(ok, delta, -np.inf)
-    shift = d[ok].max()
-    w = np.exp(d - shift)                                     # per distinct sample; 0 where ln L_exact is not finite
-    mean = np.sum(count * w) / n_draws
-    sd = np.sqrt(np.sum(count * (w - mean) ** 2) / (n_draws - 1))
-    ln_mean, ln_mean_err = float(shift + np.log(mean)), float(sd / mean / np.sqrt(n_draws))
-    ess = float(np.sum(count * w) ** 2 / (n_draws * np.sum(count * w ** 2)))
+    w, ln_mean, ln_mean_err, ess = _weights(count, delta)
     ln_z, ln_z_err = float(info["log_evidence"]), float(info["log_evidence_error"])
     summary = {"n_draws": n_draws, "n_distinct": len(index), "n_not_finite": int((~ok).sum()), "seed": seed,
                "ess_fraction": ess, "mean_delta": float(np.sum(count * delta, where=ok) / np.sum(count[ok])),
@@ -122,6 +116,34 @@ def reweight(run, n_draws=N_DRAWS, seed=0, exact=None, log=None, spintaylor_end=
     arrays = {"index": index, "count": count, "log_likelihood_binned": binned, "log_likelihood_exact": ln_exact,
               "weights": weights / weights.sum()}
     return summary, arrays
+
+
+def _weights(count, delta):
+    """The importance weights of distinct samples drawn ``count`` times each, from Delta = ln L_exact - ln L_binned
+    (scaled so that the largest is 1, and 0 where ln L_exact is not finite), with ln mean(w), its error and the Kish
+    ESS fraction."""
+    n_draws = int(np.sum(count))
+    ok = np.isfinite(delta)
+    d = np.where(ok, delta, -np.inf)
+    shift = d[ok].max()
+    w = np.exp(d - shift)
+    mean = np.sum(count * w) / n_draws
+    sd = np.sqrt(np.sum(count * (w - mean) ** 2) / (n_draws - 1))
+    ess = float(np.sum(count * w) ** 2 / (n_draws * np.sum(count * w ** 2)))
+    return w, float(shift + np.log(mean)), float(sd / mean / np.sqrt(n_draws)), ess
+
+
+def exact_evidence(run):
+    """The evidence of a run under the exact likelihood, read back from its ``exact.npz`` (see ``reweight``): a dict
+    of ``log_evidence_exact``, its error and ``ess_fraction``, or None if the run has not been reweighted."""
+    run = Path(run)
+    if not (run / "exact.npz").exists():
+        return None
+    info = json.loads((run / "result.json").read_text())
+    with np.load(run / "exact.npz") as z:
+        _, ln_mean, ln_mean_err, ess = _weights(z["count"], z["log_likelihood_exact"] - z["log_likelihood_binned"])
+    return {"log_evidence_exact": float(info["log_evidence"]) + ln_mean,
+            "log_evidence_exact_error": float(np.hypot(info["log_evidence_error"], ln_mean_err)), "ess_fraction": ess}
 
 
 def reweight_catalogue(folder, events=None, n_draws=N_DRAWS, seed=0, log=print, spintaylor_end=None):

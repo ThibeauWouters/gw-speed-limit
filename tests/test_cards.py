@@ -99,3 +99,22 @@ def test_the_reference_of_a_rung_is_the_previous_rung_of_the_same_waveform_and_e
     assert (tmp_path / "GW150914_095045" / "IMRPhenomD" / "rung2" / "card.pdf").exists()
     with open(tmp_path / "runs.csv") as f:
         assert [r["rung"] for r in csv.DictReader(f)] == ["rung1", "rung1", "rung2", "rung2"]
+
+
+def test_a_rerun_in_a_suffixed_seed_folder_goes_on_the_card_of_its_setup_as_a_variant(tmp_path):
+    rng = np.random.default_rng(3)
+    for seed in (1, 2):
+        write_run(tmp_path, seed, "NVIDIA RTX 4500 Ada Generation", "rtx-4500-ada", rng)
+    hardware = tmp_path / "GW150914_095045" / "IMRPhenomD" / "rung1" / "rtx-4500-ada"
+    (hardware / "seed2").rename(hardware / "seed1-escalated")
+    write_run(tmp_path, 2, "NVIDIA RTX 4500 Ada Generation", "rtx-4500-ada", rng)
+    setup = "GW150914_095045/IMRPhenomD/rung1"
+    annotations = {"runs": {f"{setup}/rtx-4500-ada/seed1-escalated": {"flags": ["chosen", "jsd>50mbit"]}},
+                   "setups": {setup: ["Flagged: a warning."]}}
+    build(tmp_path, "speed-limits/test", log=lambda m: None, annotations=annotations)
+    with open(tmp_path / "runs.csv") as f:
+        rows = list(csv.DictReader(f))
+    assert [(r["seed"], r["variant"], r["flags"]) for r in rows] == [("1", "", ""), ("2", "", ""),
+                                                                      ("2", "escalated", "chosen jsd>50mbit")]
+    assert "seed<N>-<variant>/`: escalated" in (hardware.parent / "README.md").read_text()
+    assert "seed<N>-<variant>/" in (tmp_path / "README.md").read_text()
