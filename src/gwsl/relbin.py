@@ -243,7 +243,7 @@ _precessing_pieces = jax.jit(_pieces, static_argnames="f_ref")
 
 
 def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, epsilon=EPSILON, c_floor=C_FLOOR,
-                                 n_phase=None, single=False):
+                                 n_phase=None, single=False, calibration=None):
     """Build the log likelihood of IMRPhenomXPHM, marginalised over the reference phase, with relative binning around
     a fiducial, following Narola et al. (2023).
 
@@ -275,12 +275,22 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, e
             data of each detector are scaled by kappa = sqrt(max |B0|) such that the inner products are of order
             one. The matrix products use the full single precision, rather than the reduced precision (TF32) that
             JAX uses for them by default on recent NVIDIA GPUs.
+        calibration: if given (with ``single``), the prior on the calibration of each detector
+            (``gwsl.calibration.calibration_prior``): the data are calibrated with the mean of the prior before the
+            summary data are built, and the likelihood is marginalised over the fluctuations about it at each phase
+            (``gwsl.calibration.phase_terms``), with the contributions of each bin kept and the splines evaluated at
+            the centres of the bins.
     """
     from jax.scipy.special import logsumexp
 
     from . import xphm
+    from .calibration import calibrated, spline_basis, variances
     from .likelihood import N_PHASE
 
+    if calibration is not None:
+        if not single:
+            raise NotImplementedError("the calibration marginal is only built for the single-precision likelihood")
+        fd = calibrated(fd, calibration)
     n_phase = n_phase or N_PHASE
     f = fd.f
     edges = bin_edges(f, epsilon)
@@ -332,7 +342,12 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, e
     linear_free = {"f_centres": np.asarray(0.5 * (f_lo + f_hi)), "f_edges": np.asarray(f_e), "weights": weights,
                    "phase": phase}
     if single:
-        out = _single_precision(s, h_0, nonzero, dets, gmst, t_trigger, f_e, group, e, f_ref, n_bins)
+        cal = None
+        if calibration is not None:
+            centres = 0.5 * (f[edges[1:]] + f[edges[:-1]])
+            cal = {d.name: (spline_basis(centres, calibration[d.name]["f"]).astype(np.float32),
+                            variances(calibration, [d.name]).astype(np.float32)) for d in dets}
+        out = _single_precision(s, h_0, nonzero, dets, gmst, t_trigger, f_e, group, e, f_ref, n_bins, cal)
         out.linear_free = linear_free
         return out
 
@@ -361,9 +376,12 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, e
     return log_likelihood
 
 
-def _single_precision(s, h_0, nonzero, dets, gmst, t_trigger, f_e, group, e, f_ref, n_bins):
-    """The log likelihood of ``precessing_binned_likelihood`` with ``single=True``."""
+def _single_precision(s, h_0, nonzero, dets, gmst, t_trigger, f_e, group, e, f_ref, n_bins, calibration=None):
+    """The log likelihood of ``precessing_binned_likelihood`` with ``single=True``; ``calibration`` holds, for each
+    detector, the spline basis at the centres of the bins and the prior variances."""
     from jax.scipy.special import logsumexp
+
+    from .calibration import phase_terms
 
     highest = jax.lax.Precision.HIGHEST
     f_32 = np.asarray(f_e, np.float32)
@@ -389,15 +407,31 @@ def _single_precision(s, h_0, nonzero, dets, gmst, t_trigger, f_e, group, e, f_r
             angle = (-2 * np.pi) * f_32 * (p["t_c"] + delay - x["t"]).astype(jnp.float32)
             u = v * jax.lax.complex(jnp.cos(angle), jnp.sin(angle))
             u_0, u_1 = 0.5 * (u[:, 1:] + u[:, :-1]), (u[:, 1:] - u[:, :-1]) / width
-            z = jnp.sum(u_0 * x["A0"] + u_1 * x["A1"], axis=-1)
-            g = (jnp.einsum("kb,lb,klb->kl", jnp.conj(u_0), u_0, x["B0"], precision=highest)
-                 + jnp.einsum("kb,lb,klb->kl", jnp.conj(u_0), u_1, x["B1"], precision=highest)
-                 + jnp.einsum("kb,lb,klb->kl", jnp.conj(u_1), u_0, x["B1"], precision=highest)
-                 + jnp.einsum("kb,lb,klb->kl", jnp.conj(u_1), u_1, x["B2"], precision=highest))
-            z = jnp.matmul(group, z, precision=highest)
-            g = jnp.matmul(jnp.matmul(group, g, precision=highest), group.T, precision=highest)
+            if calibration is None:
+                z = jnp.sum(u_0 * x["A0"] + u_1 * x["A1"], axis=-1)
+                g = (jnp.einsum("kb,lb,klb->kl", jnp.conj(u_0), u_0, x["B0"], precision=highest)
+                     + jnp.einsum("kb,lb,klb->kl", jnp.conj(u_0), u_1, x["B1"], precision=highest)
+                     + jnp.einsum("kb,lb,klb->kl", jnp.conj(u_1), u_0, x["B1"], precision=highest)
+                     + jnp.einsum("kb,lb,klb->kl", jnp.conj(u_1), u_1, x["B2"], precision=highest))
+            else:
+                # the contributions of each bin are kept for the calibration marginal
+                z_bins = jnp.matmul(group, u_0 * x["A0"] + u_1 * x["A1"], precision=highest)            # (4, bins)
+                g_bins = (jnp.einsum("kb,lb,klb->klb", jnp.conj(u_0), u_0, x["B0"], precision=highest)
+                          + jnp.einsum("kb,lb,klb->klb", jnp.conj(u_0), u_1, x["B1"], precision=highest)
+                          + jnp.einsum("kb,lb,klb->klb", jnp.conj(u_1), u_0, x["B1"], precision=highest)
+                          + jnp.einsum("kb,lb,klb->klb", jnp.conj(u_1), u_1, x["B2"], precision=highest))
+                g_bins = jnp.einsum("ak,klb,cl->bac", group, g_bins, group, precision=highest)           # (bins, 4, 4)
+                z = jnp.matmul(group, jnp.sum(u_0 * x["A0"] + u_1 * x["A1"], axis=-1), precision=highest)
+                g = jnp.sum(g_bins, axis=0)
+            if calibration is None:
+                z = jnp.matmul(group, z, precision=highest)
+                g = jnp.matmul(jnp.matmul(group, g, precision=highest), group.T, precision=highest)
             log_l = log_l + (jnp.real(jnp.matmul(z, e, precision=highest))
                              - 0.5 * jnp.real(jnp.einsum("an,ab,bn->n", jnp.conj(e), g, e, precision=highest)))
+            if calibration is not None:
+                basis, sigma2 = calibration[det.name]
+                y = jnp.matmul(z_bins, basis, precision=highest)
+                log_l = log_l + phase_terms(y, g_bins, basis, sigma2, e)
         out = logsumexp(log_l) - np.float32(np.log(e.shape[1]))
         return jnp.where(jnp.isfinite(out), out, -jnp.inf).astype(dtype)
 

@@ -26,12 +26,15 @@ from .sampler import Result
 
 
 def _sampler(log_density, ndim, n_live, n_batch, n_steps, dtype, cr=0.9, jitter=1e-4, log2_gamma=(-3.0, 1.0),
-             p_jump=0.1, dlogz=0.1, max_iter=1000):
+             p_jump=0.1, dlogz=0.1, max_iter=1000, batch_size=None):
     """The compiled run of the sampler, from an initial live set; see ``de_nested_sampling``."""
     N, K, d = n_live, n_batch, ndim
     H = (N - K) // 2                     # the survivors are split in halves: walkers start in one, donors are the other
     gamma0 = float(2.38 / np.sqrt(2 * max(1.0, cr * d)))
-    vlog_density = jax.vmap(log_density)
+    if batch_size is None:
+        vlog_density = jax.vmap(log_density)
+    else:                                       # in chunks of batch_size points, to bound the memory of a call
+        vlog_density = lambda u: lax.map(log_density, u, batch_size=batch_size)
     n_alive = (N - jnp.arange(K)).astype(dtype)
 
     def de_moves(key, lstar, start, l_start, donor):
@@ -83,7 +86,7 @@ def _sampler(log_density, ndim, n_live, n_batch, n_steps, dtype, cr=0.9, jitter=
 
 
 def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_steps=112, seed=1, dlogz=0.1,
-                       max_iter=1000, dtype=jnp.float64, double_density=False, log=print):
+                       max_iter=1000, dtype=jnp.float64, double_density=False, batch_size=None, log=print):
     """Run nested sampling with differential-evolution moves for one event.
 
     Args:
@@ -102,6 +105,8 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
             in the functions it calls would promote the loop back to double precision.
         double_density: if True, the density is computed in double precision within a single-precision run (its body
             is traced with 64-bit types switched back on), for a likelihood whose waveform needs double precision.
+        batch_size: if given, the density of a batch of points is computed in chunks of this many points, which
+            bounds the memory of a call without changing the result.
         log: a function to report progress, or None.
 
     Returns:
@@ -131,7 +136,8 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
 
     single = dtype == jnp.float32
     with jax.enable_x64(not single):
-        run, density = _sampler(log_density, d, n_live, n_delete, n_steps, dtype, dlogz=dlogz, max_iter=max_iter)
+        run, density = _sampler(log_density, d, n_live, n_delete, n_steps, dtype, dlogz=dlogz, max_iter=max_iter,
+                                batch_size=batch_size)
         key_init, key_run = random.split(random.key(seed))
         t0 = time.perf_counter()
         u = jnp.zeros((4 * n_live, d), dtype)

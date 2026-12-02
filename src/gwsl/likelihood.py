@@ -66,7 +66,7 @@ N_PHASE = 1024         # points of the grid on which a precessing likelihood is 
 
 
 def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPhenomXPHM", settings=None,
-                          n_phase=N_PHASE):
+                          n_phase=N_PHASE, calibration=None):
     """Build the log likelihood of a precessing waveform with higher modes (IMRPhenomXPHM or
     IMRPhenomXPHM-SpinTaylor), marginalised over the reference phase, for the data of one event.
 
@@ -81,6 +81,8 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPheno
         waveform: "IMRPhenomXPHM" (``gwsl.xphm``) or "IMRPhenomXPHM-SpinTaylor" (``gwsl.xphm_st``).
         settings: the static settings of IMRPhenomXPHM-SpinTaylor (``gwsl.xphm_st.settings``).
         n_phase: the number of phases.
+        calibration: if given, the prior on the calibration of each detector (``gwsl.calibration.calibration_prior``),
+            over which the likelihood is also marginalised, at each phase (``gwsl.calibration.phase_terms``).
 
     Returns:
         A function of a dictionary of parameters (``M_c``, ``q``, ``a_1``, ``a_2``, ``tilt_1``, ``tilt_2``,
@@ -97,6 +99,12 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPheno
             return xphm.mode_pieces(*args)
         return xphm_st.mode_pieces(*args, f_min, fd.df, **settings)
 
+    from .calibration import calibrated, phase_terms, spline_basis, variances
+
+    if calibration is not None:
+        fd = calibrated(fd, calibration)
+        bases = {name: jnp.asarray(spline_basis(fd.f, calibration[name]["f"])) for name in detectors}
+        sigma2 = {name: jnp.asarray(variances(calibration, [name])) for name in detectors}
     f = jnp.asarray(fd.f)
     dets = [detector(name) for name in detectors]
     weight = {name: 4 * fd.df / jnp.asarray(fd.psd[name]) for name in detectors}
@@ -120,6 +128,10 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPheno
             z = r @ data[det.name]                                                             # <d | R_m>
             g = jnp.einsum("an,bn,n->ab", jnp.conj(r), r, weight[det.name])                   # <R_m | R_m'>
             log_l = log_l + jnp.real(z @ e) - 0.5 * jnp.real(jnp.einsum("an,ab,bn->n", jnp.conj(e), g, e))
+            if calibration is not None:
+                y = (r * data[det.name]) @ bases[det.name]
+                gram = jnp.conj(r).T[:, :, None] * r.T[:, None, :] * weight[det.name][:, None, None]
+                log_l = log_l + phase_terms(y, gram, bases[det.name], sigma2[det.name], e)
         out = logsumexp(log_l) - jnp.log(n_phase)
         return jnp.where(ok & jnp.isfinite(out), out, -jnp.inf)
 

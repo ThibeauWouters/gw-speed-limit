@@ -246,3 +246,51 @@ def marginal(z_parts, hh_parts, bases, sigma2):
     out = log_l0 + 0.5 * (g @ shift) - 0.5 * log_det
     ok = (det_k > 0) & (jnp.max(jnp.abs(shift) / jnp.sqrt(sigma2)) < SHIFT_MAX) & jnp.isfinite(out)
     return jnp.where(ok, out, log_l0)
+
+
+def phase_terms(y, gram, basis, sigma2, e):
+    """The calibration marginal of one detector for a likelihood marginalised over the phase numerically (IMRPhenomXPHM).
+
+    The signal in the detector is h(phi) = sum_a exp(i m_a phi) R_a, over the groups of modes a. At a fixed phase, the
+    log likelihood Re <d | h> - <h | h> / 2 is linear plus quadratic in the fluctuations of the calibration about the
+    mean of its prior, without the logarithm of a Bessel function, so each phase has its own Gaussian integral over
+    them, exact to second order, and the phase is marginalised afterwards. The amplitude and the phase of the
+    calibration then decouple, with
+
+        g_A = Re z - hh,   g_phi = -Im z,   M_A = H + diag(1 / sigma_A^2),   M_phi = H + diag(1 / sigma_phi^2),
+
+    where z_k = <d | h S_k> and hh_k = <h | h S_k> at that phase, and H_kl = <h S_k | h S_l>.
+
+    Args:
+        y: (groups, nodes), sum over the points (frequencies or bins) of the contributions to <d | R_a> times the basis.
+        gram: (points, groups, groups), the contributions of each point to <R_a | R_b>.
+        basis: (points, nodes), the spline basis at the points.
+        sigma2: (2 nodes,), the prior variances of the amplitude and then of the phase at the nodes.
+        e: (groups, phases), exp(i m_a phi) at each phase.
+
+    Returns:
+        (phases,), the term to add to the log likelihood at each phase before the marginalisation over the phase. Where
+        the expansion is not valid at a phase (the calibration preferred by the data is more than ``SHIFT_MAX`` standard
+        deviations from the mean on any node), that phase gets no correction.
+    """
+    from jax import lax
+    from jax.scipy.linalg import solve_triangular
+
+    highest = lax.Precision.HIGHEST
+    n = basis.shape[1]
+    z = jnp.matmul(e.T, y, precision=highest)                                               # (phases, nodes)
+    t = jnp.einsum("pj,pab->jab", basis, gram, precision=highest)                            # (nodes, groups, groups)
+    q = jnp.einsum("pj,pk,pab->abjk", basis, basis, gram, precision=highest)                  # (groups, groups, n, n)
+    w = jnp.conj(e)[:, None, :] * e[None, :, :]                                              # (groups, groups, phases)
+    hh = jnp.real(jnp.einsum("abn,jab->nj", w, t, precision=highest))                         # (phases, nodes)
+    h = jnp.real(jnp.einsum("abn,abjk->njk", w, q, precision=highest))                        # (phases, nodes, nodes)
+    out, ok = 0.0, True
+    for g, s2 in ((jnp.real(z) - hh, sigma2[:n]), (-jnp.imag(z), sigma2[n:])):
+        chol = jnp.linalg.cholesky(h + jnp.diag(1 / s2)[None])
+        x = solve_triangular(chol, g[:, :, None], lower=True)
+        shift = solve_triangular(jnp.swapaxes(chol, 1, 2), x, lower=False)[..., 0]
+        x = x[..., 0]
+        out = out + (0.5 * jnp.sum(x * x, axis=1) - jnp.sum(jnp.log(jnp.diagonal(chol, axis1=1, axis2=2)), axis=1)
+                     - 0.5 * jnp.sum(jnp.log(s2)))
+        ok = ok & (jnp.max(jnp.abs(shift) / jnp.sqrt(s2)[None], axis=1) < SHIFT_MAX)
+    return jnp.where(ok & jnp.isfinite(out), out, 0.0)
