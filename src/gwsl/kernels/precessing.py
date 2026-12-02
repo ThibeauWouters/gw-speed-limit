@@ -150,3 +150,27 @@ def spintaylor_pieces(f_min, delta_f, f_top, tolerance=SPINTAYLOR_TOLERANCE, end
         return z[0], z[1], z[2]
 
     return pieces
+
+def spintaylor_pieces_many(f_min, delta_f, f_top, tolerance=SPINTAYLOR_TOLERANCE, end="root"):
+    """As ``spintaylor_pieces``, for many sources at once: a function of params (n, 10), m_1, m_2 [solar masses],
+    chi_1, chi_2 (LAL's frame), d_L [Mpc] and iota, of the frequencies and of f_ref, that returns h, t_plus and t_cross
+    (n, 3, 5 modes, n_f) and whether each source has a waveform (n,)."""
+    if not available("cpu"):
+        raise RuntimeError("the kernel for the CPU is not built (see scripts/build_kernels.sh)")
+    lib = ctypes.cdll.LoadLibrary(str(library("cpu")))
+    entry = lib.gwsl_xphm_st_pieces
+    entry.restype = ctypes.c_int
+    settings = np.asarray([f_min, delta_f, f_top, tolerance, SPINTAYLOR_END[end]], float)
+    pointer = lambda a: a.ctypes.data_as(ctypes.c_void_p)
+
+    def pieces(params, f, f_ref):
+        params = np.ascontiguousarray(params, float)
+        f = np.ascontiguousarray(np.asarray(f, float))
+        out = np.empty((len(params), 3, 5, len(f), 2))
+        ok = np.empty(len(params), np.int32)
+        if entry(ctypes.c_int(len(params)), pointer(params), ctypes.c_int(len(f)), pointer(f), ctypes.c_double(f_ref),
+                 pointer(settings), pointer(out), pointer(ok)) != 0:
+            raise RuntimeError("the SpinTaylor pieces kernel failed")
+        return out[..., 0] + 1j * out[..., 1], ok.astype(bool)
+
+    return pieces

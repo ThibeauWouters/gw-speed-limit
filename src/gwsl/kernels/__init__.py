@@ -32,6 +32,7 @@ from .precessing import (
     CompiledPrecessingLikelihood,
     precessing_binned_likelihood,
     spintaylor_pieces,
+    spintaylor_pieces_many,
 )
 from .sampling import CHART_SIZE, MAX_DIMENSIONS, chart_array, de_nested_sampling, density, latent_nested_sampling
 
@@ -39,4 +40,4 @@ __all__ = ["ANGLES", "CHART_SIZE", "EXACT_KEYS", "EXACT_NODES", "EXACT_PRUNE", "
            "MAX_DIMENSIONS", "PARAMETERS", "PRUNE", "SPINTAYLOR_END", "SPINTAYLOR_TOLERANCE", "TARGET", "WAVEFORMS",
            "CompiledLikelihood", "CompiledPrecessingLikelihood", "available", "binned_likelihood", "chart_array", "de_nested_sampling",
            "density", "exact_likelihood", "exact_precessing_likelihood", "latent_nested_sampling", "library",
-           "precessing_binned_likelihood", "register", "spintaylor_pieces"]
+           "precessing_binned_likelihood", "register", "spintaylor_pieces", "spintaylor_pieces_many"]
