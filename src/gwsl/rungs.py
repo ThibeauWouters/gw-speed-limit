@@ -327,7 +327,7 @@ def from_aligned(p):
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
                      single=False, coordinates=False, de=False, single_loop=False, calibration=False, compiled=False,
-                     mc_prior="lvk", epsilon=None, pilot=True, **settings):
+                     mc_prior="lvk", epsilon=None, pilot=True, spintaylor_end="root", **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
     along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
@@ -347,13 +347,17 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     (``gwsl.kernels.precessing_binned_likelihood``) with the compiled sampler of ``gwsl.latent`` (the settings of
     ``LATENT`` and ``ADAPT``, and those of ``LATENT_PILOT`` in the stages before the last). ``epsilon``, if given,
     is the phase tolerance of the bins of the precessing stages in place of that of ``PRECESSING``, and the settings
-    of the sampler in ``settings`` apply to the last stage (the pilot stages keep theirs).
+    of the sampler in ``settings`` apply to the last stage (the pilot stages keep theirs). ``spintaylor_end`` is where
+    the compiled SpinTaylor angles take the end of their inspiral angles (``gwsl.kernels.SPINTAYLOR_END``): "root" as
+    the reference code, or "lal" for LAL's own end (the high-precision option, slower for heavy sources).
     """
     from .relbin import precessing_binned_likelihood
     from .run import setup
     from .xphm_st import settings as spintaylor_settings
 
     w = PRECESSING[waveform]
+    if spintaylor_end != "root" and not (compiled and waveform == "IMRPhenomXPHM-SpinTaylor"):
+        raise NotImplementedError("spintaylor_end is an option of the compiled SpinTaylor angles only")
     if epsilon is not None:
         w = {**w, "relbin": {**w["relbin"], "epsilon": epsilon}}
     s = event.settings
@@ -390,7 +394,8 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
         extra_relbin = {"calibration": prior_calibration}
         if compiled:        # the exact likelihood of the refits on the CPU in double precision (exact.h)
             compiled_exact = kernels.exact_precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"],
-                                                                 prior_calibration, waveform, f_min=f_min)
+                                                                 prior_calibration, waveform, f_min=f_min,
+                                                                 spintaylor_end=spintaylor_end)
     if compiled_exact is not None:
         exact = lambda p: compiled_exact({k: np.asarray(v) for k, v in p.items()})
     elif calibration:
@@ -403,7 +408,8 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
         angles = "IMRPhenomXPHM" if waveform == "IMRPhenomXPHM" else "IMRPhenomXPHM_SpinTaylor"
         binned = lambda fiducial: kernels.precessing_binned_likelihood(fd, event.detectors, s["trigger_time"],
                                                                        s["f_ref"], fiducial, waveform=angles,
-                                                                       f_min=f_min, **w["relbin"], **extra_relbin)
+                                                                       f_min=f_min, spintaylor_end=spintaylor_end,
+                                                                       **w["relbin"], **extra_relbin)
     else:
         binned = lambda fiducial: precessing_binned_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"],
                                                                fiducial, single=single, **w["relbin"], **extra_relbin)
@@ -459,6 +465,8 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
 
     result.settings = {**result.settings, "seed": seed, "n_stages": w["n_stages"], "n_refit": n_refit,
                        "relbin": dict(w["relbin"])}
+    if compiled and waveform == "IMRPhenomXPHM-SpinTaylor":
+        result.settings["spintaylor_end"] = spintaylor_end
     result.time_compile = time_compile
     time_stages = sum(st["time_sampling"] for st in stages)
     result.time_sampling = time_stages

@@ -27,6 +27,7 @@ from .library import HANDLERS, LIBRARIES, available, library, register
 from .precessing import (
     ANGLES,
     PRUNE,
+    SPINTAYLOR_END,
     SPINTAYLOR_TOLERANCE,
     CompiledPrecessingLikelihood,
     precessing_binned_likelihood,
@@ -35,7 +36,7 @@ from .precessing import (
 from .sampling import CHART_SIZE, MAX_DIMENSIONS, chart_array, de_nested_sampling, density, latent_nested_sampling
 
 __all__ = ["ANGLES", "CHART_SIZE", "EXACT_KEYS", "EXACT_NODES", "EXACT_PRUNE", "HANDLERS", "LIBRARIES",
-           "MAX_DIMENSIONS", "PARAMETERS", "PRUNE", "SPINTAYLOR_TOLERANCE", "TARGET", "WAVEFORMS", "CompiledLikelihood",
-           "CompiledPrecessingLikelihood", "available", "binned_likelihood", "chart_array", "de_nested_sampling",
+           "MAX_DIMENSIONS", "PARAMETERS", "PRUNE", "SPINTAYLOR_END", "SPINTAYLOR_TOLERANCE", "TARGET", "WAVEFORMS",
+           "CompiledLikelihood", "CompiledPrecessingLikelihood", "available", "binned_likelihood", "chart_array", "de_nested_sampling",
            "density", "exact_likelihood", "exact_precessing_likelihood", "latent_nested_sampling", "library",
            "precessing_binned_likelihood", "register", "spintaylor_pieces"]

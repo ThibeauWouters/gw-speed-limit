@@ -25,11 +25,12 @@ FIDUCIAL = {"M_c": 30.0, "q": 0.8, "a_1": 0.4, "a_2": 0.2, "tilt_1": 1.4, "tilt_
 F_REF = 20.0
 
 
-def case(fd, waveform, calibration, shift, n_near=6, n_prior=30, seed=0):
+def case(fd, waveform, calibration, shift, n_near=6, n_prior=30, seed=0, spintaylor_end="root"):
     """The compiled likelihood of a waveform ("IMRPhenomXPHM" or "IMRPhenomXPHM_SpinTaylor"), the sampling
     coordinates and their box, and points of the unit cube near the fiducial and over the prior."""
     args = (fd, ["H1", "L1"], TRIGGER, F_REF, FIDUCIAL)
-    compiled = kernels.precessing_binned_likelihood(*args, waveform=waveform, epsilon=0.1, calibration=calibration)
+    compiled = kernels.precessing_binned_likelihood(*args, waveform=waveform, epsilon=0.1, calibration=calibration,
+                                                    spintaylor_end=spintaylor_end)
     gmst = sidereal_time(TRIGGER)
     pr = PrecessingPrior(Bounds((25.0, 35.0), 0.2, 0.99, (100.0, 2000.0), (-0.1, 0.1)), ["H1", "L1"], gmst)
     s = linear_free_shift(**compiled.linear_free, waveform="IMRPhenomD", f_ref=F_REF) if shift else None
@@ -61,8 +62,8 @@ def test_the_compiled_spintaylor_density_is_that_of_jax(monkeypatch):
     gwsl.xphm_st in double precision, with LAL's grid of gamma; the rest of the JAX likelihood in single precision, as
     the kernel's. The two integrate the precession equations in different ways and agree to the tolerance of the
     integration (test_xphm_kernel.py): almost every point to 1e-3, and to some 0.1 the few sources where the end of the
-    inspiral angles falls in a different place (LAL's rule on the steps of its integrator, which gwsl.xphm_st
-    follows and the kernel does not)."""
+    inspiral angles falls in a different place (LAL's rule on the steps of its integrator, which gwsl.xphm_st follows
+    and the kernel by default does not)."""
     fd = with_signal()
     compiled, coordinates, box, u = case(fd, "IMRPhenomXPHM_SpinTaylor", None, shift=False)
     static = xphm_st.settings(float(fd.f[0]), F_REF, fd.df, float(fd.f[-1]), 0.99 * 2 * component_masses(25.0, 1.0)[0],
@@ -102,14 +103,16 @@ def gpu():
 
 
 @pytest.mark.skipif(not kernels.available("CUDA") or gpu() is None, reason="no GPU, or the GPU kernel is not built")
-@pytest.mark.parametrize("waveform", ["IMRPhenomXPHM", "IMRPhenomXPHM_SpinTaylor"])
-def test_the_gpu_precessing_density_is_that_of_the_cpu(waveform):
+@pytest.mark.parametrize("waveform, end", [("IMRPhenomXPHM", "root"), ("IMRPhenomXPHM_SpinTaylor", "root"),
+                                           ("IMRPhenomXPHM_SpinTaylor", "lal")])
+def test_the_gpu_precessing_density_is_that_of_the_cpu(waveform, end):
     """The staged form of the GPU (mixed precision for the modes and the twist, the SpinTaylor equations with their
     right-hand side in single precision) against the CPU's form (double precision to the ratios of the modes), with
-    the calibration marginal and the linear-free shift: the bulk to 1e-4, and a few points to some 0.02 (the two forms
-    round differently in single precision)."""
+    the calibration marginal and the linear-free shift, and for the SpinTaylor angles both ends of their inspiral
+    angles: the bulk to 1e-4, and a few points to some 0.02 (the two forms round differently in single precision)."""
     fd = with_signal()
-    compiled, coordinates, box, u = case(fd, waveform, prior(0.05, mu=0.01), shift=True, n_near=10, n_prior=60)
+    compiled, coordinates, box, u = case(fd, waveform, prior(0.05, mu=0.01), shift=True, n_near=10, n_prior=60,
+                                         spintaylor_end=end)
     density = jax.jit(kernels.density(compiled, coordinates, box))
     on = {}
     for name, device in (("cpu", jax.devices("cpu")[0]), ("gpu", gpu())):

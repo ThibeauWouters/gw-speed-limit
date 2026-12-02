@@ -18,6 +18,11 @@ from .data import REVISION
 from .run import Stream, analyse, save
 from .rungs import RUNGS, TOP
 
+HIGH_PRECISION = ("IMRPhenomXPHM-SpinTaylor: the end of the inspiral angles from LAL's own integration of the end "
+                  "of the inspiral, past the root of its energy test, rather than from the last time sample before "
+                  "that root, as the reference code has it (spintaylor_end 'lal'; up to ten times slower for heavy "
+                  "sources)")
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="gwsl", description="Rapid parameter estimation for gravitational-wave signals.")
@@ -36,6 +41,7 @@ def main(argv=None):
     run.add_argument("--n-delete", type=int, help="points replaced per iteration (default: that of the rung and waveform)")
     run.add_argument("--n-inner-per-dim", type=int, help="slice steps per new point and dimension (rungs 1 to 4)")
     run.add_argument("--n-steps", type=int, help="differential-evolution moves per new point (from rung 5 on)")
+    run.add_argument("--high-precision", action="store_true", help=HIGH_PRECISION)
     cards = commands.add_parser("cards", help="write the cards of a folder of results")
     cards.add_argument("root", nargs="?", default="results", help="the folder of results (default ./results)")
     cards.add_argument("--repo-id", help="the Hugging Face dataset the folder is published to, for the cards")
@@ -73,6 +79,7 @@ def main(argv=None):
     catalogue.add_argument("--n-live", type=int, help="live points of the last stage (default: that of the rung)")
     catalogue.add_argument("--n-delete", type=int, help="points replaced per iteration in the last stage (default: "
                            "that of the rung)")
+    catalogue.add_argument("--high-precision", action="store_true", help=HIGH_PRECISION)
     catalogue.add_argument("--epsilon", type=float, help="the phase tolerance of the bins of a precessing waveform "
                            "(default: that of the rung, see gwsl.rungs.PRECESSING)")
     catalogue.add_argument("--out", default="results", help="folder for the results (default ./results)")
@@ -82,11 +89,13 @@ def main(argv=None):
     reweight.add_argument("folder", help="the folder of the catalogue (with catalogue.json)")
     reweight.add_argument("--events", nargs="+", help="only these events (full or short names)")
     reweight.add_argument("--n-draws", type=int, default=5000, help="equal-weight draws of each posterior (default 5000)")
+    reweight.add_argument("--high-precision", action="store_true", help=HIGH_PRECISION + " (default: that of each run)")
     args = parser.parse_args(argv)
     if args.command == "reweight":
         from .reweight import reweight_catalogue
 
-        out = reweight_catalogue(args.folder, args.events, args.n_draws, log=lambda m: print(m, flush=True))
+        out = reweight_catalogue(args.folder, args.events, args.n_draws, log=lambda m: print(m, flush=True),
+                                 spintaylor_end="lal" if args.high_precision else None)
         print(f"{len(out)} events -> {Path(args.folder) / 'exact.json'}", flush=True)
         return
     if args.command == "catalogue":
@@ -99,6 +108,8 @@ def main(argv=None):
             settings.update(json.loads(args.sampler))
         if args.no_pilot:
             settings["pilot"] = False
+        if args.high_precision:
+            settings["spintaylor_end"] = "lal"
         record = run_catalogue(args.out, args.kind, args.waveform, f"rung{args.rung}", args.seed, args.events,
                                args.revision, log=lambda m: print(m, flush=True), mc_prior=args.mc_prior or preset["mc_prior"], **settings)
         p = record["processes"][-1]
@@ -123,6 +134,8 @@ def main(argv=None):
             clock = stream.event()
             sampler = {k: getattr(args, k) for k in ("n_live", "n_delete", "n_inner_per_dim", "n_steps")
                        if getattr(args, k)}
+            if args.high_precision:
+                sampler["spintaylor_end"] = "lal"
             result, info = analyse(event, seed, f"rung{args.rung}", args.revision, log=lambda m: print(m, flush=True),
                                    waveform=args.waveform, **sampler)
             info["command"] = shlex.join(["gwsl", *(sys.argv[1:] if argv is None else argv)])

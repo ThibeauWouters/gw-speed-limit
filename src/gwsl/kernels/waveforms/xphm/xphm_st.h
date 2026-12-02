@@ -23,9 +23,13 @@ namespace gwsl {
 namespace xphm {
 
 // What the angles need of the data: the lowest frequency and the frequency step of the data, which set LAL's start of
-// the angles and its grid of gamma, the largest frequency [Hz], and the tolerance of a step of the solve
+// the angles and its grid of gamma, the largest frequency [Hz], and the tolerance of a step of the solve; and where the
+// end of the inspiral angles is taken: from the last time sample before the root of LAL's energy test (the default,
+// as the reference code), or with lal_end (the high-precision option) from LAL's last sample, past the root, found with
+// LAL's own integration of the end of the inspiral (spintaylor_end)
 struct SpinTaylorSettings {
     double f_min, delta_f, f_top, tol;
+    bool lal_end;
 };
 
 struct XPHMST {
@@ -36,13 +40,14 @@ struct XPHMST {
     Nodes nodes;
 };
 
-// The set-up of a source in four parts, which a GPU runs as separate kernels (the solve a thread a side, the modes
-// beside it): xphm_st_row, solve_side for each side, xphm_st_modes and xphm_st_finish. xphm_st_setup runs them in turn.
+// The set-up of a source in five parts, which a GPU runs as separate kernels (the solve a thread a side, the modes
+// beside it): xphm_st_row, solve_side for each side, spintaylor_end (with lal_end), xphm_st_modes and xphm_st_finish.
+// xphm_st_setup runs them in turn.
 
 // The row of the solve; true where the solve is to be made (false: LAL's fallback to the MSA angles)
 GWSL_HD bool xphm_st_row(double m1, double m2, const double* chi1, const double* chi2, double inclination,
                          double phi_ref, double f_ref, const SpinTaylorSettings& s, XPHMST* w) {
-    spintaylor_row(m1, m2, chi1, chi2, phi_ref, inclination, f_ref, s.f_min, s.delta_f, s.f_top, &w->row);
+    spintaylor_row(m1, m2, chi1, chi2, phi_ref, inclination, f_ref, s.f_min, s.delta_f, s.f_top, s.lal_end, &w->row);
     return !w->row.msa;
 }
 
@@ -76,6 +81,7 @@ GWSL_HD int xphm_st_status(double m1, double m2, const double* chi1, const doubl
         h.count[1] = r[1].count;
         h.u_end = r[1].u_end;
         h.t_end = r[1].t_end;
+        h.last = r[1].last;
         h.u_ref = r[1].u_ref;
     }
     w->msa = h.status == NO_SOLVE;
@@ -97,13 +103,18 @@ GWSL_HD int xphm_st_finish(double m1, double m2, const double* chi1, const doubl
 }
 
 // The source (the arguments of xphm_setup) with the settings of the data, in turn. Returns VALID, FULL (the slots are
-// too small) or FAILED (a step of the solve became too small; the source has no waveform).
+// too small) or FAILED (a step of the solve became too small; the source has no waveform). gate, with s.lal_end: LAL's
+// integration of the end of the inspiral only where it is needed (spintaylor_end_needed); false runs it for every source
+// (the tests).
 GWSL_HD int xphm_st_setup(double m1, double m2, const double* chi1, const double* chi2, double distance,
                           double inclination, double phi_ref, double f_ref, const SpinTaylorSettings& s,
-                          const NodeSlots& slots, XPHMST* w) {
+                          const NodeSlots& slots, XPHMST* w, bool gate = true) {
     SideResult r[2];
-    if (xphm_st_row(m1, m2, chi1, chi2, inclination, phi_ref, f_ref, s, w))
+    if (xphm_st_row(m1, m2, chi1, chi2, inclination, phi_ref, f_ref, s, w)) {
         for (int side = 0; side < 2; ++side) r[side] = solve_side(w->row, side, s.tol, slots);
+        if (s.lal_end && r[0].status == VALID && r[1].status == VALID)
+            r[1].last = spintaylor_last(w->row, slots, r[0], r[1], gate);
+    }
     const int status = xphm_st_finish(m1, m2, chi1, chi2, distance, inclination, phi_ref, f_ref, r, slots, w);
     if (status == VALID && !w->msa) xphm_st_modes(m1, m2, chi1, chi2, distance, inclination, phi_ref, f_ref, w);
     return status;
