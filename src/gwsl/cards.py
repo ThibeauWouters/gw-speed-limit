@@ -44,6 +44,7 @@ LABELS = {"M_c": r"$\mathcal{M}$ [M$_\odot$]", "q": r"$q$", "chi_1": r"$\chi_1$"
 LINESTYLES = ["-", "--", ":", "-."]   # one per kind of hardware; each run has its own colour
 N_DRAWS = 200          # posterior draws for the waveform reconstruction
 N_JSD = 5000           # equal-weight samples per run for the Jensen-Shannon divergences
+JSD_UNIT = ("millibits", 1e3)          # the unit the card quotes the Jensen-Shannon divergences in, per bit
 
 
 def find_runs(root):
@@ -519,13 +520,14 @@ def card(runs, folder, reference=None, rng=None):
         ax.minorticks_off()
     y += 1.9 + 0.75 + 0.5 * variants
 
-    cols = [("Parameter", xr), ("Median, 90\\%" if tex else "Median, 90%", xr + 1.45),
-            ("Largest JSD [bits]", xr + 2.75)] + ([(f"JSD to {ref['name']} [bits]", xr + 4.2)] if ref else [])
+    unit, per_bit = JSD_UNIT
+    cols = [("Parameter", xr), ("Median, 90\\%" if tex else "Median, 90%", xr + 1.3),
+            (f"Largest JSD [{unit}]", xr + 2.5)] + ([(f"JSD to {ref['name']} [{unit}]", xr + 4.05)] if ref else [])
     rows = []
     for k in keys:
         v = worst[k][0] if worst[k] is not None else None
-        rows.append([LABELS[k], _interval(pooled[k]), "-" if v is None else f"{v:.4f}"]
-                    + ([f"{to_ref[k]:.4f}"] if ref else []))
+        rows.append([LABELS[k], _interval(pooled[k]), "-" if v is None else f"{per_bit * v:.1f}"]
+                    + ([f"{per_bit * to_ref[k]:.1f}"] if ref else []))
     _table(fig, W, H, cols, rows, y, row, xr + wr, fontsize=10.5)
 
     made = f"gwsl {__version__} ({(_commit() or 'unknown commit')[:7]})"
@@ -537,7 +539,7 @@ def card(runs, folder, reference=None, rng=None):
                                     + (" (posteriors and ln Z under the exact likelihood)" if exact else "")
                                     + ".\nThe signal is reconstructed from "
                                     f"{N_DRAWS} draws from all the runs together, with the phase drawn from its "
-                                    "conditional posterior, and the largest JSD is between the one-dimensional marginals "
+                                    f"conditional posterior, and the largest JSD (in {JSD_UNIT[0]}) is between the one-dimensional marginals "
                                     f"of any two runs, from {N_JSD} samples of each.", tex), fontsize=9,
              color=C["reference"], va="bottom", linespacing=1.5)
     folder.mkdir(parents=True, exist_ok=True)
