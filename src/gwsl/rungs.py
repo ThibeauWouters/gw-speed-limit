@@ -342,7 +342,8 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     the fourth rung, with ``de``, both use the sampler of ``gwsl.de``, as in the fifth rung, and with ``single_loop``,
     its loop is in single precision, as in the sixth rung, with the waveform of IMRPhenomXPHM still in double
     precision. With ``compiled`` (and the others), as in the twelfth rung: the aligned-spin analysis is that of the
-    twelfth rung of IMRPhenomD, and the stages of the precessing waveform sample the compiled density
+    twelfth rung of IMRPhenomD, refitting its fiducial from ``N_REFIT`` points (``n_refit`` is for the precessing
+    stages), and the stages of the precessing waveform sample the compiled density
     (``gwsl.kernels.precessing_binned_likelihood``) with the compiled sampler of ``gwsl.latent`` (the settings of
     ``LATENT`` and ``ADAPT``, and those of ``LATENT_PILOT`` in the stages before the last).
     """
@@ -357,7 +358,7 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
         from . import kernels
 
         aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log,
-                                                       n_refit, {"sampler": "compiled"}, refit_last=True,
+                                                       N_REFIT, {"sampler": "compiled"}, refit_last=True,
                                                        relbin=kernels.binned_likelihood, coordinates=True, de=True,
                                                        single_loop=True, calibration=True, single_search=True,
                                                        pilot=PILOT, compiled_refit=True, mc_prior=mc_prior)
