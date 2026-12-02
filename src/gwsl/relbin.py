@@ -244,6 +244,8 @@ def float32_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_de
 
 
 C_FLOOR = 0.02         # the floor of the fiducial's twist in a detector, as a fraction of its largest value
+H_FLOOR = 1e-6         # the floor of each mode of the fiducial, as a fraction of its largest value: a mode that passes
+                       # through ~0 at a bin edge makes h / h' overflow in single precision (the reference's RB_HFLOOR)
 
 
 def _pieces(p, f, f_ref):
@@ -338,6 +340,9 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, e
     fiducial_pieces = _precessing_pieces if pieces is None else pieces
     h_f, tp_f, tc_f = (np.asarray(x) for x in fiducial_pieces(fid, jnp.asarray(f), f_ref))
     h_fe, tp_fe, tc_fe = (np.asarray(x) for x in fiducial_pieces(fid, f_e, f_ref))
+    h_max = np.abs(h_f).max(axis=1, keepdims=True)
+    h_floor = lambda h: h / np.where(np.abs(h) > 0, np.abs(h), 1.0) * (np.abs(h) + H_FLOOR * h_max)
+    h_f, h_fe = h_floor(h_f), h_floor(h_fe)
     s = {}
     for det in dets:
         f_plus, f_cross, delay = (float(x) for x in response(det, fid["ra"], fid["dec"], fid["psi"],

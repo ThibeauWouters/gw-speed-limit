@@ -33,3 +33,33 @@ def test_a_detector_whose_band_starts_higher_has_no_weight_below_it():
     below = fd.f < 30.0
     assert np.all(np.isinf(fd.psd["H1"][below])) and np.all(fd.data["H1"][below] == 0)
     assert np.all(np.isfinite(fd.psd["H1"][~below])) and np.all(np.isfinite(fd.psd["L1"]))
+
+
+def test_the_window_power_follows_the_release_and_makes_the_windowed_noise_white():
+    from gwsl.data import Event, frequency_domain, window_power
+
+    rate, duration = 256.0, 4.0
+    rng = np.random.default_rng(1)
+    f = np.linspace(0, rate / 2, 513)
+    psd = {"H1": (f, np.full_like(f, 2 / rate))}               # the one-sided PSD of unit-variance white noise
+    settings = {"trigger_time": 10.0, "duration": duration, "post_trigger_duration": 2.0, "tukey_roll_off": 0.4,
+                "f_min": {"H1": 20.0}, "f_max": {"H1": 100.0}}
+
+    def event(release, simulated=False):
+        strain = {"H1": (rng.normal(size=int(16 * rate)), 0.0, rate)}
+        info = {"release": release, **({"simulated": True} if simulated else {})}
+        return Event("test", ["H1"], strain, psd, settings, {}, info)
+
+    assert [window_power(event(r))[0] for r in ("GWTC-2.1", "GWTC-3", "GWTC-1", "GWTC-4.1", "GWTC-5.0", "")] == \
+        [True, True, True, False, False, False]
+    assert not window_power(event("GWTC-3", simulated=True))[0]
+    assert window_power(event("GWTC-5.0"), "all")[0] and not window_power(event("GWTC-3"), "none")[0]
+    # the windowed noise, whitened by the PSD with the factor, has 4 df |d|^2 / S of mean 2 (one-sided, complex)
+    whitened = []
+    for _ in range(200):
+        fd = frequency_domain(event("GWTC-2.1"))
+        whitened.append(4 * fd.df * np.abs(fd.data["H1"]) ** 2 / fd.psd["H1"])
+    w = np.mean(whitened)
+    assert abs(w - 2) < 0.05
+    plain = frequency_domain(event("GWTC-4.1")).psd["H1"]
+    assert np.allclose(fd.psd["H1"] / plain, 1 - 5 / 8 * 0.2, rtol=1e-3)     # mean(w^2) of a Tukey window, alpha 0.2

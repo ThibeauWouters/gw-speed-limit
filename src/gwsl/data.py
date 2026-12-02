@@ -6,6 +6,7 @@ a single event (or reads them from a local folder with the same layout), cuts ou
 data in the frequency domain, which is the form the likelihood works with.
 """
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,6 +15,11 @@ from scipy.signal.windows import tukey
 
 DATASET = "speed-limits/lvk-catalogue"
 REVISION = "v1.0"
+# Whether the PSD is multiplied by the power of the window, mean(w^2), as bilby did before version 2.3 (its
+# ``window_factor``; since then only with BILBY_INCORRECT_PSD_NORMALIZATION set): "lvk" follows the LVK analysis of each
+# event (see ``window_power``), "all" multiplies every event's PSD, "none" none
+WINDOW_POWER = os.environ.get("GWSL_WINDOW_POWER", "lvk")
+assert WINDOW_POWER in ("lvk", "all", "none"), f"GWSL_WINDOW_POWER={WINDOW_POWER!r}: lvk, all or none"
 
 
 @dataclass
@@ -125,6 +131,30 @@ def segment(x, t0, rate, start, duration):
     return np.asarray(x[i0:i0 + n], dtype=np.float64), t0 + i0 / rate
 
 
+def window_power(event, rule=None):
+    """Whether the PSD of an event is multiplied by the power of the window, and why.
+
+    The windowed noise has power mean(w^2) S, and bilby multiplied the PSD by that factor until version 2.3, so the LVK
+    analyses of GWTC-1, GWTC-2.1 and GWTC-3 have it (the LALInference ones are taken to follow them) and those of
+    GWTC-4 and later (bilby 2.6) do not. The largest ln L of the LVK posteriors confirms this: against ours without the
+    factor it is higher by a median 9% at network SNR above 15 in GWTC-2.1 and GWTC-3, and by 0.3-0.7% in GWTC-4.1 and
+    GWTC-5.0 (1 / mean(w^2) = 1.14 for the usual window, before the noise terms). Under the rule "lvk" an event follows
+    its release (none for an event of no release); a simulated event (``info["simulated"]``) has no factor.
+
+    Returns:
+        (True or False, the reason).
+    """
+    rule = WINDOW_POWER if rule is None else rule
+    if rule != "lvk":
+        return rule == "all", f"GWSL_WINDOW_POWER={rule}"
+    if event.info.get("simulated"):
+        return False, "simulated data"
+    release = event.info.get("release", "")
+    if release.startswith(("GWTC-1", "GWTC-2", "GWTC-3")):
+        return True, f"{release}: the LVK analysis (bilby < 2.3 or LALInference) has the window factor"
+    return False, f"{release or 'no release'}: the LVK analysis (bilby >= 2.3) has no window factor"
+
+
 def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=None, roll_off=None):
     """The windowed Fourier transform of the analysis segment and the PSD, in the analysis band.
 
@@ -134,7 +164,8 @@ def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=
     held in the dataset, without resampling, which is fine since the band sits well below the Nyquist frequency. Some
     of the LVK PSDs are infinite at frequencies outside the band, which we leave out when interpolating. Where the
     detectors start at different frequencies (with one highest frequency), the band starts at the lowest, and the PSD
-    of each detector is infinite below its own start, which gives those frequencies no weight.
+    of each detector is infinite below its own start, which gives those frequencies no weight. The PSD is multiplied by
+    the power of the window where ``window_power`` says so.
     """
     s = event.settings
     duration = s["duration"] if duration is None else duration
@@ -146,6 +177,7 @@ def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=
         raise NotImplementedError("the detectors have different highest frequencies; pass f_max explicitly")
     lo, hi = min(starts.values()), hi.pop()
     start = s["trigger_time"] + post_trigger - duration
+    factor = window_power(event)[0]
     data, psd = {}, {}
     for det in event.detectors:
         x, t0, rate = event.strain[det]
@@ -156,7 +188,7 @@ def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=
         data[det] = (np.fft.rfft(seg * window) / rate)[band]
         f, s_n = event.psd[det]
         finite = np.isfinite(s_n)
-        psd[det] = np.interp(freqs[band], f[finite], s_n[finite])
+        psd[det] = np.interp(freqs[band], f[finite], s_n[finite]) * (np.mean(window ** 2) if factor else 1.0)
         if starts[det] > lo:              # a detector whose band starts higher has no weight (and no data) below it
             psd[det] = np.where(freqs[band] >= starts[det], psd[det], np.inf)
             data[det] = np.where(freqs[band] >= starts[det], data[det], 0.0)

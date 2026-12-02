@@ -22,7 +22,7 @@ import jax.extend
 import numpy as np
 
 from . import __version__
-from .data import DATASET, REVISION, Event, event_folder, frequency_domain, read_event
+from .data import DATASET, REVISION, Event, event_folder, frequency_domain, read_event, window_power
 from .detectors import sidereal_time
 from .likelihood import phase_marginalised_likelihood
 from .prior import PUBLISHED, PrecessingPrior, Prior, TidalPrior, component_masses, lvk_bounds, lvk_prior
@@ -155,7 +155,8 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None
     s = event.settings
     analysis = {"detectors": event.detectors, "trigger_time": s["trigger_time"], "duration": s["duration"],
                 "post_trigger_duration": s["post_trigger_duration"], "f_min": s["f_min"], "f_max": s["f_max"],
-                "tukey_roll_off": s["tukey_roll_off"], "f_ref": s["f_ref"], "prior": asdict(prior.bounds)}
+                "tukey_roll_off": s["tukey_roll_off"], "f_ref": s["f_ref"], "prior": asdict(prior.bounds),
+                "window_power": dict(zip(("applied", "reason"), window_power(event), strict=True))}
     if left_out:
         analysis["detectors_left_out"] = left_out
     if "prior_M_c" in extra.get("trigger", {}):        # the chirp-mass prior from the search (see gwsl.rungs)
