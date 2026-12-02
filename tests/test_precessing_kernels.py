@@ -123,3 +123,18 @@ def test_the_gpu_precessing_density_is_that_of_the_cpu(waveform, end):
     assert finite.sum() >= 20
     d = np.abs(on["gpu"] - on["cpu"])[finite]
     assert np.median(d) < 1e-3 and np.max(d) < 5e-2
+
+
+def test_many_spintaylor_pieces_are_those_of_one_at_a_time():
+    p = {"M_c": 28.0, "q": 0.8, "a_1": 0.5, "a_2": 0.3, "tilt_1": 1.0, "tilt_2": 2.0, "phi_12": 0.4, "phi_jl": 1.2,
+         "theta_jn": 0.7}
+    f = np.linspace(20.0, 512.0, 2000)
+    one = kernels.spintaylor_pieces(20.0, 0.25, 512.0)(p, f, 20.0)
+    iota, chi_1, chi_2 = (np.asarray(x, float) for x in lal_frame_spins(p, 20.0))
+    m_1, m_2 = (float(x) for x in component_masses(p["M_c"], p["q"]))
+    params = np.array([[m_1, m_2, *chi_1, *chi_2, 1.0, float(iota)]] * 3)
+    many, ok = kernels.spintaylor_pieces_many(20.0, 0.25, 512.0)(params, f, 20.0)
+    assert ok.all()
+    for k in range(3):
+        for a in range(3):
+            np.testing.assert_array_equal(many[k, a], one[a])
