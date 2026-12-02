@@ -44,6 +44,8 @@ def main(argv=None):
     cards.add_argument("--title", help="the title of the folder's README (default: the ladder)")
     cards.add_argument("--about", help="a Markdown file with the paragraph that says what the runs are")
     cards.add_argument("--notes", help="a Markdown file of notes for the end of the folder's README")
+    cards.add_argument("--annotations", help="a JSON file of what a comparison made elsewhere says of the runs: "
+                       "columns for runs.csv and warnings for the cards (see gwsl.cards.build)")
     publish = commands.add_parser("publish", help="add the runs in a folder to a dataset on Hugging Face and remake their cards")
     publish.add_argument("root", nargs="?", default="results", help="the folder of results (default ./results)")
     publish.add_argument("--repo-id", required=True, help="the Hugging Face dataset, e.g. speed-limits/gw-speed-limit-ladder")
@@ -116,7 +118,9 @@ def main(argv=None):
             readme = {k: v for k, v in (("title", args.title),
                                          ("about", args.about and Path(args.about).read_text().strip()),
                                          ("notes", args.notes and Path(args.notes).read_text())) if v}
-            c.build(args.root, args.repo_id, log=log, reference=args.reference, jobs=args.jobs, **readme)
+            annotations = json.loads(Path(args.annotations).read_text()) if args.annotations else None
+            c.build(args.root, args.repo_id, log=log, reference=args.reference, jobs=args.jobs,
+                    annotations=annotations, **readme)
         else:
             print(c.publish(args.root, args.repo_id, message=args.message, log=log), flush=True)
         return

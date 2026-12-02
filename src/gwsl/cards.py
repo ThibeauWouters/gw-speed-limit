@@ -322,12 +322,13 @@ def _reference(reference, rng, keys=PARAMETERS):
             "log_evidence_spread": float(spread), "times": {label: float(np.median(t)) for label, t in times.items()}}
 
 
-def card(runs, folder, reference=None, rng=None):
+def card(runs, folder, reference=None, rng=None, warnings=()):
     """Make the card of a setup from its runs: ``card.pdf`` and ``card.png`` in ``folder``.
 
     The ``reference`` (see ``find_reference`` and ``lvk_reference``) is drawn in grey under the runs, with the
     Jensen-Shannon divergence of all the runs together against it, its evidence, and its total time on the same
-    hardware.
+    hardware. The ``warnings`` (lines of text, e.g. flags from a comparison made elsewhere) go under what was run, in
+    the colour of a warning.
     """
     import corner
     from matplotlib.lines import Line2D
@@ -358,6 +359,8 @@ def card(runs, folder, reference=None, rng=None):
     # corner plot (left) and the reconstruction, evidences, times and agreement between the runs (right)
     W, row = 16.5, 0.24
     settings = _settings_lines(info, differ, tex, runs, ref)
+    settings += [(_tex(part, tex), C["comparison"]) for line in warnings
+                 for part in textwrap.wrap(line, 215, subsequent_indent="    ")]
     y_table = 1.25 + 0.24 * len(settings) + 0.15
     y_bottom = y_table + row * (len(runs) + 1) + 0.45
     n_det = len(info["analysis"]["detectors"])
@@ -643,14 +646,18 @@ ladder, each run with several seeds and on several kinds of hardware, so that bo
 can be compared."""
 
 
-def dataset_card(root, setups, repo_id=None, title="gw-speed-limit: the ladder", about=LADDER, notes=""):
+def dataset_card(root, setups, repo_id=None, title="gw-speed-limit: the ladder", about=LADDER, notes="",
+                 annotations=None):
     """Write the README of the whole folder, and ``runs.csv``. The ``title``, the paragraph ``about`` the runs and
-    the ``notes`` after the layout (Markdown) say what the folder is; by default, the ladder."""
+    the ``notes`` after the layout (Markdown) say what the folder is; by default, the ladder. The ``annotations`` of
+    the runs (see ``build``) are extra columns of ``runs.csv``."""
     root = Path(root)
     repo_id = repo_id or "<namespace>/<name>"
+    extra = (annotations or {}).get("runs", {})
+    more = list(dict.fromkeys(k for v in extra.values() for k in v))
     columns = ["event", "waveform", "rung", "hardware", "seed", "variant", "log_evidence", "log_evidence_error",
                "log_evidence_exact", "log_evidence_exact_error", "ess_exact", "n_iterations", "ess", "time_total",
-               "time_sampling", "time_compile", "code_commit", "data_revision", "finished", "path"]
+               "time_sampling", "time_compile", "code_commit", "data_revision", "finished", "path", *more]
     with open(root / "runs.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(columns)
@@ -663,7 +670,8 @@ def dataset_card(root, setups, repo_id=None, title="gw-speed-limit: the ladder",
                             variant(r), f"{i['log_evidence']:.4f}", f"{i['log_evidence_error']:.4f}", *exact,
                             i["n_iterations"], f"{i['ess']:.1f}", f"{_total(i):.2f}", f"{i['time_sampling']:.2f}",
                             f"{i['time_compile']:.2f}", i["code"]["commit"], i["data"].get("revision", i["data"]["source"]),
-                            i["finished"], _rel(r["dir"], root)])
+                            i["finished"], _rel(r["dir"], root),
+                            *(_cell(extra.get(_rel(r["dir"], root), {}).get(k)) for k in more)])
     n_runs = sum(len(s["runs"]) for s in setups)
     example = (f"root = snapshot_download(\"{repo_id}\", repo_type=\"dataset\", allow_patterns=\"{setups[0]['event']}/"
                f"{setups[0]['waveform']}/{setups[0]['rung']}/*\")") if setups else ""
@@ -723,12 +731,15 @@ The cards are made from the runs by `gwsl cards`.
     (root / "README.md").write_text(text)
 
 
-def build(root, repo_id=None, only=None, log=print, reference="rung", jobs=1, **readme):
+def build(root, repo_id=None, only=None, log=print, reference="rung", jobs=1, annotations=None, **readme):
     """Make the card of every setup under ``root`` (or only of the setups in ``only``, a set of (event, waveform,
     rung)), and the READMEs of the events and of the folder (``readme``: the arguments of ``dataset_card``).
 
     The reference of each card is the previous rung (``reference="rung"``) or the LVK posterior (``"lvk"``). With
-    ``jobs`` > 1 the cards are made in that many processes."""
+    ``jobs`` > 1 the cards are made in that many processes. ``annotations`` holds what a comparison made elsewhere
+    says of the runs: ``{"runs": {<run folder>: {<column>: <value>}}, "setups": {<setup folder>: [<warning>]}}``, with
+    the folders relative to ``root``; the columns go in ``runs.csv`` and the warnings on the cards."""
+    annotations = annotations or {}
     runs = find_runs(root)
     setups, todo = [], []
     for key in sorted({setup_of(r) for r in runs}):
@@ -736,7 +747,7 @@ def build(root, repo_id=None, only=None, log=print, reference="rung", jobs=1, **
         folder = Path(root).joinpath(*key)
         if only is None or key in only:
             ref = lvk_reference(mine) if reference == "lvk" else find_reference(root, *key)
-            todo.append((key, mine, folder, ref))
+            todo.append((key, mine, folder, ref, annotations.get("setups", {}).get("/".join(key), [])))
         setups.append({"event": key[0], "waveform": key[1], "rung": key[2], "runs": mine, "folder": folder,
                        "hardware": _by_hardware(mine)})
     if jobs > 1:
@@ -753,14 +764,14 @@ def build(root, repo_id=None, only=None, log=print, reference="rung", jobs=1, **
             _setup_card(item)
     for event in sorted({s["event"] for s in setups}):
         event_card(root, event, [s for s in setups if s["event"] == event])
-    dataset_card(root, setups, repo_id, **readme)
+    dataset_card(root, setups, repo_id, annotations=annotations, **readme)
     return setups
 
 
 def _setup_card(item):
     """The card and README of one setup."""
-    key, runs, folder, ref = item
-    card(runs, folder, ref)
+    key, runs, folder, ref, warnings = item
+    card(runs, folder, ref, warnings=warnings)
     setup_readme(folder, runs)
     return key, len(runs)
 
@@ -806,6 +817,13 @@ def publish(root, repo_id, private=True, message=None, log=print):
         default = f"Add {_count(len(local), 'run')} to " + ", ".join("/".join(k) for k in sorted(touched))
         return api.create_commit(repo_id, operations, commit_message=message or default, repo_type="dataset",
                                  parent_commit=head)
+
+
+def _cell(value):
+    """A value of ``runs.csv``: lists joined with spaces, nothing for None."""
+    if value is None:
+        return ""
+    return " ".join(map(str, value)) if isinstance(value, list | tuple) else value
 
 
 def _rung(rung):
