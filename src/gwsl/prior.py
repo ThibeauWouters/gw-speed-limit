@@ -242,3 +242,111 @@ class TidalPrior:
         c["d_L"] = (lo ** 3 + rng.random(n) * (hi ** 3 - lo ** 3)) ** (1 / 3)
         c["iota"] = np.arccos(rng.uniform(-1, 1, n))
         return c
+
+
+def _rz(a, v):
+    return jnp.array([jnp.cos(a) * v[0] - jnp.sin(a) * v[1], jnp.sin(a) * v[0] + jnp.cos(a) * v[1], v[2]])
+
+
+def _ry(a, v):
+    return jnp.array([jnp.cos(a) * v[0] + jnp.sin(a) * v[2], v[1], -jnp.sin(a) * v[0] + jnp.cos(a) * v[2]])
+
+
+def _polar(v):
+    return jnp.arccos(v[2] / jnp.linalg.norm(v)), jnp.arctan2(v[1], v[0])
+
+
+def lal_frame_spins(p, f_ref):
+    """The inclination and the spin vectors in LAL's frame, from the spin angles of the LVK analyses.
+
+    The spins are given by their magnitudes ``a_1`` and ``a_2``, their tilts to the orbital angular momentum L,
+    ``phi_12`` (the angle between their projections on the orbital plane) and ``phi_jl`` (the azimuth of L about the
+    total angular momentum J), and the orientation by ``theta_jn``, the angle between J and the line of sight, all at
+    the reference frequency. As LAL's ``SimInspiralTransformPrecessingNewInitialConditions`` (for a reference phase of
+    zero, since the likelihood marginalises over it), this gives the inclination of L and the spin vectors in the frame
+    in which L is along z and the line of sight is in the x-z plane, with |L| to second post-Newtonian order.
+    """
+    m_1, m_2 = component_masses(p["M_c"], p["q"])
+    s_1 = jnp.array([jnp.sin(p["tilt_1"]), 0.0, jnp.cos(p["tilt_1"])])
+    s_2 = jnp.array([jnp.sin(p["tilt_2"]) * jnp.cos(p["phi_12"]), jnp.sin(p["tilt_2"]) * jnp.sin(p["phi_12"]),
+                     jnp.cos(p["tilt_2"])])
+    v_0 = jnp.cbrt((m_1 + m_2) * 4.925490947641267e-06 * jnp.pi * f_ref)          # orbital velocity, G M_sun / c^3
+    eta = m_1 * m_2 / (m_1 + m_2) ** 2
+    L = (m_1 + m_2) ** 2 * eta / v_0 * (1 + v_0 ** 2 * (1.5 + eta / 6))
+    th_j, ph_j = _polar(m_1 ** 2 * p["a_1"] * s_1 + m_2 ** 2 * p["a_2"] * s_2 + jnp.array([0.0, 0.0, L]))
+    s_1, s_2 = _ry(-th_j, _rz(-ph_j, s_1)), _ry(-th_j, _rz(-ph_j, s_2))           # J along z
+    l_hat = _rz(p["phi_jl"] - jnp.pi, _ry(-th_j, jnp.array([0.0, 0.0, 1.0])))
+    s_1, s_2 = _rz(p["phi_jl"] - jnp.pi, s_1), _rz(p["phi_jl"] - jnp.pi, s_2)
+    n_hat = jnp.array([0.0, jnp.sin(p["theta_jn"]), jnp.cos(p["theta_jn"])])
+    iota = jnp.arccos(jnp.dot(n_hat, l_hat))
+    th_l, ph_l = _polar(l_hat)                                                     # back to L along z
+    s_1, s_2, n_hat = (_ry(-th_l, _rz(-ph_l, v)) for v in (s_1, s_2, n_hat))
+    ph_n = jnp.arctan2(n_hat[1], n_hat[0])
+    return iota, p["a_1"] * _rz(jnp.pi / 2 - ph_n, s_1), p["a_2"] * _rz(jnp.pi / 2 - ph_n, s_2)
+
+
+class PrecessingPrior(Prior):
+    """The prior of an event for a precessing waveform: the spins are sampled as in the LVK analyses, by their
+    magnitudes (uniform up to ``a_max``), their tilts (isotropic) and the azimuths ``phi_12`` and ``phi_jl`` (uniform),
+    and the orientation by ``theta_jn`` (isotropic). The masses, distance, sky position and time are as in ``Prior``.
+    """
+
+    def __init__(self, bounds, detectors, gmst):
+        super().__init__(bounds, detectors, gmst)
+        for k in ("chi_1", "chi_2", "iota"):
+            del self.box[k]
+        self.box.update(a_1=(0.0, bounds.a_max), a_2=(0.0, bounds.a_max), tilt_1=(0.0, np.pi), tilt_2=(0.0, np.pi),
+                        phi_12=(0.0, 2 * np.pi), phi_jl=(0.0, 2 * np.pi), theta_jn=(0.0, np.pi))
+        self.sampled = ["M_c", "q", "a_1", "a_2", "tilt_1", "tilt_2", "phi_12", "phi_jl", "theta_jn", "d_L", "zenith",
+                        "azimuth", "psi", "t_det"]
+        self.periodic = {**PERIODIC, "phi_12": 2 * np.pi, "phi_jl": 2 * np.pi}
+
+    def to_physical(self, c):
+        """Map the sampled coordinates to the physical parameters used by the likelihood."""
+        z, a = c["zenith"], c["azimuth"]
+        n = self.basis @ jnp.stack([jnp.sin(z) * jnp.cos(a), jnp.sin(z) * jnp.sin(a), jnp.cos(z)])
+        p = {k: c[k] for k in ("M_c", "q", "a_1", "a_2", "tilt_1", "tilt_2", "phi_12", "phi_jl", "theta_jn", "d_L",
+                               "psi")}
+        p["dec"] = jnp.arcsin(jnp.clip(n[2], -1.0, 1.0))
+        p["ra"] = jnp.mod(jnp.arctan2(n[1], n[0]) + self.gmst, 2 * jnp.pi)
+        p["t_c"] = c["t_det"] - response(self.first, p["ra"], p["dec"], 0.0, self.gmst)[2]
+        return p
+
+    def log_prior(self, c):
+        """The log prior density in the sampled coordinates (minus infinity outside the prior)."""
+        p = self.to_physical(c)
+        inside = jnp.all(jnp.array([(c[k] > lo) & (c[k] < hi) for k, (lo, hi) in self.box.items()]))
+        inside &= (p["t_c"] > self.bounds.t_c[0]) & (p["t_c"] < self.bounds.t_c[1])
+        sine = lambda x: jnp.log(jnp.sin(x) / 2)
+        log_p = (jnp.log(c["M_c"]) - self.log_norm_M_c
+                 + 0.4 * jnp.log1p(c["q"]) - 1.2 * jnp.log(c["q"]) - self.log_norm_q
+                 - 2 * jnp.log(self.bounds.a_max) + sine(c["tilt_1"]) + sine(c["tilt_2"]) - 2 * jnp.log(2 * jnp.pi)
+                 + sine(c["theta_jn"]) + 2 * jnp.log(c["d_L"]) - self.log_norm_d_L
+                 + sine(c["zenith"]) - jnp.log(2 * jnp.pi) - jnp.log(jnp.pi) - self.log_norm_t)
+        return jnp.where(inside, log_p, -jnp.inf)
+
+    def sample(self, rng, n):
+        """Draw n points from the prior, in the sampled coordinates."""
+        out = {k: [] for k in self.sampled}
+        q_grid = np.linspace(self.bounds.q_min, 1.0, 100001)
+        cdf = np.cumsum((1 + q_grid) ** 0.4 * q_grid ** -1.2)
+        while len(out["M_c"]) < n:
+            u = {k: rng.random(n) for k in self.sampled}
+            lo, hi = self.bounds.M_c
+            c = {"M_c": np.sqrt(lo ** 2 + u["M_c"] * (hi ** 2 - lo ** 2)),
+                 "q": np.interp(u["q"], (cdf - cdf[0]) / (cdf[-1] - cdf[0]), q_grid)}
+            for k in ("a_1", "a_2"):
+                c[k] = self.bounds.a_max * u[k]
+            for k in ("tilt_1", "tilt_2", "theta_jn", "zenith"):
+                c[k] = np.arccos(1 - 2 * u[k])
+            for k in ("phi_12", "phi_jl", "azimuth"):
+                c[k] = 2 * np.pi * u[k]
+            lo, hi = self.bounds.d_L
+            c["d_L"] = (lo ** 3 + u["d_L"] * (hi ** 3 - lo ** 3)) ** (1 / 3)
+            c["psi"] = np.pi * u["psi"]
+            lo, hi = self.box["t_det"]
+            c["t_det"] = lo + u["t_det"] * (hi - lo)
+            ok = np.isfinite(np.asarray(self._log_prior_many({k: jnp.asarray(v) for k, v in c.items()})))
+            for k in self.sampled:
+                out[k].extend(c[k][ok])
+        return {k: np.array(v[:n]) for k, v in out.items()}

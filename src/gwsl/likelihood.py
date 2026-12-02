@@ -60,3 +60,61 @@ def phase_marginalised_likelihood(fd, detectors, trigger_time, f_ref, waveform="
         return log_i0(jnp.abs(d_h)) - 0.5 * h_h
 
     return log_likelihood
+
+
+N_PHASE = 1024         # points of the grid on which a precessing likelihood is marginalised over the reference phase
+
+
+def precessing_likelihood(fd, detectors, trigger_time, f_ref, settings, n_phase=N_PHASE):
+    """Build the log likelihood of IMRPhenomXPHM-SpinTaylor, marginalised over the reference phase, for the data of
+    one event.
+
+    With higher modes and precession the phase no longer multiplies the whole waveform, but each mode with m' = 1, 2, 3,
+    4 by exp(i m' phi) (see ``gwsl.xphm_st``). Writing the signal in a detector as h(phi) = sum_m R_m exp(i m phi), with
+    R_m the sum of the modes with m' = m, the log likelihood at any phase follows from the four inner products
+    <d | R_m> and the sixteen <R_m | R_m'>, and we average the likelihood over ``n_phase`` phases spaced evenly over
+    [0, 2 pi).
+
+    Args:
+        fd, detectors, trigger_time, f_ref: as for ``phase_marginalised_likelihood``.
+        settings: the static settings of the waveform (``gwsl.xphm_st.settings``).
+        n_phase: the number of phases.
+
+    Returns:
+        A function of a dictionary of parameters (``M_c``, ``q``, ``a_1``, ``a_2``, ``tilt_1``, ``tilt_2``,
+        ``phi_12``, ``phi_jl``, ``theta_jn``, ``d_L``, ``ra``, ``dec``, ``psi`` and ``t_c``), which returns the log
+        likelihood relative to the noise-only hypothesis, or minus infinity where the waveform could not be computed.
+    """
+    from jax.scipy.special import logsumexp
+
+    from .prior import component_masses, lal_frame_spins
+    from .xphm_st import M_PRIME, mode_pieces
+
+    f = jnp.asarray(fd.f)
+    dets = [detector(name) for name in detectors]
+    weight = {name: 4 * fd.df / jnp.asarray(fd.psd[name]) for name in detectors}
+    data = {name: jnp.conj(jnp.asarray(fd.data[name])) * weight[name] for name in detectors}
+    gmst = sidereal_time(trigger_time)
+    t_trigger = trigger_time - fd.t_start
+    group = jnp.asarray([[float(m == g) for m in M_PRIME] for g in (1, 2, 3, 4)])            # (4 groups, 5 modes)
+    phases = 2 * jnp.pi * jnp.arange(n_phase) / n_phase
+    e = jnp.exp(1j * jnp.arange(1, 5)[:, None] * phases[None, :])                              # (4, n_phase)
+    f_min = float(fd.f[0])
+
+    def log_likelihood(p):
+        iota, chi_1, chi_2 = lal_frame_spins(p, f_ref)
+        m_1, m_2 = component_masses(p["M_c"], p["q"])
+        h, t_plus, t_cross, ok = mode_pieces(m_1, m_2, chi_1, chi_2, p["d_L"], iota, 0.0, f, f_ref, f_min, fd.df,
+                                             **settings)
+        log_l = 0.0
+        for det in dets:
+            f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])
+            shift = jnp.exp(-2j * jnp.pi * f * (t_trigger + p["t_c"] + delay))
+            r = group @ (h * (f_plus * t_plus + f_cross * t_cross)) * shift                    # (4, n_freq)
+            z = r @ data[det.name]                                                             # <d | R_m>
+            g = jnp.einsum("an,bn,n->ab", jnp.conj(r), r, weight[det.name])                   # <R_m | R_m'>
+            log_l = log_l + jnp.real(z @ e) - 0.5 * jnp.real(jnp.einsum("an,ab,bn->n", jnp.conj(e), g, e))
+        out = logsumexp(log_l) - jnp.log(n_phase)
+        return jnp.where(ok & jnp.isfinite(out), out, -jnp.inf)
+
+    return log_likelihood
