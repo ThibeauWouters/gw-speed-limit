@@ -32,10 +32,17 @@ N_DRAWS = 5000
 CHUNK = 250                 # the draws whose exact likelihood is computed in one call of the kernel
 
 
-def exact_likelihood(run, revision=None):
+def _spintaylor_end(info, spintaylor_end=None):
+    """The end of the SpinTaylor angles of a run (its result.json), or spintaylor_end if given."""
+    return spintaylor_end or info.get("settings", {}).get("spintaylor_end", "root")
+
+
+def exact_likelihood(run, revision=None, spintaylor_end=None):
     """The exact likelihood of a run (its folder), as the refits of its fiducial computed it: the event read as the
-    run read it (without the detectors it left out), its calibration prior and its waveform. A function of a dict of
-    arrays of the physical parameters (``gwsl.rungs.PRECESSING_PARAMETERS``) that returns a NumPy array."""
+    run read it (without the detectors it left out), its calibration prior and its waveform, with the end of the
+    SpinTaylor angles of the run (``spintaylor_end`` of its settings, "root" if it has none) unless ``spintaylor_end``
+    is given (``gwsl.kernels.SPINTAYLOR_END``). A function of a dict of arrays of the physical parameters
+    (``gwsl.rungs.PRECESSING_PARAMETERS``) that returns a NumPy array."""
     from . import kernels
     from .calibration import event_calibration
     from .data import REVISION, frequency_domain, waveform_f_min
@@ -47,13 +54,14 @@ def exact_likelihood(run, revision=None):
     s = event.settings
     fd = frequency_domain(event)
     exact = kernels.exact_precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"],
-                                                event_calibration(event), info["waveform"], f_min=waveform_f_min(event, fd))
+                                                event_calibration(event), info["waveform"], f_min=waveform_f_min(event, fd),
+                                                spintaylor_end=_spintaylor_end(info, spintaylor_end))
     if exact is None:
         raise RuntimeError("no exact likelihood for this run (kernel not built, or the calibration nodes differ)")
     return exact
 
 
-def reweight(run, n_draws=N_DRAWS, seed=0, exact=None, log=None):
+def reweight(run, n_draws=N_DRAWS, seed=0, exact=None, log=None, spintaylor_end=None):
     """Reweight a run to its exact likelihood (see the module).
 
     Args:
@@ -62,11 +70,14 @@ def reweight(run, n_draws=N_DRAWS, seed=0, exact=None, log=None):
         seed: the seed of the draws.
         exact: the exact likelihood (``exact_likelihood``), built here if None.
         log: a function to report progress, or None.
+        spintaylor_end: the end of the SpinTaylor angles of the exact likelihood built here (``exact_likelihood``),
+            by default that of the run.
 
     Returns:
         A dict of the summary (``ess_fraction``, ``log_evidence`` and its error, ``log_evidence_exact`` and its
         error, ``ln_mean_weight`` and its error, the mean and largest |Delta| = |ln L_exact - ln L_binned|, the numbers
-        of draws, of distinct samples and of those whose exact likelihood is not finite, and the time), and a dict of
+        of draws, of distinct samples and of those whose exact likelihood is not finite, the time, and for
+        IMRPhenomXPHM-SpinTaylor ``spintaylor_end``), and a dict of
         arrays for ``exact.npz``: ``index`` (the distinct samples drawn, into ``samples.npz``), ``count`` (how many
         times each was drawn), ``log_likelihood_binned``, ``log_likelihood_exact`` and ``weights``, the normalised
         posterior weights of those samples under the exact likelihood (count times w).
@@ -80,7 +91,7 @@ def reweight(run, n_draws=N_DRAWS, seed=0, exact=None, log=None):
     p = np.asarray(z["weights"], float)
     draws = np.random.default_rng(seed).choice(len(p), n_draws, p=p / p.sum())
     index, count = np.unique(draws, return_counts=True)
-    exact = exact or exact_likelihood(run)
+    exact = exact or exact_likelihood(run, spintaylor_end=spintaylor_end)
     binned = np.asarray(z["log_likelihood"], float)[index]
     values = []
     for start in range(0, len(index), CHUNK):
@@ -99,6 +110,8 @@ def reweight(run, n_draws=N_DRAWS, seed=0, exact=None, log=None):
                "ln_mean_weight_error": ln_mean_err, "log_evidence": ln_z, "log_evidence_error": ln_z_err,
                "log_evidence_exact": ln_z + ln_mean, "log_evidence_exact_error": float(np.hypot(ln_z_err, ln_mean_err)),
                "time": time.perf_counter() - t0}
+    if info.get("waveform") == "IMRPhenomXPHM-SpinTaylor":
+        summary["spintaylor_end"] = _spintaylor_end(info, spintaylor_end)
     weights = count * w
     arrays = {"index": index, "count": count, "log_likelihood_binned": binned, "log_likelihood_exact": ln_exact,
               "weights": weights / weights.sum()}
@@ -133,9 +146,10 @@ def exact_evidence(run):
             "log_evidence_exact_error": float(np.hypot(info["log_evidence_error"], ln_mean_err)), "ess_fraction": ess}
 
 
-def reweight_catalogue(folder, events=None, n_draws=N_DRAWS, seed=0, log=print):
+def reweight_catalogue(folder, events=None, n_draws=N_DRAWS, seed=0, log=print, spintaylor_end=None):
     """Reweight every run of a catalogue folder (``gwsl.catalogue``) that is done, or those of ``events``, skipping
-    those already in ``<folder>/exact.json``. Each run gets ``exact.npz`` (see ``reweight``), and ``exact.json``
+    those already in ``<folder>/exact.json``, with the end of the SpinTaylor angles of each run or ``spintaylor_end``
+    (see ``reweight``). Each run gets ``exact.npz`` (see ``reweight``), and ``exact.json``
     the summary of each event (or its error), written after each event.
 
     Returns:
@@ -152,7 +166,7 @@ def reweight_catalogue(folder, events=None, n_draws=N_DRAWS, seed=0, log=print):
             continue
         run = Path(record[name]["path"])
         try:
-            summary, arrays = reweight(run, n_draws, seed)
+            summary, arrays = reweight(run, n_draws, seed, spintaylor_end=spintaylor_end)
             np.savez(run / "exact.npz", **arrays)
         except Exception as error:                                  # noqa: BLE001 - one event must not stop the rest
             summary = {"error": repr(error)}

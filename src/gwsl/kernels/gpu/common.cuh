@@ -84,10 +84,12 @@ static ffi::Error device_tables(cudaStream_t stream, ffi::ScratchAllocator& scra
 #define GWSL_PRECESSING_ARGUMENTS                                                                                    \
     Words doubles, Floats floats, Floats qnm_ringdown, Floats qnm_damping, int32_t n_detectors, int32_t n_edges,  \
         int32_t n_nodes, int32_t n_phase, int32_t waveform, double f_ref, double gmst, double f_min, double delta_f, \
-        double f_top, double tol, float df, float prune, float calibration_shift_max, float shift_max
+        double f_top, double tol, int32_t spintaylor_end, float df, float prune, float calibration_shift_max,   \
+        float shift_max
 #define GWSL_PRECESSING_TABLES                                                                                       \
     precessing_tables(doubles, floats, qnm_ringdown, qnm_damping, n_detectors, n_edges, n_nodes, n_phase, waveform,  \
-                      f_ref, gmst, f_min, delta_f, f_top, tol, df, prune, calibration_shift_max, shift_max)
+                      f_ref, gmst, f_min, delta_f, f_top, tol, spintaylor_end, df, prune, calibration_shift_max,   \
+                      shift_max)
 
 // The density of the precessing likelihood for the rows of a latent stage (precessing.cu), with the memory of
 // max_rows rows from take; *tally: the counts of the rows whose solve filled their slots (report_resolves)

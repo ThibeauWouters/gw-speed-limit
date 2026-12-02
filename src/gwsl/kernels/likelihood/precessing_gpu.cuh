@@ -5,9 +5,10 @@
 //   precessing_front   a thread a row: the chart, the prior, the linear-free shift and the point, the detectors'
 //                      response, and the set-up of the waveform (with the SpinTaylor angles: the row of the solve)
 //   precessing_solve   a thread a (row, side): the solve of one side of the SpinTaylor equations
-//   precessing_end     a thread a row: whether LAL's last time sample can differ from the last before the root of
-//                      its energy test (spintaylor_end_needed), to a list
-//   precessing_end_list a thread a listed row: LAL's last time sample, from LAL's integration of the end of the inspiral
+//   precessing_end     with the high-precision option (lal_end) only, a thread a row: whether LAL's last time sample
+//                      can differ from the last before the root of its energy test (spintaylor_end_needed), to a list
+//   precessing_end_list with lal_end only, a thread a listed row: LAL's last time sample, from LAL's integration of the
+//                      end of the inspiral
 //   precessing_modes   a thread a row, on a side stream beside the solve and the finish: the modes and the observer
 //   precessing_finish  a thread a row: the status of the solve, the end of the inspiral angles, the MRD continuation
 //                      and the table of gamma, or LAL's fallback to the MSA angles
@@ -881,8 +882,10 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
         cudaEventRecord(ps.join, ps.side);
         const int half = (max_rows + SOLVE_LANES - 1) / SOLVE_LANES;
         precessing_solve<<<2 * half, SOLVE_LANES, SOLVE_SHARED, stream>>>(t, r, count, half);
-        precessing_end<<<(max_rows + 31) / 32, 32, 0, stream>>>(t, r, count);
-        precessing_end_list<<<(max_rows + 31) / 32, 32, 0, stream>>>(t, r);
+        if (t.spintaylor.lal_end) {             // LAL's end of the inspiral angles (the high-precision option)
+            precessing_end<<<(max_rows + 31) / 32, 32, 0, stream>>>(t, r, count);
+            precessing_end_list<<<(max_rows + 31) / 32, 32, 0, stream>>>(t, r);
+        }
         precessing_finish<<<max_rows, TABLE_THREADS, 0, stream>>>(t, r, count, index, out);
         // the side stream ends before the rows that set up their modes again (the finish takes nothing of it, so the
         // join comes after the finish)

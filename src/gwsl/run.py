@@ -138,7 +138,9 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None
         waveform: the waveform model, by default that of the class of the event.
         revision: the revision of the dataset, if the event is read from it.
         log: a function to report progress, or None.
-        **settings: settings of the sampler, which override the defaults of ``gwsl.sampler.nested_sampling``.
+        **settings: settings of the sampler, which override the defaults of ``gwsl.sampler.nested_sampling``, and
+            options of the rung, such as ``spintaylor_end`` of IMRPhenomXPHM-SpinTaylor
+            (``gwsl.rungs.precessing_rung2``; dropped for the other waveforms).
 
     Returns:
         The ``gwsl.sampler.Result``, and a dictionary that records what was run: the event, waveform and rung, where
@@ -152,6 +154,8 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None
     event, left_out = finite_detectors(event)
     event, waveform, log_likelihood, prior = setup(event, waveform=waveform)
     time_setup = time.perf_counter() - t0
+    if waveform != "IMRPhenomXPHM-SpinTaylor":    # the end of the SpinTaylor angles is an option of that waveform alone
+        settings.pop("spintaylor_end", None)
     if settings.get("mc_prior") == "auto":     # the LVK's range where the event has an LVK prior, else the search's
         settings["mc_prior"] = "lvk" if "chirp_mass" in (event.priors or {}) else "search"
     result, extra = RUNGS[rung](event, log_likelihood, prior, waveform=waveform, seed=seed, log=log, **settings)

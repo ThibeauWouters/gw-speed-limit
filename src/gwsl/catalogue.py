@@ -26,6 +26,19 @@ from .rungs import TOP
 
 SHAPE = ["duration", "lvk_f_min", "lvk_f_max", "detectors_lvk", "lvk_f_ref"]    # the columns that fix the shapes
 
+# The settings of the catalogue of IMRPhenomXPHM-SpinTaylor at rung 12: the chirp-mass prior and the settings of the
+# precessing stages (see ``run_catalogue``). Every event runs at "default"; those whose two seeds disagree run again at
+# "escalated", with twice the live points, longer blocks, more candidates and modes in the sky as well.
+PRESETS = {
+    "default": {"mc_prior": "auto", "settings": {
+        "n_live": 4096, "n_delete": 1024, "epsilon": 0.05, "head": "", "block": "I" + "G" * 11, "n_blocks": 2,
+        "adapt": None, "n_candidates": 8, "n_modes": 4, "mode_keys": ["phi_jl", "cos_theta_jn"], "pilot": False}},
+    "escalated": {"mc_prior": "auto", "settings": {
+        "n_live": 8192, "n_delete": 2048, "epsilon": 0.05, "head": "", "block": "I" + "G" * 23, "n_blocks": 2,
+        "adapt": None, "n_candidates": 12, "n_modes": 4, "mode_keys": ["phi_jl", "cos_theta_jn", "zenith", "azimuth"],
+        "pilot": False}},
+}
+
 
 def events_of(kind="BBH", revision=REVISION):
     """The rows of ``events.csv`` of the dataset for the events of a class (``BBH``, ``NSBH`` or ``BNS``; all of
@@ -60,8 +73,9 @@ def run_catalogue(out, kind="BBH", waveform=None, rung=TOP, seed=1, events=None,
         mc_prior: "search" for the chirp-mass prior from the search (``gwsl.rungs.search_mc_range``), the same rule
             for every event, or "lvk" for the range of the LVK prior.
         **settings: settings of the analysis that differ from those of the rung (e.g. ``n_live`` and ``n_delete`` of
-            the last stage, or ``epsilon``, the phase tolerance of the bins of a precessing waveform; see
-            ``gwsl.rungs.rung12``), the same for every event and recorded with each process.
+            the last stage, ``epsilon``, the phase tolerance of the bins of a precessing waveform, or
+            ``spintaylor_end``; see ``gwsl.rungs.rung12`` and ``precessing_rung2``), the same for every event and
+            recorded with each process.
 
     Returns:
         The record of the catalogue (the contents of ``catalogue.json``).

@@ -5,6 +5,8 @@
     gwsl publish results --repo-id <namespace>/<name>   add the runs to a dataset on Hugging Face, remaking their cards
     gwsl pp GW150914 --n 100 --out results              draw a set of injections, analyse them and score the P-P test
     gwsl catalogue --class BBH --out results            analyse every event of a class in one process (resumable)
+    gwsl catalogue compare|escalate|summarise ...       the workflow of a catalogue (see gwsl.workflow)
+    gwsl catalogue --preset default --waveform IMRPhenomXPHM-SpinTaylor --out results     the catalogue's settings
     gwsl reweight results                               reweight the runs of a catalogue to the exact likelihood (CPU)
 """
 import argparse
@@ -16,6 +18,11 @@ from pathlib import Path
 from .data import REVISION
 from .run import Stream, analyse, save
 from .rungs import RUNGS, TOP
+
+HIGH_PRECISION = ("IMRPhenomXPHM-SpinTaylor: the end of the inspiral angles from LAL's own integration of the end "
+                  "of the inspiral, past the root of its energy test, rather than from the last time sample before "
+                  "that root, as the reference code has it (spintaylor_end 'lal'; up to ten times slower for heavy "
+                  "sources)")
 
 
 def main(argv=None):
@@ -35,6 +42,7 @@ def main(argv=None):
     run.add_argument("--n-delete", type=int, help="points replaced per iteration (default: that of the rung and waveform)")
     run.add_argument("--n-inner-per-dim", type=int, help="slice steps per new point and dimension (rungs 1 to 4)")
     run.add_argument("--n-steps", type=int, help="differential-evolution moves per new point (from rung 5 on)")
+    run.add_argument("--high-precision", action="store_true", help=HIGH_PRECISION)
     cards = commands.add_parser("cards", help="write the cards of a folder of results")
     cards.add_argument("root", nargs="?", default="results", help="the folder of results (default ./results)")
     cards.add_argument("--repo-id", help="the Hugging Face dataset the folder is published to, for the cards")
@@ -57,8 +65,11 @@ def main(argv=None):
     pp.add_argument("--out", default="results", help="folder for the results (default ./results)")
     pp.add_argument("--only", nargs="+", type=int, help="analyse only these injections of the set (e.g. 0 1 2)")
     pp.add_argument("--score-only", action="store_true", help="only score the injections analysed so far")
-    catalogue = commands.add_parser("catalogue", help="analyse every event of a class of the dataset in one process, "
-                                    "skipping those already saved (see gwsl.catalogue)")
+    catalogue_parser = commands.add_parser("catalogue", help="a catalogue: run every event of a class, compare the "
+                                           "runs with the LVK, escalate, summarise (see gwsl.workflow)")
+    actions = catalogue_parser.add_subparsers(dest="action", required=True)
+    catalogue = actions.add_parser("run", help="analyse every event of a class of the dataset in one process, "
+                                   "skipping those already saved (see gwsl.catalogue); the default action")
     catalogue.add_argument("--class", dest="kind", default="BBH", choices=["BBH", "NSBH", "BNS"],
                            help="the class of the events (default BBH)")
     catalogue.add_argument("--events", nargs="+", help="only these events of the class")
@@ -67,9 +78,12 @@ def main(argv=None):
                                                   "IMRPhenomXPHM-SpinTaylor"],
                            help="the waveform model (default: that of the class of each event)")
     catalogue.add_argument("--seed", type=int, default=1, help="the random seed of every run (default 1)")
-    catalogue.add_argument("--mc-prior", choices=["search", "lvk", "auto"], default="search",
-                           help="the chirp-mass prior: from the search (default), the LVK range, or auto (the LVK range "
-                           "where the event has an LVK prior, else the search's)")
+    catalogue.add_argument("--preset", choices=["default", "escalated"],
+                           help="the settings of a catalogue run (gwsl.catalogue.PRESETS), which the options below "
+                           "override")
+    catalogue.add_argument("--mc-prior", choices=["search", "lvk", "auto"],
+                           help="the chirp-mass prior: from the search (the default without a preset), the LVK range, "
+                           "or auto (the LVK range where the event has an LVK prior, else the search's)")
     catalogue.add_argument("--sampler", help="settings of the sampler of the precessing stages as JSON, e.g. "
                            "'{\"n_candidates\": 8, \"adapt\": null}' (see gwsl.kernels.latent_nested_sampling)")
     catalogue.add_argument("--no-pilot", action="store_true", help="the precessing stages before the last run with the "
@@ -77,32 +91,67 @@ def main(argv=None):
     catalogue.add_argument("--n-live", type=int, help="live points of the last stage (default: that of the rung)")
     catalogue.add_argument("--n-delete", type=int, help="points replaced per iteration in the last stage (default: "
                            "that of the rung)")
+    catalogue.add_argument("--high-precision", action="store_true", help=HIGH_PRECISION)
     catalogue.add_argument("--epsilon", type=float, help="the phase tolerance of the bins of a precessing waveform "
                            "(default: that of the rung, see gwsl.rungs.PRECESSING)")
     catalogue.add_argument("--out", default="results", help="folder for the results (default ./results)")
     catalogue.add_argument("--revision", default=REVISION, help=f"revision of the dataset (default {REVISION})")
+    compare = actions.add_parser("compare", help="compare the runs of a catalogue folder (reweighted) with the LVK "
+                                 "posteriors -> <folder>/comparison.json (see gwsl.compare)")
+    compare.add_argument("folder", help="the folder of the catalogue (with catalogue.json and exact.json)")
+    compare.add_argument("--events", nargs="+", help="only these events")
+    compare.add_argument("--root", default=".", help="the folder the catalogue was run from (the paths of its runs "
+                         "are relative to it; default .)")
+    compare.add_argument("--jobs", type=int, default=1, help="processes (default 1)")
+    for name, text in (("escalate", "the events whose two seeds disagree -> <out>/escalate.txt"),
+                       ("summarise", ("the summary of a catalogue: the seed pair, the escalation, the chosen runs and "
+                                      "their flags -> <out>/summary_rows.json, escalation_rows.json, decisions.json, "
+                                      "summary.md"))):
+        action = actions.add_parser(name, help=text + " (see gwsl.workflow)")
+        action.add_argument("folder", nargs="?", default=".", help="the root of the catalogue, with seed1, seed2 and "
+                            "escalated/seed1, escalated/seed2 (default .)")
+        action.add_argument("--seed1", help="the folder of seed 1 (default <folder>/seed1)")
+        action.add_argument("--seed2", help="the folder of seed 2 (default <folder>/seed2)")
+        action.add_argument("--escalated", nargs="*", help="folders of escalated runs, each with seed1 and seed2 "
+                            "(default <folder>/escalated if it exists)")
+        action.add_argument("--root", default=".", help="the folder the catalogue was run from (default .)")
+        action.add_argument("--out", help="the folder for the summary (default <folder>)")
+        action.add_argument("--title", default="Catalogue", help="the title of summary.md")
     reweight = commands.add_parser("reweight", help="reweight the runs of a catalogue folder to the exact likelihood, "
                                    "on the CPU, skipping those already done (see gwsl.reweight)")
     reweight.add_argument("folder", help="the folder of the catalogue (with catalogue.json)")
     reweight.add_argument("--events", nargs="+", help="only these events (full or short names)")
     reweight.add_argument("--n-draws", type=int, default=5000, help="equal-weight draws of each posterior (default 5000)")
+    reweight.add_argument("--high-precision", action="store_true", help=HIGH_PRECISION + " (default: that of each run)")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["catalogue"] and (len(argv) == 1 or argv[1] not in actions.choices and argv[1] not in ("-h", "--help")):
+        argv.insert(1, "run")                                       # gwsl catalogue [options] is gwsl catalogue run
     args = parser.parse_args(argv)
     if args.command == "reweight":
         from .reweight import reweight_catalogue
 
-        out = reweight_catalogue(args.folder, args.events, args.n_draws, log=lambda m: print(m, flush=True))
+        out = reweight_catalogue(args.folder, args.events, args.n_draws, log=lambda m: print(m, flush=True),
+                                 spintaylor_end="lal" if args.high_precision else None)
         print(f"{len(out)} events -> {Path(args.folder) / 'exact.json'}", flush=True)
         return
+    if args.command == "catalogue" and args.action != "run":
+        _workflow(args)
+        return
     if args.command == "catalogue":
-        from .catalogue import run_catalogue
+        from .catalogue import PRESETS, run_catalogue
 
-        settings = {k: getattr(args, k) for k in ("n_live", "n_delete", "epsilon") if getattr(args, k) is not None}
+        preset = PRESETS[args.preset] if args.preset else {"mc_prior": "search", "settings": {}}
+        settings = dict(preset["settings"])
+        settings.update({k: getattr(args, k) for k in ("n_live", "n_delete", "epsilon") if getattr(args, k) is not None})
         if args.sampler:
             settings.update(json.loads(args.sampler))
         if args.no_pilot:
             settings["pilot"] = False
+        if args.high_precision:
+            settings["spintaylor_end"] = "lal"
         record = run_catalogue(args.out, args.kind, args.waveform, f"rung{args.rung}", args.seed, args.events,
-                               args.revision, log=lambda m: print(m, flush=True), mc_prior=args.mc_prior, **settings)
+                               args.revision, log=lambda m: print(m, flush=True),
+                               mc_prior=args.mc_prior or preset["mc_prior"], **settings)
         p = record["processes"][-1]
         print(f"{len(p['events'])} events in this process: start-up {p['time_startup']:.1f} s, "
               f"{p['time_process']:.1f} s in total -> {Path(args.out) / 'catalogue.json'}", flush=True)
@@ -130,6 +179,8 @@ def main(argv=None):
             clock = stream.event()
             sampler = {k: getattr(args, k) for k in ("n_live", "n_delete", "n_inner_per_dim", "n_steps")
                        if getattr(args, k)}
+            if args.high_precision:
+                sampler["spintaylor_end"] = "lal"
             result, info = analyse(event, seed, f"rung{args.rung}", args.revision, log=lambda m: print(m, flush=True),
                                    waveform=args.waveform, **sampler)
             info["command"] = shlex.join(["gwsl", *(sys.argv[1:] if argv is None else argv)])
@@ -157,6 +208,35 @@ def _pp(args):
     result = pp.score(root)
     log(f"{result['n']} injections: combined p = {result['p_combined']:.3f} "
         f"({'passed' if result['passed'] else 'failed'}) -> {root / 'pp.json'}")
+
+
+def _workflow(args):
+    """gwsl catalogue compare|escalate|summarise (see gwsl.workflow)."""
+    from . import workflow
+
+    log = lambda m: print(m, flush=True)
+    if args.action == "compare":
+        from .compare import compare_catalogue
+
+        rows = compare_catalogue(args.folder, args.root, args.events, args.jobs, log=log)
+        print(f"{len(rows)} runs, {sum('error' in r for r in rows.values())} errors -> "
+              f"{Path(args.folder) / 'comparison.json'}", flush=True)
+        return
+    folder = Path(args.folder)
+    seed_1, seed_2 = Path(args.seed1 or folder / "seed1"), Path(args.seed2 or folder / "seed2")
+    out = Path(args.out or folder)
+    if args.action == "escalate":
+        rows = workflow.summary_rows(seed_1, seed_2, args.root, log=log)
+        events = workflow.to_escalate(rows)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "escalate.txt").write_text("".join(e + "\n" for e in events))
+        print(f"{len(events)} events to escalate -> {out / 'escalate.txt'}:", " ".join(events), flush=True)
+        return
+    escalated = args.escalated if args.escalated is not None else (
+        [folder / "escalated"] if (folder / "escalated").exists() else [])
+    rows, escalation, choice = workflow.summarise(seed_1, seed_2, escalated, out, args.root, args.title, log=log)
+    print(f"{len(rows)} events, {len(escalation)} escalated, "
+          f"{sum(bool(c.get('flags')) for c in choice.values())} chosen runs flagged -> {out}", flush=True)
 
 
 if __name__ == "__main__":

@@ -55,14 +55,19 @@ def _spline_tables(f_edges, f_nodes, basis):
 ANGLES = {"IMRPhenomXPHM": 0, "IMRPhenomXPHM_SpinTaylor": 1}    # the waveform attribute of the precessing kernel
 PRUNE = 40.0               # the calibration term is computed at the phases within this of the largest ln L (precessing.h)
 SPINTAYLOR_TOLERANCE = 1e-6
+# Where the SpinTaylor angles take the end of their inspiral angles (xphm_st.h): "root", the last time sample before the
+# root of LAL's energy test, as the reference code (the default); "lal", LAL's last sample, from LAL's own integration
+# of the end of the inspiral (the high-precision option, some ten times slower for the heaviest sources)
+SPINTAYLOR_END = {"root": 0, "lal": 1}
 
 
 def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, waveform="IMRPhenomXPHM",
-                                 calibration=None, f_min=None, **relbin):
+                                 calibration=None, f_min=None, spintaylor_end="root", **relbin):
     """The likelihood of ``gwsl.relbin.precessing_binned_likelihood`` with ``single=True`` (and the same arguments, in
     ``relbin``) as a compiled kernel, with the precession angles of the multiple-scale analysis (``IMRPhenomXPHM``) or of
     the SpinTaylor equations (``IMRPhenomXPHM_SpinTaylor``, with the lowest frequency ``f_min`` of the data, by default
-    that of ``fd``). The summary data are those of the JAX likelihood."""
+    that of ``fd``, and the end of the inspiral angles of ``spintaylor_end``, see ``SPINTAYLOR_END``). The summary data
+    are those of the JAX likelihood."""
     from ripplegw.waveforms.cbc.IMRPhenomD.IMRPhenomD_QNMdata import QNMData_fdamp, QNMData_fRD
 
     from ..relbin import precessing_binned_likelihood as jax_likelihood
@@ -71,7 +76,7 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, w
         raise NotImplementedError(f"no compiled likelihood for {waveform}")
     if waveform == "IMRPhenomXPHM_SpinTaylor" and "pieces" not in relbin:     # the summary data of the same waveform
         f_lo = float(fd.f[0] if f_min is None else f_min)
-        relbin["pieces"] = spintaylor_pieces(f_lo, float(fd.df), float(fd.f[-1]))
+        relbin["pieces"] = spintaylor_pieces(f_lo, float(fd.df), float(fd.f[-1]), end=spintaylor_end)
     jax_l = jax_likelihood(fd, detectors, trigger_time, f_ref, fiducial, single=True, calibration=calibration, **relbin)
     s = jax_l.summary
     f_e, dets = np.asarray(s["f_edges"], float), s["detectors"]
@@ -110,16 +115,17 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, w
                   "n_phase": np.int32(s["n_phase"]), "waveform": np.int32(ANGLES[waveform]), "f_ref": float(f_ref),
                   "gmst": float(s["gmst"]), "f_min": float(fd.f[0] if f_min is None else f_min),
                   "delta_f": float(fd.df), "f_top": float(f_e[-1]), "tol": SPINTAYLOR_TOLERANCE,
+                  "spintaylor_end": np.int32(SPINTAYLOR_END[spintaylor_end]),
                   "df": np.float32(f_32[1] - f_32[0]), "prune": np.float32(PRUNE),
                   "calibration_shift_max": np.float32(CALIBRATION_SHIFT_MAX), "shift_max": np.float32(SHIFT_MAX)}
     return CompiledPrecessingLikelihood(arrays, attributes, n_edges - 1, linear_free)
 
 
-def spintaylor_pieces(f_min, delta_f, f_top, tolerance=SPINTAYLOR_TOLERANCE):
+def spintaylor_pieces(f_min, delta_f, f_top, tolerance=SPINTAYLOR_TOLERANCE, end="root"):
     """The modes of IMRPhenomXPHM with the SpinTaylor angles (and LAL's MSA fallback) from the compiled waveform on the
     CPU (``xphm_st.h``), for the summary data of the fiducial: a function of the physical parameters, the frequencies and
     f_ref that returns h, t_plus and t_cross as ``gwsl.xphm.mode_pieces`` (the ``pieces`` of
-    ``gwsl.relbin.precessing_binned_likelihood``)."""
+    ``gwsl.relbin.precessing_binned_likelihood``). end: the end of the inspiral angles (``SPINTAYLOR_END``)."""
     from ..prior import component_masses, lal_frame_spins
 
     if not available("cpu"):
@@ -127,7 +133,7 @@ def spintaylor_pieces(f_min, delta_f, f_top, tolerance=SPINTAYLOR_TOLERANCE):
     lib = ctypes.cdll.LoadLibrary(str(library("cpu")))
     entry = lib.gwsl_xphm_st_pieces
     entry.restype = ctypes.c_int
-    settings = np.asarray([f_min, delta_f, f_top, tolerance], float)
+    settings = np.asarray([f_min, delta_f, f_top, tolerance, SPINTAYLOR_END[end]], float)
     pointer = lambda a: a.ctypes.data_as(ctypes.c_void_p)
 
     def pieces(p, f, f_ref):
