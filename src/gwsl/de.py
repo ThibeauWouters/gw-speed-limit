@@ -304,9 +304,15 @@ def nested_run(make_sampler, log_likelihood, prior, box, n_live, n_delete, seed,
 
     coordinates = chart.to_coordinates_many(U)
     physical, log_prior = physical_and_prior(prior, coordinates)
+    # A point that a single-precision loop finds inside the prior can lie outside it by a rounding once mapped in
+    # double precision (e.g. t_c 2e-8 s beyond its bound): it keeps its place in the evidence, but has no weight,
+    # and its likelihood, which cannot be told apart from a prior density of zero, is recorded as -inf, not +inf
+    outside = ~np.isfinite(log_prior)
+    weights = np.where(outside, 0.0, weights)
     samples = dict(coordinates)
     samples.update({k: np.asarray(v) for k, v in physical.items() if k not in samples})
     settings = {**settings, "n_live": n_live, "n_delete": n_delete, "seed": seed, "dlogz": dlogz, "log_x0": log_x0,
                 "precision": "single" if single else "double"}
     return Result(samples, weights / weights.sum(), log_z, float(np.hypot(sims.std(), log_x0_error)), it,
-                  time_sampling, time_compile, settings, L - log_prior - log_volume, log_prior)
+                  time_sampling, time_compile, settings,
+                  np.where(outside, -np.inf, L - np.where(outside, 0.0, log_prior) - log_volume), log_prior)
