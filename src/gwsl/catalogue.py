@@ -26,6 +26,19 @@ from .rungs import TOP
 
 SHAPE = ["duration", "lvk_f_min", "lvk_f_max", "detectors_lvk", "lvk_f_ref"]    # the columns that fix the shapes
 
+# The settings of the catalogue of IMRPhenomXPHM-SpinTaylor at rung 12: the chirp-mass prior and the settings of the
+# precessing stages (see ``run_catalogue``). Every event runs at "default"; those whose two seeds disagree run again at
+# "escalated", with twice the live points, longer blocks, more candidates and modes in the sky as well.
+PRESETS = {
+    "default": {"mc_prior": "auto", "settings": {
+        "n_live": 4096, "n_delete": 1024, "epsilon": 0.05, "head": "", "block": "I" + "G" * 11, "n_blocks": 2,
+        "adapt": None, "n_candidates": 8, "n_modes": 4, "mode_keys": ["phi_jl", "cos_theta_jn"], "pilot": False}},
+    "escalated": {"mc_prior": "auto", "settings": {
+        "n_live": 8192, "n_delete": 2048, "epsilon": 0.05, "head": "", "block": "I" + "G" * 23, "n_blocks": 2,
+        "adapt": None, "n_candidates": 12, "n_modes": 4, "mode_keys": ["phi_jl", "cos_theta_jn", "zenith", "azimuth"],
+        "pilot": False}},
+}
+
 
 def events_of(kind="BBH", revision=REVISION):
     """The rows of ``events.csv`` of the dataset for the events of a class (``BBH``, ``NSBH`` or ``BNS``; all of
