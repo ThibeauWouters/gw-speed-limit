@@ -96,3 +96,66 @@ def test_the_kernel_gives_the_linear_free_shift_of_the_coordinates():
     assert np.max(np.abs(got - expected)) < 1e-5          # float32 phases: up to 5.5 us apart on the GPU
     shifted = {**p, "t_c": p["t_c"] + jnp.asarray(got)}
     assert np.max(np.abs(log_l - np.asarray(jax.jit(jax.vmap(likelihood))(shifted)))) < 1e-3
+
+
+@pytest.mark.parametrize("shift", [False, True])
+def test_the_compiled_precessing_density_is_that_of_the_sampler_loop(shift):
+    """The density of IMRPhenomXPHM with the calibration marginal at each phase (rung 7), compiled against JAX (the
+    density of gwsl.de.nested_run, in double precision with the single-precision likelihood) near a signal and over the
+    prior. Without the linear-free shift the two agree to 1e-3. Both compute the shift in single precision, whose
+    rounding (some 1e-6 s) moves ln L by up to a few tenths at points near this loud signal but off its peak in time,
+    so that with the shift only the bulk of the points agree as closely (the shift itself is that of the aligned
+    kernel, checked above)."""
+    from gwsl.coordinates import SamplingCoordinates, linear_free_shift, network_weights
+    from gwsl.de import Chart
+    from gwsl.prior import Bounds, PrecessingPrior
+    from gwsl.relbin import precessing_binned_likelihood
+
+    fd = with_signal()
+    fiducial = {"M_c": 30.0, "q": 0.8, "a_1": 0.4, "a_2": 0.2, "tilt_1": 1.4, "tilt_2": 2.0, "phi_12": 1.0,
+                "phi_jl": 2.0, "theta_jn": 2.5, "d_L": 400.0, "ra": 1.9, "dec": -1.2, "psi": 1.0, "t_c": 0.02}
+    cal = prior(0.05, mu=0.01)
+    args = (fd, ["H1", "L1"], TRIGGER, 20.0, fiducial)
+    single = precessing_binned_likelihood(*args, epsilon=0.1, single=True, calibration=cal)
+    compiled = kernels.precessing_binned_likelihood(*args, epsilon=0.1, calibration=cal)
+    gmst = sidereal_time(TRIGGER)
+    pr = PrecessingPrior(Bounds((25.0, 35.0), 0.2, 0.99, (100.0, 2000.0), (-0.1, 0.1)), ["H1", "L1"], gmst)
+    s = linear_free_shift(**single.linear_free, waveform="IMRPhenomD", f_ref=20.0) if shift else None
+    coordinates = SamplingCoordinates(pr, network_weights(fd, ["H1", "L1"]), gmst, s)
+    if not shift:
+        compiled.stage_attributes["shift_max"] = np.float32(0.0)
+    box = coordinates.box(2000.0)
+    chart = Chart(coordinates.sampled, box)
+
+    def body(u):
+        c = chart.to_coordinates(u)
+        lp, ll = coordinates.log_prior(c), single(coordinates.to_physical(c))
+        return jnp.where(jnp.isfinite(lp) & jnp.isfinite(ll), ll + lp + chart.log_volume, -jnp.inf)
+
+    rng = np.random.default_rng(0)
+    n = 100
+    near = {**{k: np.full(n, v) for k, v in fiducial.items()}, "M_c": 30.0 + 0.05 * rng.normal(size=n),
+            "a_1": rng.uniform(0.3, 0.5, n), "theta_jn": 2.5 + 0.05 * rng.normal(size=n),
+            "t_c": 0.02 + 2e-4 * rng.normal(size=n)}
+    # the sky and the time in the coordinates of the prior
+    x = np.stack([np.cos(near["dec"]) * np.cos(near["ra"] - gmst), np.cos(near["dec"]) * np.sin(near["ra"] - gmst),
+                  np.sin(near["dec"])])
+    k = pr.basis.T @ x
+    near["zenith"], near["azimuth"] = np.arccos(k[2]), np.mod(np.arctan2(k[1], k[0]), 2 * np.pi)
+    near["t_det"] = near["t_c"] + np.array([float(response(detector("H1"), r, d, 0.0, gmst)[2])
+                                            for r, d in zip(near["ra"], near["dec"], strict=True)])
+    with jax.enable_x64(True):
+        c = jax.vmap(coordinates.from_prior)({k: jnp.asarray(near[k]) for k in pr.sampled})
+    draws = coordinates.sample(rng, 300)
+    u = np.concatenate([np.stack([(np.asarray(c[k]) - box[k][0]) / (box[k][1] - box[k][0]) for k in coordinates.sampled], 1),
+                        np.stack([(draws[k] - box[k][0]) / (box[k][1] - box[k][0]) for k in coordinates.sampled], 1)])
+    u = u[np.all((u > 0) & (u < 1), axis=1)].astype(np.float32)
+    with jax.enable_x64(True):
+        theirs = np.asarray(jax.jit(jax.vmap(body))(jnp.asarray(u, jnp.float64)))
+    ours = np.asarray(kernels.density(compiled, coordinates, box)(jnp.asarray(u)))
+    assert np.array_equal(np.isfinite(ours), np.isfinite(theirs))
+    d = np.abs(ours - theirs)[np.isfinite(theirs)]
+    if shift:
+        assert np.median(d) < 1e-2
+    else:
+        assert np.max(d) < 1e-3

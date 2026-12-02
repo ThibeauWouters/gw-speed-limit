@@ -957,16 +957,18 @@ bool latent_stage_gpu(cudaStream_t stream, LatentArgs a, const Chart& chart, std
             // ahead joined before them
             join(0);
             join(1);
-            for (int t = 0; t < n_first; t++) put_tick(body, t);
-            for (int j = 2; j <= a.n_blocks && ok; j++) {
+            // the head and the first block in an if node too, whose condition is always true, as the reference design
+            // builds them: a tick that forks to a side stream (the density's) is then captured inside a body whose capture
+            // ends before the next begins, so that the side stream is not left in the capture of the iteration
+            for (int j = 1; j <= a.n_blocks && ok; j++) {
                 cudaGraphConditionalHandle handle;
                 ok = capture_handle(body, &handle);
                 if (!ok) break;
                 block_condition<<<1, 1, 0, body>>>(a, handle, j);
                 ok = begin_conditional(body, streams.blocks, cudaGraphCondTypeIf, handle);
                 if (!ok) break;
-                for (int t = n_first + (j - 2) * (int)block.size(); t < n_first + (j - 1) * (int)block.size(); t++)
-                    put_tick(streams.blocks, t);
+                const int t0 = j == 1 ? 0 : n_first + (j - 2) * (int)block.size();
+                for (int t = t0; t < n_first + (j - 1) * (int)block.size(); t++) put_tick(streams.blocks, t);
                 cudaGraph_t got;
                 ok = cudaStreamEndCapture(streams.blocks, &got) == cudaSuccess;
             }

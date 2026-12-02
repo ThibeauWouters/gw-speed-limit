@@ -260,7 +260,7 @@ _precessing_pieces = jax.jit(_pieces, static_argnames="f_ref")
 
 
 def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, epsilon=EPSILON, c_floor=C_FLOOR,
-                                 n_phase=None, single=False, calibration=None):
+                                 n_phase=None, single=False, calibration=None, pieces=None):
     """Build the log likelihood of IMRPhenomXPHM, marginalised over the reference phase, with relative binning around
     a fiducial, following Narola et al. (2023).
 
@@ -297,6 +297,9 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, e
             summary data are built, and the likelihood is marginalised over the fluctuations about it at each phase
             (``gwsl.calibration.phase_terms``), with the contributions of each bin kept and the splines evaluated at
             the centres of the bins.
+        pieces: if given, the modes and twist of the fiducial (a function of its parameters, the frequencies and
+            f_ref, as ``_pieces``) in place of those of IMRPhenomXPHM, as for the SpinTaylor angles
+            (``gwsl.kernels.spintaylor_pieces``).
     """
     from jax.scipy.special import logsumexp
 
@@ -332,8 +335,9 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, e
         return c / np.where(a > 0, a, 1.0) * (a + c_floor * a.max(axis=1, keepdims=True))
 
     fid = {k: jnp.asarray(float(v)) for k, v in fiducial.items()}
-    h_f, tp_f, tc_f = (np.asarray(x) for x in _precessing_pieces(fid, jnp.asarray(f), f_ref))
-    h_fe, tp_fe, tc_fe = (np.asarray(x) for x in _precessing_pieces(fid, f_e, f_ref))
+    fiducial_pieces = _precessing_pieces if pieces is None else pieces
+    h_f, tp_f, tc_f = (np.asarray(x) for x in fiducial_pieces(fid, jnp.asarray(f), f_ref))
+    h_fe, tp_fe, tc_fe = (np.asarray(x) for x in fiducial_pieces(fid, f_e, f_ref))
     s = {}
     for det in dets:
         f_plus, f_cross, delay = (float(x) for x in response(det, fid["ra"], fid["dec"], fid["psi"],
@@ -453,4 +457,8 @@ def _single_precision(s, h_0, nonzero, dets, gmst, t_trigger, f_e, group, e, f_r
         return jnp.where(jnp.isfinite(out), out, -jnp.inf).astype(dtype)
 
     log_likelihood.n_bins = n_bins
+    # what the compiled likelihood (gwsl.kernels.precessing_binned_likelihood) needs of it
+    log_likelihood.summary = {"detectors": dets, "gmst": gmst, "f_edges": np.asarray(f_e), "h_0": np.asarray(h_0),
+                              "nonzero": np.asarray(nonzero), "data": x32, "calibration": calibration,
+                              "n_phase": e.shape[1]}
     return log_likelihood
