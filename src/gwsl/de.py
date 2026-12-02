@@ -275,6 +275,8 @@ def nested_run(make_sampler, log_likelihood, prior, box, n_live, n_delete, seed,
             n_drawn += len(ok)
             us.append(np.asarray(u)[ok])
             ls.append(logl[ok])
+            if n_drawn >= 1000 * n_live and sum(len(x) for x in us) == 0:
+                raise RuntimeError(f"no point of finite density in {n_drawn} draws from the cube")
         n_ok = sum(len(x) for x in us)
         fraction = n_ok / n_drawn
         log_x0, log_x0_error = float(np.log(fraction)), float(np.sqrt((1 - fraction) / n_ok))

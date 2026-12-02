@@ -54,6 +54,24 @@ def get_event(event, revision=REVISION):
     return event, source
 
 
+def finite_detectors(event):
+    """The event without the detectors whose strain is not finite throughout the analysis segment (e.g. Virgo in
+    GW190720_000836, whose LVK analysis used only the LIGO detectors), and the names of those left out."""
+    from dataclasses import replace
+
+    from .data import segment
+
+    s = event.settings
+    start = s["trigger_time"] + s["post_trigger_duration"] - s["duration"]
+    left_out = [det for det in event.detectors
+                if not np.all(np.isfinite(segment(*event.strain[det], start, s["duration"])[0]))]
+    if not left_out:
+        return event, []
+    if len(left_out) == len(event.detectors):
+        raise ValueError("no detector has finite strain throughout the analysis segment")
+    return replace(event, detectors=[det for det in event.detectors if det not in left_out]), left_out
+
+
 def waveform_of(event):
     """The waveform model for an event, from its class in the dataset (``WAVEFORMS``); IMRPhenomD if it has none."""
     return WAVEFORMS[event.info.get("class", "BBH")]
@@ -130,6 +148,7 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None
     started = _now()
     t0 = time.perf_counter()
     event, data = get_event(event, revision)
+    event, left_out = finite_detectors(event)
     event, waveform, log_likelihood, prior = setup(event, waveform=waveform)
     time_setup = time.perf_counter() - t0
     result, extra = RUNGS[rung](event, log_likelihood, prior, waveform=waveform, seed=seed, log=log, **settings)
@@ -137,6 +156,8 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None
     analysis = {"detectors": event.detectors, "trigger_time": s["trigger_time"], "duration": s["duration"],
                 "post_trigger_duration": s["post_trigger_duration"], "f_min": s["f_min"], "f_max": s["f_max"],
                 "tukey_roll_off": s["tukey_roll_off"], "f_ref": s["f_ref"], "prior": asdict(prior.bounds)}
+    if left_out:
+        analysis["detectors_left_out"] = left_out
     if isinstance(prior, TidalPrior):
         analysis["prior"].update(lambda_max=prior.lambda_max, ra=prior.ra, dec=prior.dec)
     else:
