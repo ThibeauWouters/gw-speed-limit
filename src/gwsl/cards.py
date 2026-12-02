@@ -672,7 +672,8 @@ def card(runs, folder, reference=None, rng=None, warnings=(), chosen=None):
     _table(fig, W, H, cols, rows, y, row, xr + wr, fontsize=10.5)
     y += row * (K + 1) + 0.1 + 0.75
     if cal is not None:
-        _calibration_panels(fig, box, cal, xr, y, wr, tex, _tex(_seed(cal_run), tex), C)
+        name = f"seed {_seed(cal_run)}" + (" (chosen run)" if chosen is not None else "")
+        _calibration_panels(fig, box, cal, xr, y, wr, tex, _tex(name, tex), C)
 
     made = f"gwsl {__version__} ({(_commit() or 'unknown commit')[:7]})"
     fig.text(0.5 / W, 0.2 / H, _tex(f"Made by {made} on {datetime.now(UTC):%Y-%m-%d} from the "
@@ -685,7 +686,7 @@ def card(runs, folder, reference=None, rng=None, warnings=(), chosen=None):
                                     f"{N_DRAWS} draws from all the runs together, with the phase drawn from its "
                                     "conditional posterior, and the largest JSD (in millibits, mbit) is between the one-dimensional marginals "
                                     f"of any two runs, from {N_JSD} samples of each."
-                                    + (f" The calibration is drawn from its posterior under {_seed(cal_run)} at "
+                                    + (f" The calibration is drawn from its posterior under seed {_seed(cal_run)} at "
                                        f"{N_CALIBRATION} draws of that run's posterior, against the 90 per cent of its "
                                        "prior (dashed)." if cal is not None else ""), tex), fontsize=9,
              color=C["reference"], va="bottom", linespacing=1.5)
@@ -732,7 +733,7 @@ def _calibration_panels(fig, box, cal, x0, y0, width, tex, name, C):
             else:
                 ax.set_xticklabels([])
             if j == 0 and c == 0:
-                ax.set_title(f"calibration under {name}", fontsize=10, loc="left")
+                ax.set_title(f"calibration posterior, {name}", fontsize=10, loc="left")
 
 
 def run_colours(n):
@@ -768,7 +769,7 @@ def _settings_lines(info, differ, tex, runs=(), ref=None):
              f"{a['post_trigger_duration']:g} s after the trigger time, GPS {a['trigger_time']}; the band {_band(a)}; "
              f"a reference frequency of {a['f_ref']:g} Hz."),
              f"Prior: {_prior(a['prior'])}.",
-             "Sampler: " + ", ".join(f"{k} = {v}" for k, v in s.items() if k not in PER_RUN) + "."]
+             "Sampler: " + ", ".join(f"{k} = {v}" for k, v in s.items() if k not in PER_RUN and v not in (None, "")) + "."]
     if info["rung"] in DESCRIPTIONS:
         lines.append(f"{_rung(info['rung']).capitalize()}: {DESCRIPTIONS[info['rung']]}.")
     lines += _variant_lines(runs, plain[0])
