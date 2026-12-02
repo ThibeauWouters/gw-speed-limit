@@ -470,8 +470,10 @@ def card(runs, folder, reference=None, rng=None, warnings=(), chosen=None):
     plt = use_style()
     tex = plt.rcParams["text.usetex"]
     keys = parameters(runs[0]["info"]["waveform"])
-    K = len(keys)
     samples = [load_samples(r, keys) for r in runs]
+    # a parameter that the prior fixes (the sky position of GW170817) is kept for the reconstruction but not shown
+    keys = [k for k in keys if any(np.ptp(x[k]) > 0 for x, _ in samples)]
+    K = len(keys)
     pooled, worst = compare(runs, samples, rng, keys)
     ref = _reference(reference, rng, keys) if reference else None
     to_ref = {k: jsd(pooled[k], ref["pooled"][k]) for k in keys} if ref else None
