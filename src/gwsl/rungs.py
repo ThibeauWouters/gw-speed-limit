@@ -327,7 +327,7 @@ def from_aligned(p):
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
                      single=False, coordinates=False, de=False, single_loop=False, calibration=False, compiled=False,
-                     mc_prior="lvk", epsilon=None, **settings):
+                     mc_prior="lvk", epsilon=None, pilot=True, **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
     along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
@@ -434,7 +434,7 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
             stage_prior = SamplingCoordinates(prior, weights, gmst, shift)
         times_fiducial.append(time.perf_counter() - t0)
         stage_settings = settings
-        if compiled and stage < w["n_stages"] - 1:
+        if compiled and pilot and stage < w["n_stages"] - 1:          # pilot=False: every stage has the settings
             stage_settings = {**settings, **LATENT_PILOT}
         if calibration:
             stage_settings = {**stage_settings, "batch_size": CALIBRATION_BATCH}

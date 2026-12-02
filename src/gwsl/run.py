@@ -152,6 +152,8 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None
     event, left_out = finite_detectors(event)
     event, waveform, log_likelihood, prior = setup(event, waveform=waveform)
     time_setup = time.perf_counter() - t0
+    if settings.get("mc_prior") == "auto":     # the LVK's range where the event has an LVK prior, else the search's
+        settings["mc_prior"] = "lvk" if "chirp_mass" in (event.priors or {}) else "search"
     result, extra = RUNGS[rung](event, log_likelihood, prior, waveform=waveform, seed=seed, log=log, **settings)
     s = event.settings
     analysis = {"detectors": event.detectors, "trigger_time": s["trigger_time"], "duration": s["duration"],
@@ -163,6 +165,8 @@ def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None
     if "prior_M_c" in extra.get("trigger", {}):        # the chirp-mass prior from the search (see gwsl.rungs)
         analysis["prior"]["M_c"] = list(extra["trigger"]["prior_M_c"])
         analysis["mc_prior"] = "search"
+    elif "mc_prior" in settings:
+        analysis["mc_prior"] = settings["mc_prior"]
     if isinstance(prior, TidalPrior):
         analysis["prior"].update(lambda_max=prior.lambda_max, ra=prior.ra, dec=prior.dec)
     else:

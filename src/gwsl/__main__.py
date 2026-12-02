@@ -8,6 +8,7 @@
     gwsl reweight results                               reweight the runs of a catalogue to the exact likelihood (CPU)
 """
 import argparse
+import json
 import shlex
 import sys
 from pathlib import Path
@@ -58,8 +59,13 @@ def main(argv=None):
                                                   "IMRPhenomXPHM-SpinTaylor"],
                            help="the waveform model (default: that of the class of each event)")
     catalogue.add_argument("--seed", type=int, default=1, help="the random seed of every run (default 1)")
-    catalogue.add_argument("--mc-prior", choices=["search", "lvk"], default="search",
-                           help="the chirp-mass prior: from the search (default) or the LVK range")
+    catalogue.add_argument("--mc-prior", choices=["search", "lvk", "auto"], default="search",
+                           help="the chirp-mass prior: from the search (default), the LVK range, or auto (the LVK range "
+                           "where the event has an LVK prior, else the search's)")
+    catalogue.add_argument("--sampler", help="settings of the sampler of the precessing stages as JSON, e.g. "
+                           "'{\"n_candidates\": 8, \"adapt\": null}' (see gwsl.kernels.latent_nested_sampling)")
+    catalogue.add_argument("--no-pilot", action="store_true", help="the precessing stages before the last run with the "
+                           "settings of the last (no pilot)")
     catalogue.add_argument("--n-live", type=int, help="live points of the last stage (default: that of the rung)")
     catalogue.add_argument("--n-delete", type=int, help="points replaced per iteration in the last stage (default: "
                            "that of the rung)")
@@ -83,6 +89,10 @@ def main(argv=None):
         from .catalogue import run_catalogue
 
         settings = {k: getattr(args, k) for k in ("n_live", "n_delete", "epsilon") if getattr(args, k) is not None}
+        if args.sampler:
+            settings.update(json.loads(args.sampler))
+        if args.no_pilot:
+            settings["pilot"] = False
         record = run_catalogue(args.out, args.kind, args.waveform, f"rung{args.rung}", args.seed, args.events,
                                args.revision, log=lambda m: print(m, flush=True), mc_prior=args.mc_prior, **settings)
         p = record["processes"][-1]
