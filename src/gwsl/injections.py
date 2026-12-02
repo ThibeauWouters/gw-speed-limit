@@ -114,7 +114,7 @@ class Simulator:
         strain = {det: (np.fft.irfft((h[det] + n[det]) * self.rate, self.n), self.t_start, self.rate)
                   for det in self.event.detectors}
         psd = {det: (self.f, np.where(self.psd[det] > 0, self.psd[det], np.inf)) for det in self.event.detectors}
-        return replace(self.event, strain=strain, psd=psd)
+        return replace(self.event, strain=strain, psd=psd, info={**self.event.info, "simulated": True})
 
 
 def optimal_snr(simulator, parameters):
