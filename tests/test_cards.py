@@ -3,7 +3,7 @@ from pathlib import Path
 
 import numpy as np
 
-from gwsl.cards import PARAMETERS, build, find_reference, jsd
+from gwsl.cards import PARAMETERS, _differences, build, find_reference, jsd
 from gwsl.run import save
 from gwsl.sampler import Result
 
@@ -118,3 +118,13 @@ def test_a_rerun_in_a_suffixed_seed_folder_goes_on_the_card_of_its_setup_as_a_va
                                                                       ("2", "escalated", "chosen jsd>50mbit")]
     assert "seed<N>-<variant>/`: escalated" in (hardware.parent / "README.md").read_text()
     assert "seed<N>-<variant>/" in (tmp_path / "README.md").read_text()
+
+
+def test_a_record_without_the_window_power_or_the_lvk_prior_is_the_same_analysis_as_one_without_the_factor():
+    analysis = {"duration": 4.0, "tukey_roll_off": 0.4}
+    old = {"data": {}, "settings": {}, "analysis": dict(analysis)}
+    new = {"data": {}, "settings": {}, "analysis": {**analysis, "lvk_prior": {"source": "LVK"},
+                                                    "window_power": {"applied": False, "reason": "GWSL_WINDOW_POWER=none"}}}
+    lvk = {"data": {}, "settings": {}, "analysis": {**analysis, "window_power": {"applied": True, "reason": "GWTC-2.1"}}}
+    assert _differences([{"dir": Path("a"), "info": old}, {"dir": Path("b"), "info": new}]) == []
+    assert _differences([{"dir": Path("a"), "info": old}, {"dir": Path("c"), "info": lvk}]) == ["analysis settings"]
