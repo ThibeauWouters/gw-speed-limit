@@ -38,3 +38,17 @@ the signal and near it.
 gwsl run GW150914 --rung 3 --seeds 1 2 3 --out results
 gwsl run GW170817 --rung 3 --seeds 1 2 3 --out results
 ```
+
+## Results
+
+We ran three seeds of each on an NVIDIA RTX 4500 Ada, with the settings of the second rung. The evidence is that of
+the second rung within the scatter between seeds, and the time of the analysis falls by a factor of 4.7 for GW150914
+and of 14 for GW170817, whose 128 s segment makes the likelihood a larger share of the cost:
+
+| | $\ln Z$, rung 2 | $\ln Z$, rung 3 | Total, rung 2 [s] | Total, rung 3 [s] |
+|---|---|---|---|---|
+| GW150914, IMRPhenomD | 261.14, 261.41, 261.52 | 261.58, 261.59, 261.42 | 582–585 | 124–127 |
+| GW170817, IMRPhenomD_NRTidalv2 | 503.21, 503.48, 503.32 | 503.25, 503.61, 503.54 | 882–884 | 63 |
+
+The times are those of the whole analysis (the search, the work on the fiducial and the stages), excluding
+compilation.

@@ -89,3 +89,41 @@ def test_the_marginal_at_each_phase_agrees_with_monte_carlo_over_the_prior():
         monte_carlo = logsumexp(draws) - np.log(draws.size)
         assert abs(monte_carlo - log_l0) > 0.05                    # the marginal matters here
         assert abs(log_l0 + terms[n] - monte_carlo) < 0.03
+
+
+def _two_mode_signal(rng, snr, x_A, x_phi, sigma, phase=3):
+    """Data with a signal of two groups of modes (m' = 1, 2) at the phase of index ``phase`` of 8, calibrated with the
+    values x_A, x_phi at the nodes, and the arguments of ``phase_terms`` for a prior of standard deviation ``sigma``."""
+    f = np.geomspace(20.0, 500.0, 600)
+    s = spline_basis(f, NODES)
+    r = np.stack([0.3 * f ** (-7 / 6) * np.exp(1j * f / 11.0), 0.8 * f ** (-7 / 6) * np.exp(1j * f / 13.0)])
+    w = np.ones_like(f) / np.sum(np.abs(r[1]) ** 2) * snr ** 2
+    e = np.exp(1j * np.array([1, 2])[:, None] * np.linspace(0, 2 * np.pi, 8, endpoint=False)[None, :])
+    d = (e[:, phase] @ r) * factor(s, x_A, x_phi) + (rng.normal(size=f.size) + 1j * rng.normal(size=f.size)) / np.sqrt(2 * w)
+    y = (r * np.conj(d) * w) @ s
+    gram = np.conj(r).T[:, :, None] * r.T[:, None, :] * w[:, None, None]
+    return [jnp.asarray(a) for a in (y, gram, s, np.full(20, sigma ** 2), e)]
+
+
+def test_the_conditional_posterior_of_the_nodes():
+    from gwsl.calibration import conditional_nodes, draw_nodes
+
+    jax.config.update("jax_enable_x64", True)
+    rng = np.random.default_rng(2)
+    x_A, x_phi = 0.03 * np.sin(np.arange(10) / 2), 0.03 * np.cos(np.arange(10) / 3)
+    # a narrow prior: the posterior is the prior
+    mean, cov = conditional_nodes(*_two_mode_signal(rng, 30, x_A, x_phi, 1e-4))
+    assert np.max(np.abs(mean[3])) < 1e-6 and np.allclose(cov[3], 1e-8 * np.eye(10)[None], rtol=0, atol=1e-10)
+    # a loud signal and a wide prior: the posterior recovers the injected calibration at the true phase
+    args = _two_mode_signal(rng, 3000, x_A, x_phi, 0.5)
+    mean, cov = conditional_nodes(*args)
+    sd = np.sqrt(np.concatenate([np.diagonal(cov[3, 0]), np.diagonal(cov[3, 1])]))
+    error = np.asarray(mean[3]) - np.concatenate([x_A, x_phi])
+    # within the noise, up to the terms of second order in the shift that the expansion about the prior mean leaves out
+    assert np.max(sd[[*range(8), *range(10, 18)]]) < 0.01 and np.all(np.abs(error) < 4 * sd + 0.03 ** 2)
+    # the phase is drawn with the weights given (here all on the true phase), and the values from its Gaussian
+    log_l = np.where(np.arange(8) == 3, 0.0, -np.inf)
+    prior = {"H1": {"mu_A": np.zeros(10), "mu_phi": np.zeros(10), "sigma_A": np.full(10, 0.5),
+                    "sigma_phi": np.full(10, 0.5)}}
+    nodes, j = draw_nodes(log_l, {"H1": (mean, cov)}, prior, np.random.default_rng(0))
+    assert j == 3 and np.max(np.abs(nodes["H1"][0] - x_A)[:8]) < 0.01

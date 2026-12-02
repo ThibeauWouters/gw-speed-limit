@@ -91,7 +91,68 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPheno
     """
     from jax.scipy.special import logsumexp
 
+    from .calibration import phase_terms
+
+    parts = _precessing_parts(fd, detectors, trigger_time, f_ref, waveform, settings, n_phase, calibration, f_min)
+    e = parts["e"]
+
+    def log_likelihood(p):
+        log_l = 0.0
+        ok, responses = parts["responses"](p)
+        for name, r in responses:
+            data, weight = parts["data"][name], parts["weight"][name]
+            z = r @ data                                                                       # <d | R_m>
+            g = jnp.einsum("an,bn,n->ab", jnp.conj(r), r, weight)                              # <R_m | R_m'>
+            log_l = log_l + jnp.real(z @ e) - 0.5 * jnp.real(jnp.einsum("an,ab,bn->n", jnp.conj(e), g, e))
+            if calibration is not None:
+                y = (r * data) @ parts["bases"][name]
+                gram = jnp.conj(r).T[:, :, None] * r.T[:, None, :] * weight[:, None, None]
+                log_l = log_l + phase_terms(y, gram, parts["bases"][name], parts["sigma2"][name], e)
+        out = logsumexp(log_l) - jnp.log(n_phase)
+        return jnp.where(ok & jnp.isfinite(out), out, -jnp.inf)
+
+    return log_likelihood
+
+
+def precessing_calibration_posterior(fd, detectors, trigger_time, f_ref, calibration, waveform="IMRPhenomXPHM",
+                                     settings=None, n_phase=N_PHASE, f_min=None):
+    """The posterior of the calibration conditional on the source parameters, for the likelihood of
+    ``precessing_likelihood`` with ``calibration`` (the same arguments), which marginalises it analytically.
+
+    Returns:
+        A function of a dict of the parameters of one sample, which returns the log likelihood at each phase (with the
+        calibration marginal; ``n_phase``), and for each detector the mean and covariance of the fluctuations of the
+        calibration at each phase (``gwsl.calibration.conditional_nodes``). ``gwsl.calibration.draw_nodes`` draws the
+        values at the nodes from these.
+    """
+    from .calibration import conditional_nodes, phase_terms
+
+    parts = _precessing_parts(fd, detectors, trigger_time, f_ref, waveform, settings, n_phase, calibration, f_min)
+    e = parts["e"]
+
+    def posterior(p):
+        log_l, conditional = 0.0, {}
+        _, responses = parts["responses"](p)
+        for name, r in responses:
+            data, weight, basis, sigma2 = (parts[k][name] for k in ("data", "weight", "bases", "sigma2"))
+            z = r @ data
+            g = jnp.einsum("an,bn,n->ab", jnp.conj(r), r, weight)
+            y = (r * data) @ basis
+            gram = jnp.conj(r).T[:, :, None] * r.T[:, None, :] * weight[:, None, None]
+            log_l = (log_l + jnp.real(z @ e) - 0.5 * jnp.real(jnp.einsum("an,ab,bn->n", jnp.conj(e), g, e))
+                     + phase_terms(y, gram, basis, sigma2, e))
+            conditional[name] = conditional_nodes(y, gram, basis, sigma2, e)
+        return log_l, conditional
+
+    return posterior
+
+
+def _precessing_parts(fd, detectors, trigger_time, f_ref, waveform, settings, n_phase, calibration, f_min):
+    """What ``precessing_likelihood`` builds once: the weighted data, the weights, the phases, the calibration splines
+    and variances, and a function of the parameters that returns whether the waveform was computed and, for each
+    detector, the groups of modes R_m projected on it (4, n_freq)."""
     from . import xphm, xphm_st
+    from .calibration import calibrated, spline_basis, variances
     from .prior import component_masses, lal_frame_spins
 
     def pieces(*args):
@@ -99,43 +160,35 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPheno
             return xphm.mode_pieces(*args)
         return xphm_st.mode_pieces(*args, f_min, fd.df, **settings)
 
-    from .calibration import calibrated, phase_terms, spline_basis, variances
-
+    out = {}
     if calibration is not None:
         fd = calibrated(fd, calibration)
-        bases = {name: jnp.asarray(spline_basis(fd.f, calibration[name]["f"])) for name in detectors}
-        sigma2 = {name: jnp.asarray(variances(calibration, [name])) for name in detectors}
+        out["bases"] = {name: jnp.asarray(spline_basis(fd.f, calibration[name]["f"])) for name in detectors}
+        out["sigma2"] = {name: jnp.asarray(variances(calibration, [name])) for name in detectors}
     f = jnp.asarray(fd.f)
     dets = [detector(name) for name in detectors]
-    weight = {name: 4 * fd.df / jnp.asarray(fd.psd[name]) for name in detectors}
-    data = {name: jnp.conj(jnp.asarray(fd.data[name])) * weight[name] for name in detectors}
+    out["weight"] = {name: 4 * fd.df / jnp.asarray(fd.psd[name]) for name in detectors}
+    out["data"] = {name: jnp.conj(jnp.asarray(fd.data[name])) * out["weight"][name] for name in detectors}
     gmst = sidereal_time(trigger_time)
     t_trigger = trigger_time - fd.t_start
     group = jnp.asarray([[float(m == g) for m in xphm.M_PRIME] for g in (1, 2, 3, 4)])       # (4 groups, 5 modes)
     phases = 2 * jnp.pi * jnp.arange(n_phase) / n_phase
-    e = jnp.exp(1j * jnp.arange(1, 5)[:, None] * phases[None, :])                              # (4, n_phase)
+    out["e"] = jnp.exp(1j * jnp.arange(1, 5)[:, None] * phases[None, :])                       # (4, n_phase)
     f_min = float(fd.f[0] if f_min is None else f_min)          # where the waveform starts (the SpinTaylor angles)
 
-    def log_likelihood(p):
+    def responses(p):
         iota, chi_1, chi_2 = lal_frame_spins(p, f_ref)
         m_1, m_2 = component_masses(p["M_c"], p["q"])
         h, t_plus, t_cross, ok = pieces(m_1, m_2, chi_1, chi_2, p["d_L"], iota, 0.0, f, f_ref)
-        log_l = 0.0
+        rs = []
         for det in dets:
             f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])
             shift = jnp.exp(-2j * jnp.pi * f * (t_trigger + p["t_c"] + delay))
-            r = group @ (h * (f_plus * t_plus + f_cross * t_cross)) * shift                    # (4, n_freq)
-            z = r @ data[det.name]                                                             # <d | R_m>
-            g = jnp.einsum("an,bn,n->ab", jnp.conj(r), r, weight[det.name])                   # <R_m | R_m'>
-            log_l = log_l + jnp.real(z @ e) - 0.5 * jnp.real(jnp.einsum("an,ab,bn->n", jnp.conj(e), g, e))
-            if calibration is not None:
-                y = (r * data[det.name]) @ bases[det.name]
-                gram = jnp.conj(r).T[:, :, None] * r.T[:, None, :] * weight[det.name][:, None, None]
-                log_l = log_l + phase_terms(y, gram, bases[det.name], sigma2[det.name], e)
-        out = logsumexp(log_l) - jnp.log(n_phase)
-        return jnp.where(ok & jnp.isfinite(out), out, -jnp.inf)
+            rs.append((det.name, group @ (h * (f_plus * t_plus + f_cross * t_cross)) * shift))     # (4, n_freq)
+        return ok, rs
 
-    return log_likelihood
+    out["responses"] = responses
+    return out
 
 
 def calibrated_likelihood(fd, detectors, trigger_time, f_ref, calibration, waveform="IMRPhenomD"):

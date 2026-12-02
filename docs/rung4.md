@@ -43,3 +43,16 @@ are what the sampler of the fifth rung needs.
 gwsl run GW150914 --rung 4 --seeds 1 2 3 --out results
 gwsl run GW170817 --rung 4 --seeds 1 2 3 --out results
 ```
+
+## Results
+
+We ran three seeds of each on an NVIDIA RTX 4500 Ada. As expected, the new coordinates do not make this rung faster
+on their own: the evidence agrees with that of the third rung within the scatter between seeds, and the linear-free
+time adds about a third to the time of GW150914:
+
+| | $\ln Z$, rung 3 | $\ln Z$, rung 4 | Total, rung 3 [s] | Total, rung 4 [s] |
+|---|---|---|---|---|
+| GW150914, IMRPhenomD | 261.58, 261.59, 261.42 | 261.54, 261.50, 261.51 | 124–127 | 166 |
+| GW170817, IMRPhenomD_NRTidalv2 | 503.25, 503.61, 503.54 | 503.16, 503.42, 503.30 | 63 | 77–79 |
+
+The times are those of the whole analysis, excluding compilation.
