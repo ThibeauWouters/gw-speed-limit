@@ -76,8 +76,8 @@ def setup(event, revision=REVISION, waveform=None):
     event, _ = get_event(event, revision)
     s = event.settings
     waveform = waveform or waveform_of(event)
-    if waveform == "IMRPhenomXPHM-SpinTaylor":
-        return (event, waveform, *_precessing(event))
+    if waveform.startswith("IMRPhenomXPHM"):
+        return (event, waveform, *_precessing(event, waveform))
     log_likelihood = phase_marginalised_likelihood(frequency_domain(event), event.detectors, s["trigger_time"], s["f_ref"],
                                                    waveform)
     if waveform == "IMRPhenomD":
@@ -89,20 +89,22 @@ def setup(event, revision=REVISION, waveform=None):
     return event, waveform, log_likelihood, prior
 
 
-def _precessing(event):
-    """The likelihood and prior of IMRPhenomXPHM-SpinTaylor, with the static settings of the waveform sized for the
-    prior of the event."""
+def _precessing(event, waveform):
+    """The likelihood and prior of IMRPhenomXPHM or IMRPhenomXPHM-SpinTaylor; for the latter, the static settings of
+    the waveform are sized for the prior of the event."""
     from .likelihood import precessing_likelihood
     from .xphm_st import settings
 
     s = event.settings
     bounds = lvk_bounds(event.priors, s["trigger_time"])
     fd = frequency_domain(event)
+    prior = PrecessingPrior(bounds, event.detectors, sidereal_time(s["trigger_time"]))
+    if waveform == "IMRPhenomXPHM":
+        return precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"]), prior
     total_mass = sum(component_masses(bounds.M_c[0], 1.0))                  # the smallest total mass of the prior
     eta = bounds.q_min / (1 + bounds.q_min) ** 2
     static = settings(float(fd.f[0]), s["f_ref"], fd.df, float(fd.f[-1]), 0.99 * total_mass, 0.99 * eta)
-    log_likelihood = precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], static)
-    return log_likelihood, PrecessingPrior(bounds, event.detectors, sidereal_time(s["trigger_time"]))
+    return precessing_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"], waveform, static), prior
 
 
 def analyse(event, seed=1, rung=TOP, revision=REVISION, log=print, waveform=None, **settings):

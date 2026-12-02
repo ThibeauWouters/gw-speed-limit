@@ -65,9 +65,10 @@ def phase_marginalised_likelihood(fd, detectors, trigger_time, f_ref, waveform="
 N_PHASE = 1024         # points of the grid on which a precessing likelihood is marginalised over the reference phase
 
 
-def precessing_likelihood(fd, detectors, trigger_time, f_ref, settings, n_phase=N_PHASE):
-    """Build the log likelihood of IMRPhenomXPHM-SpinTaylor, marginalised over the reference phase, for the data of
-    one event.
+def precessing_likelihood(fd, detectors, trigger_time, f_ref, waveform="IMRPhenomXPHM", settings=None,
+                          n_phase=N_PHASE):
+    """Build the log likelihood of a precessing waveform with higher modes (IMRPhenomXPHM or
+    IMRPhenomXPHM-SpinTaylor), marginalised over the reference phase, for the data of one event.
 
     With higher modes and precession the phase no longer multiplies the whole waveform, but each mode with m' = 1, 2, 3,
     4 by exp(i m' phi) (see ``gwsl.xphm_st``). Writing the signal in a detector as h(phi) = sum_m R_m exp(i m phi), with
@@ -77,7 +78,8 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, settings, n_phase=
 
     Args:
         fd, detectors, trigger_time, f_ref: as for ``phase_marginalised_likelihood``.
-        settings: the static settings of the waveform (``gwsl.xphm_st.settings``).
+        waveform: "IMRPhenomXPHM" (``gwsl.xphm``) or "IMRPhenomXPHM-SpinTaylor" (``gwsl.xphm_st``).
+        settings: the static settings of IMRPhenomXPHM-SpinTaylor (``gwsl.xphm_st.settings``).
         n_phase: the number of phases.
 
     Returns:
@@ -87,8 +89,13 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, settings, n_phase=
     """
     from jax.scipy.special import logsumexp
 
+    from . import xphm, xphm_st
     from .prior import component_masses, lal_frame_spins
-    from .xphm_st import M_PRIME, mode_pieces
+
+    def pieces(*args):
+        if waveform == "IMRPhenomXPHM":
+            return xphm.mode_pieces(*args)
+        return xphm_st.mode_pieces(*args, f_min, fd.df, **settings)
 
     f = jnp.asarray(fd.f)
     dets = [detector(name) for name in detectors]
@@ -96,7 +103,7 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, settings, n_phase=
     data = {name: jnp.conj(jnp.asarray(fd.data[name])) * weight[name] for name in detectors}
     gmst = sidereal_time(trigger_time)
     t_trigger = trigger_time - fd.t_start
-    group = jnp.asarray([[float(m == g) for m in M_PRIME] for g in (1, 2, 3, 4)])            # (4 groups, 5 modes)
+    group = jnp.asarray([[float(m == g) for m in xphm.M_PRIME] for g in (1, 2, 3, 4)])       # (4 groups, 5 modes)
     phases = 2 * jnp.pi * jnp.arange(n_phase) / n_phase
     e = jnp.exp(1j * jnp.arange(1, 5)[:, None] * phases[None, :])                              # (4, n_phase)
     f_min = float(fd.f[0])
@@ -104,8 +111,7 @@ def precessing_likelihood(fd, detectors, trigger_time, f_ref, settings, n_phase=
     def log_likelihood(p):
         iota, chi_1, chi_2 = lal_frame_spins(p, f_ref)
         m_1, m_2 = component_masses(p["M_c"], p["q"])
-        h, t_plus, t_cross, ok = mode_pieces(m_1, m_2, chi_1, chi_2, p["d_L"], iota, 0.0, f, f_ref, f_min, fd.df,
-                                             **settings)
+        h, t_plus, t_cross, ok = pieces(m_1, m_2, chi_1, chi_2, p["d_L"], iota, 0.0, f, f_ref)
         log_l = 0.0
         for det in dets:
             f_plus, f_cross, delay = response(det, p["ra"], p["dec"], p["psi"], gmst + OMEGA_EARTH * p["t_c"])

@@ -35,6 +35,7 @@ nav:
   - Relative binning: relbin.md
   - "Rung 2: the fiducial from the data": rung2.md
   - Injections and the P-P test: injections.md
+  - IMRPhenomXPHM: xphm.md
   - IMRPhenomXPHM-SpinTaylor: xphm_st.md
   - The results: results.md
   - Reference:
@@ -49,6 +50,7 @@ nav:
       - gwsl.rungs: reference/rungs.md
       - gwsl.injections: reference/injections.md
       - gwsl.pp: reference/pp.md
+      - gwsl.xphm: reference/xphm.md
       - gwsl.xphm_st: reference/xphm_st.md
       - gwsl.run: reference/run.md
       - gwsl.cards: reference/cards.md

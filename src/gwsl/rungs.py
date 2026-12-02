@@ -9,8 +9,9 @@ that algorithm according to the device.
     rung2   the fiducial found from the data, and relative binning around it: a search gives the first fiducial, and
             the fiducial is refitted between stages of sampling
 
-The first rung is only run for IMRPhenomD: for a binary neutron star, the likelihood on every frequency of a 128 s
-segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung.
+The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
+a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
+for IMRPhenomXPHM-SpinTaylor, whose likelihood is dominated by the integration of the spins.
 """
 import time
 
@@ -25,6 +26,8 @@ from .sampler import nested_sampling
 from .search import matched_filter, template_bank
 from .waveforms import INTRINSIC
 
+# The settings of the sampler in the first rung that differ from those of ``gwsl.sampler.nested_sampling``
+RUNG1 = {"IMRPhenomXPHM": {"n_live": 1000, "n_delete": 100}}
 N_REFIT = 64           # the points of largest binned likelihood whose exact likelihood picks the next fiducial
 # The settings of the second rung for each waveform:
 #   n_stages   rounds of sampling; the fiducial is refitted after each but the last
@@ -53,7 +56,7 @@ DESCRIPTIONS = {
 
 def rung1(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, **settings):
     """The first rung: nested sampling with the exact likelihood."""
-    result = nested_sampling(log_likelihood, prior, seed=seed, log=log, **settings)
+    result = nested_sampling(log_likelihood, prior, seed=seed, log=log, **{**RUNG1.get(waveform, {}), **settings})
     return result, {"time_total": result.time_sampling}
 
 
