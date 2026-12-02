@@ -5,6 +5,7 @@
     gwsl publish results --repo-id <namespace>/<name>   add the runs to a dataset on Hugging Face, remaking their cards
     gwsl pp GW150914 --n 100 --out results              draw a set of injections, analyse them and score the P-P test
     gwsl catalogue --class BBH --out results            analyse every event of a class in one process (resumable)
+    gwsl reweight results                               reweight the runs of a catalogue to the exact likelihood (CPU)
 """
 import argparse
 import shlex
@@ -66,7 +67,18 @@ def main(argv=None):
                            "(default: that of the rung, see gwsl.rungs.PRECESSING)")
     catalogue.add_argument("--out", default="results", help="folder for the results (default ./results)")
     catalogue.add_argument("--revision", default=REVISION, help=f"revision of the dataset (default {REVISION})")
+    reweight = commands.add_parser("reweight", help="reweight the runs of a catalogue folder to the exact likelihood, "
+                                   "on the CPU, skipping those already done (see gwsl.reweight)")
+    reweight.add_argument("folder", help="the folder of the catalogue (with catalogue.json)")
+    reweight.add_argument("--events", nargs="+", help="only these events (full or short names)")
+    reweight.add_argument("--n-draws", type=int, default=5000, help="equal-weight draws of each posterior (default 5000)")
     args = parser.parse_args(argv)
+    if args.command == "reweight":
+        from .reweight import reweight_catalogue
+
+        out = reweight_catalogue(args.folder, args.events, args.n_draws, log=lambda m: print(m, flush=True))
+        print(f"{len(out)} events -> {Path(args.folder) / 'exact.json'}", flush=True)
+        return
     if args.command == "catalogue":
         from .catalogue import run_catalogue
 
