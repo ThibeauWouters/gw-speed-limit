@@ -17,6 +17,8 @@ that algorithm according to the device.
     rung6   the fifth rung with the loop of the sampler in single precision
     rung7   the sixth rung marginalised over the calibration uncertainty
     rung8   the seventh rung with its binned likelihood as a compiled kernel for the CPU or the GPU (``gwsl.kernels``)
+    rung9   the eighth rung with the search in single precision, the stages before the last (which only find the
+            fiducial) with fewer live points and moves, and the exact likelihood of the refits at fewer points
 
 The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
 a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
@@ -70,6 +72,11 @@ PRECESSING = {"IMRPhenomXPHM": {"n_stages": 2, "sampler": {"n_live": 1000, "n_de
 DE = {"IMRPhenomD": {"n_live": 2048, "n_delete": 512, "n_steps": 112, "d_hat_max": 2000.0},
       "IMRPhenomD_NRTidalv2": {"n_live": 2048, "n_delete": 1024, "n_steps": 112, "d_hat_max": 4000.0},
       "IMRPhenomXPHM": {"n_live": 4096, "n_delete": 1024, "n_steps": 224, "d_hat_max": 2000.0}}
+# From the ninth rung on, the stages before the last, which only find the fiducial of the next, run with fewer live
+# points and moves (pilot stages), and the next fiducial is the best of the N_REFIT_TOP points of largest binned
+# likelihood
+PILOT = {"n_live": 1024, "n_delete": 512, "n_steps": 28}
+N_REFIT_TOP = 8
 # IMRPhenomXPHM with the calibration marginal at each phase computes the density of a batch of points in chunks of
 # this many points, to fit in the memory of the GPU
 CALIBRATION_BATCH = 128
@@ -115,14 +122,17 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
 
 
 def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings, refit_last=False,
-             relbin=binned_likelihood, coordinates=False, de=False, single_loop=False, calibration=False):
+             relbin=binned_likelihood, coordinates=False, de=False, single_loop=False, calibration=False,
+             single_search=False, pilot=None):
     """The second rung of an aligned-spin waveform; with ``refit_last``, the fiducial is also refitted after the last
     stage, and the best point of that refit (all of its physical parameters) is returned too. ``relbin`` builds the
     binned likelihood (``gwsl.relbin.binned_likelihood`` or its single-precision form). With ``coordinates``, each stage
     samples in the coordinates of ``gwsl.coordinates``, with the linear-free time of its fiducial, and with ``de``,
     with the sampler of ``gwsl.de`` and the settings of ``DE``, whose loop is in single precision with
     ``single_loop``. With ``calibration``, both the binned likelihood and the exact likelihood of the refits are
-    marginalised over the calibration uncertainty of the detectors (``gwsl.calibration``)."""
+    marginalised over the calibration uncertainty of the detectors (``gwsl.calibration``). With ``single_search``, the
+    search is in single precision, and ``pilot`` (settings of the sampler) replaces the settings of every stage but the
+    last, whose samples only pick the next fiducial."""
     w = SETTINGS[waveform]
     n_stages, settings = w["n_stages"], {**(DE[waveform] if de else w["sampler"]), **settings}
     s = event.settings
@@ -132,7 +142,7 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     dets = {name: detector(name) for name in event.detectors}
     weights = network_weights(fd, event.detectors)
     bank = template_bank(prior.bounds.M_c, prior.bounds.q_min, **w["bank"])
-    search = matched_filter(fd, event.detectors, t_trigger, s["f_ref"], **w["filter"])
+    search = matched_filter(fd, event.detectors, t_trigger, s["f_ref"], single=single_search, **w["filter"])
     extra_relbin = {}
     if calibration:
         prior_calibration = event_calibration(event)
@@ -178,7 +188,8 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
             shift = linear_free_shift(**likelihood.linear_free, waveform=waveform, f_ref=s["f_ref"])
             stage_prior = SamplingCoordinates(prior, weights, gmst, shift)
         times_fiducial.append(time.perf_counter() - t0)
-        result = _sample(likelihood, stage_prior, seed + 1000 * stage, log, settings, de, single_loop)
+        stage_settings = {**settings, **pilot} if pilot is not None and stage < n_stages - 1 else settings
+        result = _sample(likelihood, stage_prior, seed + 1000 * stage, log, stage_settings, de, single_loop)
         time_compile += result.time_compile
         record = {"n_iterations": result.n_iterations, "log_evidence": result.log_evidence,
                   "time_sampling": result.time_sampling, "fiducial": dict(fiducial),
@@ -423,6 +434,21 @@ def rung8(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     return result, extra
 
 
+def rung9(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT_TOP, **settings):
+    """The ninth rung: the eighth rung with the work around the sampler cut down. The search is in single precision
+    (``gwsl.search.matched_filter`` with ``single``); the stages before the last, whose samples only pick the next
+    fiducial, run with the settings of ``PILOT``; and the next fiducial is the best of the ``N_REFIT_TOP`` points of
+    largest binned likelihood, rather than of ``N_REFIT``, by the exact likelihood."""
+    from . import kernels
+
+    if waveform not in kernels.WAVEFORMS:
+        raise NotImplementedError(f"the ninth rung is not built for {waveform} yet")
+    result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
+                                relbin=kernels.binned_likelihood, coordinates=True, de=True, single_loop=True,
+                                calibration=True, single_search=True, pilot=PILOT)
+    return result, extra
+
+
 RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4, "rung5": rung5, "rung6": rung6,
-         "rung7": rung7, "rung8": rung8}
+         "rung7": rung7, "rung8": rung8, "rung9": rung9}
 TOP = "rung7"

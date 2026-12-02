@@ -14,6 +14,7 @@ the arrival time t, is
 
 and all arrival times are computed at once with an inverse FFT.
 """
+import warnings
 from dataclasses import dataclass
 from functools import partial
 
@@ -61,7 +62,7 @@ def template_bank(M_c_range, q_min=0.0, step=BANK_STEP, q=BANK_Q, chi=BANK_CHI):
     return tuple(g.ravel() for g in grid)
 
 
-def matched_filter(fd, detectors, t_trigger, f_ref, window=WINDOW, f_max=None, batch=None):
+def matched_filter(fd, detectors, t_trigger, f_ref, window=WINDOW, f_max=None, batch=None, single=False):
     """Build the matched filter of the data of an event.
 
     Args:
@@ -73,6 +74,9 @@ def matched_filter(fd, detectors, t_trigger, f_ref, window=WINDOW, f_max=None, b
         f_max: the highest frequency used by the filter [Hz], by default that of the band.
         batch: the number of templates filtered at once, by default all of them; a long segment needs fewer at once
             to fit in memory.
+        single: if True, the filter is computed in single precision (the templates, the products with the data and
+            the inverse FFT), with the data weighted in double precision first; it is traced with JAX's 64-bit types
+            switched off, as the likelihood of ``gwsl.relbin.float32_binned_likelihood`` is.
 
     Returns:
         A function of arrays of chirp masses, mass ratios and spins (one template each), which returns for each
@@ -87,17 +91,37 @@ def matched_filter(fd, detectors, t_trigger, f_ref, window=WINDOW, f_max=None, b
     offset = (t - t_trigger + 0.5 / fd.df) % (1 / fd.df) - 0.5 / fd.df
     weight = np.stack([4 * fd.df / fd.psd[det][keep] for det in detectors])
     data = np.stack([fd.data[det][keep] for det in detectors]) * weight
-    args = (jnp.asarray(f), jnp.asarray(weight), jnp.asarray(data), jnp.asarray(np.abs(offset) <= window),
-            jnp.asarray(t), f_ref)
-    return lambda M_c, q, chi: _filter(*args, M_c, q, chi, n_fft=n_fft, batch=batch)
+    if not single:
+        args = (jnp.asarray(f), jnp.asarray(weight), jnp.asarray(data), jnp.asarray(np.abs(offset) <= window),
+                jnp.asarray(t), f_ref)
+        return lambda M_c, q, chi: _filter(*args, M_c, q, chi, n_fft=n_fft, batch=batch)
+
+    # rho^2 is unchanged by dividing the weights by c and the weighted data by sqrt(c), and by any scale of the
+    # template, which keeps them within the range of single precision
+    c = weight.max()
+    weight, data = weight / c, data / np.sqrt(c)
+
+    def single_filter(M_c, q, chi):
+        with jax.enable_x64(False), warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Explicitly requested dtype float64")
+            # the index of the arrival time rather than the time itself, which is looked up in double precision
+            args = (jnp.asarray(f, jnp.float32), jnp.asarray(weight, jnp.float32), jnp.asarray(data, jnp.complex64),
+                    jnp.asarray(np.abs(offset) <= window), jnp.arange(n_fft, dtype=jnp.int32), np.float32(f_ref))
+            template = (jnp.asarray(x, jnp.float32) for x in (M_c, q, chi))
+            rho2, index = _filter(*args, *template, n_fft=n_fft, batch=batch, normalise=True)
+        return rho2.astype(jnp.float64), jnp.asarray(t)[index]
+
+    return single_filter
 
 
-@partial(jax.jit, static_argnames=("n_fft", "batch"))
-def _filter(f, weight, data, inside, t, f_ref, M_c, q, chi, n_fft, batch):
+@partial(jax.jit, static_argnames=("n_fft", "batch", "normalise"))
+def _filter(f, weight, data, inside, t, f_ref, M_c, q, chi, n_fft, batch, normalise=False):
     def one(M_c, q, chi):
         h, _ = phenomd(f, M_c, q, chi, chi, 1.0, 0.0, f_ref)         # face-on: h_+ is the (2, 2) mode alone
+        if normalise:                                                 # to its largest amplitude
+            h = h / jnp.max(jnp.abs(h))
         norm = jnp.sum(weight * jnp.abs(h) ** 2, axis=1)
-        x = jnp.zeros((len(data), n_fft), complex).at[:, : len(f)].set(jnp.conj(h) * data)
+        x = jnp.zeros((len(data), n_fft), data.dtype).at[:, : len(f)].set(jnp.conj(h) * data)
         r = jnp.where(inside, jnp.abs(n_fft * jnp.fft.ifft(x, axis=1)) ** 2 / norm[:, None], -1.0)
         return jnp.max(r, axis=1), t[jnp.argmax(r, axis=1)]
 
