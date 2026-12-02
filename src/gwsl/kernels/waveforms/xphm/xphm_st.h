@@ -99,14 +99,16 @@ GWSL_HD int xphm_st_finish(double m1, double m2, const double* chi1, const doubl
 }
 
 // The source (the arguments of xphm_setup) with the settings of the data, in turn. Returns VALID, FULL (the slots are
-// too small) or FAILED (a step of the solve became too small; the source has no waveform).
+// too small) or FAILED (a step of the solve became too small; the source has no waveform). gate: LAL's integration of
+// the end of the inspiral only where it is needed (spintaylor_end_needed); false runs it for every source (the tests).
 GWSL_HD int xphm_st_setup(double m1, double m2, const double* chi1, const double* chi2, double distance,
                           double inclination, double phi_ref, double f_ref, const SpinTaylorSettings& s,
-                          const NodeSlots& slots, XPHMST* w) {
+                          const NodeSlots& slots, XPHMST* w, bool gate = true) {
     SideResult r[2];
     if (xphm_st_row(m1, m2, chi1, chi2, inclination, phi_ref, f_ref, s, w)) {
         for (int side = 0; side < 2; ++side) r[side] = solve_side(w->row, side, s.tol, slots);
-        if (r[0].status == VALID && r[1].status == VALID) spintaylor_end(w->row, slots, r);
+        if (r[0].status == VALID && r[1].status == VALID && (!gate || spintaylor_end_needed(w->row, slots, r)))
+            spintaylor_end(w->row, slots, r);
     }
     const int status = xphm_st_finish(m1, m2, chi1, chi2, distance, inclination, phi_ref, f_ref, r, slots, w);
     if (status == VALID && !w->msa) xphm_st_modes(m1, m2, chi1, chi2, distance, inclination, phi_ref, f_ref, w);

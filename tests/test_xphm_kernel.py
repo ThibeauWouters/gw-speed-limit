@@ -267,6 +267,43 @@ def test_the_end_of_the_inspiral_angles_is_that_of_lal(kernel):
         assert err < 1e-4
 
 
+def kernel_st_last(lib, p, gate, data=(F_MIN, DELTA_F, F_MAX)):
+    """LAL's last time sample of each source with the SpinTaylor angles (NaN without them), and whether the gate of
+    spintaylor_end asked for LAL's integration of the end of the inspiral."""
+    p = np.ascontiguousarray(p, float)
+    settings = np.array([*data, TOL])
+    last, gated = np.zeros(len(p)), np.zeros(len(p), np.int32)
+    lib.xphm_st_last_batch(ctypes.c_int(len(p)), p.ctypes.data_as(ctypes.c_void_p),
+                           settings.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(int(gate)),
+                           last.ctypes.data_as(ctypes.c_void_p), gated.ctypes.data_as(ctypes.c_void_p))
+    return last, gated.astype(bool)
+
+
+def test_the_gate_of_the_end_of_the_inspiral_misses_no_source(kernel):
+    """LAL's integration of the end of the inspiral runs only where its last sample can differ from the last before
+    the root of the energy test (spintaylor_end_needed). With the gate, LAL's last sample is the same as with that
+    integration for every source: 1000 sources of 10 to 500 solar masses at f_ref = 20 and 10 Hz, and the LAL points
+    of the end of the inspiral."""
+    rng = np.random.default_rng(7)
+    p = sources(1000, seed=7)
+    total, q = rng.uniform(10.0, 500.0, 1000), rng.uniform(0.1, 1.0, 1000)
+    p[:, 0], p[:, 1] = total / (1 + q), total * q / (1 + q)
+    p[500:, 11] = 10.0
+    cases = [(p[:500], (F_MIN, DELTA_F, F_MAX)), (p[500:], (10.0, 0.125, 448.0))]
+    lal = json.loads((Path(__file__).parent / "data" / "xphm_st_lal_ends.json").read_text())
+    cases.append((np.array([[w["m1"], w["m2"], *w["chi_1"], *w["chi_2"], 1.0, w["iota"], 0.0, lal["f_ref"]]
+                            for w in lal["points"]]), (lal["f_min"], lal["delta_f"], lal["f_top"])))
+    n, n_gated = 0, 0
+    for points, data in cases:
+        full, _ = kernel_st_last(kernel, points, False, data)
+        gated, asked = kernel_st_last(kernel, points, True, data)
+        st = np.isfinite(full)
+        assert np.array_equal(st, np.isfinite(gated))
+        assert np.array_equal(full[st], gated[st])
+        n, n_gated = n + st.sum(), n_gated + asked[st].sum()
+    print(f"\n  {n} sources with the SpinTaylor angles, {n_gated} gated ({n_gated / n:.0%})")
+
+
 def test_heavy_sources_take_the_msa_angles_where_lal_does(kernel):
     lal = json.loads((Path(__file__).parent / "data" / "xphm_st_lal_routes.json").read_text())
     p, lal_route = np.array(lal["sources"]), np.array(lal["route"])

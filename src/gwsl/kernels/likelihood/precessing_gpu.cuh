@@ -5,7 +5,9 @@
 //   precessing_front   a thread a row: the chart, the prior, the linear-free shift and the point, the detectors'
 //                      response, and the set-up of the waveform (with the SpinTaylor angles: the row of the solve)
 //   precessing_solve   a thread a (row, side): the solve of one side of the SpinTaylor equations
-//   precessing_end     a thread a row: LAL's last time sample, from LAL's integration of the end of the inspiral
+//   precessing_end     a thread a row: whether LAL's last time sample can differ from the last before the root of
+//                      its energy test (spintaylor_end_needed), to a list
+//   precessing_end_list a thread a listed row: LAL's last time sample, from LAL's integration of the end of the inspiral
 //   precessing_modes   a thread a row, on a side stream beside the solve and the finish: the modes and the observer
 //   precessing_finish  a thread a row: the status of the solve, the end of the inspiral angles, the MRD continuation
 //                      and the table of gamma, or LAL's fallback to the MSA angles
@@ -66,6 +68,8 @@ struct PrecessingRows {
     int* msa_list;                    // (2, max_rows): the rows with LAL's fallback to the MSA angles, of the MSA route
                                       // (0) and of LAL's rule on the solve (1), for precessing_msa_nodes
     int* msa_count;                   // (2,): their numbers
+    int* end_list;                    // (max_rows,): the rows that take LAL's integration of the end of the inspiral
+    int* end_count;                   // their number
     int max_rows;
     unsigned long long* tally;        // (2,): over the calls: the rows that filled their slots, and those left without a place
 };
@@ -101,7 +105,7 @@ inline size_t precessing_rows_bytes(const PrecessingTables& t, int max_rows) {
          + up(sizeof(float) * (size_t)t.n_phase * max_rows) + up(sizeof(unsigned short) * (size_t)t.n_phase * max_rows)
          + up(sizeof(int) * max_rows) + up(sizeof(int) * (max_rows + 1))
          + up(sizeof(float) * (size_t)2 * MAX_DETECTORS * t.n_phase * max_rows)
-         + up(sizeof(double) * precessing_pool_nodes(t) * PRECESSING_POOL) + up(sizeof(int) * 2 * max_rows) + 32;
+         + up(sizeof(double) * precessing_pool_nodes(t) * PRECESSING_POOL) + up(sizeof(int) * 3 * max_rows) + 32;
 }
 
 inline PrecessingRows precessing_rows(const PrecessingTables& t, int max_rows, void* base) {
@@ -156,10 +160,12 @@ inline PrecessingRows precessing_rows(const PrecessingTables& t, int max_rows, v
     r.pool = reinterpret_cast<double*>(p);
     p += up(sizeof(double) * precessing_pool_nodes(t) * PRECESSING_POOL);
     r.msa_list = reinterpret_cast<int*>(p);
-    p += up(sizeof(int) * 2 * max_rows);
+    r.end_list = r.msa_list + 2 * max_rows;
+    p += up(sizeof(int) * 3 * max_rows);
     r.tally = reinterpret_cast<unsigned long long*>(p);
     r.pool_next = reinterpret_cast<int*>(p + 16);
     r.msa_count = reinterpret_cast<int*>(p + 20);
+    r.end_count = reinterpret_cast<int*>(p + 28);
     return r;
 }
 
@@ -254,14 +260,25 @@ __global__ void __launch_bounds__(SOLVE_LANES) precessing_solve(PrecessingTables
                                                     lane_memory + threadIdx.x, SOLVE_LANES);
 }
 
-// LAL's last time sample of each row whose two sides have a solution, a thread a row (spintaylor_end, in double
-// precision)
+// The rows whose two sides have a solution and whose last time sample of LAL can differ from the last before the root
+// of the energy test, a thread a row, to the list end_list
 __global__ void precessing_end(PrecessingTables t, PrecessingRows r, const int* count) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= *count || r.valid[j] != ROW_SOLVE) return;
-    xphm::SideResult* sides = r.sides + 2 * j;
-    if (sides[0].status == xphm::VALID && sides[1].status == xphm::VALID)
-        xphm::spintaylor_end(r.waveform[j].row, row_slots(t, r, j), sides);
+    const xphm::SideResult* sides = r.sides + 2 * j;
+    if (sides[0].status == xphm::VALID && sides[1].status == xphm::VALID
+        && xphm::spintaylor_end_needed(r.waveform[j].row, row_slots(t, r, j), sides))
+        r.end_list[atomicAdd(r.end_count, 1)] = j;
+}
+
+// LAL's last time sample of each listed row (spintaylor_end, in double precision), a thread a row: a few rows of the
+// batch, so that their long integrations fill whole warps rather than hold up the warps of the other rows
+__global__ void precessing_end_list(PrecessingTables t, PrecessingRows r) {
+    const int n = *r.end_count;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const int j = r.end_list[i];
+        xphm::spintaylor_end(r.waveform[j].row, row_slots(t, r, j), r.sides + 2 * j);
+    }
 }
 
 // The linear-free shift, t_c with it and the response of each row to solve, a thread a row
@@ -853,7 +870,7 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
     else precessing_front<false><<<blocks, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
     const int msa_blocks = item_blocks / ITEM_GRID * 4;     // 4 blocks a multiprocessor for the listed MSA rows
     if (t.waveform == XPHM_SPINTAYLOR) {
-        cudaMemsetAsync(r.msa_count, 0, 2 * sizeof(int), stream);
+        cudaMemsetAsync(r.msa_count, 0, 3 * sizeof(int), stream);         // and end_count after them
         cudaEventRecord(ps.fork, stream);         // the shift, the modes and their values at the edges beside the solve
         cudaStreamWaitEvent(ps.side, ps.fork, 0);
         precessing_shift_rows<<<blocks, 64, 0, ps.side>>>(c, t, r, count);
@@ -865,6 +882,7 @@ inline void precessing_batch_density(cudaStream_t stream, const PrecessingStream
         const int half = (max_rows + SOLVE_LANES - 1) / SOLVE_LANES;
         precessing_solve<<<2 * half, SOLVE_LANES, SOLVE_SHARED, stream>>>(t, r, count, half);
         precessing_end<<<(max_rows + 31) / 32, 32, 0, stream>>>(t, r, count);
+        precessing_end_list<<<(max_rows + 31) / 32, 32, 0, stream>>>(t, r);
         precessing_finish<<<max_rows, TABLE_THREADS, 0, stream>>>(t, r, count, index, out);
         // the side stream ends before the rows that set up their modes again (the finish takes nothing of it, so the
         // join comes after the finish)

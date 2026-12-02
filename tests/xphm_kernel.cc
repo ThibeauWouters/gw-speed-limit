@@ -80,4 +80,42 @@ void xphm_st_pieces_batch(int n, const double* params, int n_f, const double* f,
     }
 }
 
+// LAL's last time sample of each source with the SpinTaylor angles, with LAL's integration of the end of the inspiral
+// only where spintaylor_end_needed asks for it (gate) or for every source. params: (n, 12) as above; settings as above.
+// last: (n,) the index of LAL's last sample (NaN without the SpinTaylor angles); gated: (n,) whether the gate asked.
+void xphm_st_last_batch(int n, const double* params, const double* settings, int gate, double* last, int* gated) {
+    const SpinTaylorSettings s = {settings[0], settings[1], settings[2], settings[3]};
+    int capacity = 256;
+    std::vector<double> memory;
+    for (int i = 0; i < n; ++i) {
+        const double* p = params + 12 * i;
+        XPHMST w;
+        int status;
+        for (;;) {
+            memory.assign((size_t)2 * capacity * (1 + NODE + NODE_T), 0.0);
+            double* m = memory.data();
+            const NodeSlots slots = {{m, m + capacity},
+                                     {m + 2 * capacity, m + (2 + NODE) * capacity},
+                                     {m + (2 + 2 * NODE) * capacity, m + (2 + 2 * NODE + NODE_T) * capacity},
+                                     capacity};
+            status = xphm_st_setup(p[0], p[1], p + 2, p + 5, p[8], p[9], p[10], p[11], s, slots, &w, gate != 0);
+            if (status != FULL) break;
+            capacity *= 2;
+        }
+        const bool st = status == VALID && !w.msa;
+        last[i] = st ? w.head.last : NAN;
+        gated[i] = 0;
+        if (st) {       // the gate again, on a fresh solve of the source
+            memory.assign((size_t)2 * capacity * (1 + NODE + NODE_T), 0.0);
+            double* m = memory.data();
+            const NodeSlots slots = {{m, m + capacity},
+                                     {m + 2 * capacity, m + (2 + NODE) * capacity},
+                                     {m + (2 + 2 * NODE) * capacity, m + (2 + 2 * NODE + NODE_T) * capacity},
+                                     capacity};
+            SideResult r[2];
+            for (int side = 0; side < 2; ++side) r[side] = solve_side(w.row, side, s.tol, slots);
+            gated[i] = spintaylor_end_needed(w.row, slots, r);
+        }
+    }
+}
 }
