@@ -101,3 +101,19 @@ call, the gain in speed is expected to be small.
 ```bash
 gwsl run GW150914 --rung 3 --waveform IMRPhenomXPHM --seeds 1 2 3
 ```
+
+## The fourth rung
+
+The fourth rung samples in the coordinates of [Rung 4](rung4.md), adapted to the precessing prior
+(`gwsl.coordinates.SamplingCoordinates`): $\ln q$; the spin magnitudes and azimuths $\phi_{12}$ and $\phi_{JL}$ as in
+the prior; the tilts and $\theta_{JN}$ as their cosines, in which their isotropic priors are uniform; $\hat{d}$, with
+$\theta_{JN}$ in the place of the inclination in the response of the network; and the linear-free time. The phase of
+the precessing waveform would cost as much again as the likelihood, so the linear-free time is that of the (2, 2) mode
+of IMRPhenomD at the components of the spins along the orbital angular momentum, $a_i \cos \theta_i$, fitted over the
+bins of IMRPhenomXPHM with the signal-to-noise ratio squared of that mode for the fiducial as weights. Any function of
+the intrinsic parameters gives a map with a Jacobian of one, and this one carries the part of the phase that is linear
+in frequency. The first fiducial comes from the fourth rung of IMRPhenomD.
+
+```bash
+gwsl run GW150914 --rung 4 --waveform IMRPhenomXPHM --seeds 1 2 3
+```

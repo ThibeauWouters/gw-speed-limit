@@ -5,7 +5,7 @@ from test_prior import TRIGGER, prior
 
 from gwsl.coordinates import SamplingCoordinates, linear_free_shift, network_response
 from gwsl.detectors import sidereal_time
-from gwsl.prior import PUBLISHED, TidalPrior
+from gwsl.prior import PUBLISHED, PrecessingPrior, TidalPrior
 from gwsl.waveforms import AMPLITUDE_PHASE
 
 WEIGHTS = {"H1": 0.6, "L1": 0.4}
@@ -26,7 +26,9 @@ def cases():
     tidal = TidalPrior(p["bounds"], p["lambda_max"], p["ra"], p["dec"])
     s_tidal = shift("IMRPhenomD_NRTidalv2", {"M_c": 1.1975, "q": 0.9, "chi_1": 0.0, "chi_2": 0.0, "lambda_1": 300.0,
                                              "lambda_2": 300.0})
-    return [SamplingCoordinates(aligned, WEIGHTS, GMST, s), SamplingCoordinates(tidal, WEIGHTS, GMST, s_tidal)]
+    precessing = PrecessingPrior(aligned.bounds, ["H1", "L1"], GMST)
+    return [SamplingCoordinates(aligned, WEIGHTS, GMST, s), SamplingCoordinates(tidal, WEIGHTS, GMST, s_tidal),
+            SamplingCoordinates(precessing, WEIGHTS, GMST, s)]
 
 
 def test_the_sampling_coordinates_map_back_to_those_of_the_prior():

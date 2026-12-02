@@ -12,7 +12,7 @@ that algorithm according to the device.
     rung3   the second rung with the binned likelihood in single precision (for IMRPhenomXPHM, everything after the
             waveform)
     rung4   the third rung, sampled in coordinates in which the posterior is close to uncorrelated (ln q, the effective
-            spin, the distance scaled by the response, and the linear-free time); IMRPhenomD and IMRPhenomD_NRTidalv2
+            spin, the distance scaled by the response, and the linear-free time)
 
 The first rung is run for IMRPhenomD and IMRPhenomXPHM. For a binary neutron star, the likelihood on every frequency of
 a 128 s segment is too slow to sample, and the ladder of IMRPhenomD_NRTidalv2 starts at the second rung. Nor is it run
@@ -194,7 +194,7 @@ def from_aligned(p):
 
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
-                     single=False, **settings):
+                     single=False, coordinates=False, **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
     along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
@@ -205,7 +205,8 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     The aligned-spin analysis, the fiducial of each stage and the stages are timed separately, excluding compilation,
     and their sum is the total time of the analysis. The stages of each waveform use the seeds
     ``seed + 1000 * stage``. With ``single``, both binned likelihoods are computed in single precision, as in the
-    third rung.
+    third rung, and with ``coordinates``, both waveforms are sampled in the coordinates of ``gwsl.coordinates``, as in
+    the fourth rung.
     """
     from .relbin import precessing_binned_likelihood
     from .run import setup
@@ -215,7 +216,8 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     _, aligned, aligned_likelihood, aligned_prior = setup(event, waveform=w["aligned"]["waveform"])
     aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log, n_refit,
                                                    w["aligned"]["sampler"], refit_last=True,
-                                                   relbin=float32_binned_likelihood if single else binned_likelihood)
+                                                   relbin=float32_binned_likelihood if single else binned_likelihood,
+                                                   coordinates=coordinates)
     time_compile = aligned_result.time_compile
     fd = frequency_domain(event)
     exact = jax.jit(jax.vmap(log_likelihood))
@@ -234,12 +236,17 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
             f"a_2 {fiducial['a_2']:.3f}; {aligned_extra['time_total']:.1f} s")
 
     settings = {**w["sampler"], **settings}
+    weights, gmst = network_weights(fd, event.detectors), sidereal_time(s["trigger_time"])
     stages, times_fiducial = [], []
     for stage in range(w["n_stages"]):
         t0 = time.perf_counter()
         likelihood = binned(fiducial)
+        stage_prior = prior
+        if coordinates:
+            shift = linear_free_shift(**likelihood.linear_free, waveform="IMRPhenomD", f_ref=s["f_ref"])
+            stage_prior = SamplingCoordinates(prior, weights, gmst, shift)
         times_fiducial.append(time.perf_counter() - t0)
-        result = nested_sampling(likelihood, prior, seed=seed + 1000 * stage, log=log, **settings)
+        result = nested_sampling(likelihood, stage_prior, seed=seed + 1000 * stage, log=log, **settings)
         time_compile += result.time_compile
         record = {"n_iterations": result.n_iterations, "log_evidence": result.log_evidence,
                   "time_sampling": result.time_sampling, "fiducial": dict(fiducial)}
@@ -288,7 +295,12 @@ def rung3(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
 def rung4(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT, **settings):
     """The fourth rung: the third rung, sampled in the coordinates of ``gwsl.coordinates`` (ln q, the effective spin
     and the position along the line of constant effective spin, the distance scaled by the response of the network,
-    and the linear-free time, whose shift is fitted to the fiducial of each stage). The prior is unchanged."""
+    and the linear-free time, whose shift is fitted to the fiducial of each stage). The prior is unchanged. For
+    IMRPhenomXPHM, the tilts and theta_JN are sampled as their cosines, and the linear-free time is that of IMRPhenomD
+    at the aligned components of the spins (see ``gwsl.coordinates.SamplingCoordinates``)."""
+    if waveform in PRECESSING:
+        return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, single=True,
+                                coordinates=True, **settings)
     if waveform not in SETTINGS:
         raise NotImplementedError(f"the fourth rung is not built for {waveform} yet")
     result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
