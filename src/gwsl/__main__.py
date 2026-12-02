@@ -30,7 +30,8 @@ def main(argv=None):
                      help="the waveform model (default: that of the class of the event)")
     run.add_argument("--n-live", type=int, help="live points (default: that of the rung and waveform)")
     run.add_argument("--n-delete", type=int, help="points replaced per iteration (default: that of the rung and waveform)")
-    run.add_argument("--n-inner-per-dim", type=int, help="slice steps per new point and dimension (default 10)")
+    run.add_argument("--n-inner-per-dim", type=int, help="slice steps per new point and dimension (rungs 1 to 4)")
+    run.add_argument("--n-steps", type=int, help="differential-evolution moves per new point (from rung 5 on)")
     cards = commands.add_parser("cards", help="write the cards of a folder of results")
     cards.add_argument("root", nargs="?", default="results", help="the folder of results (default ./results)")
     cards.add_argument("--repo-id", help="the Hugging Face dataset the folder is published to, for the cards")
@@ -60,7 +61,8 @@ def main(argv=None):
         return
     for event in args.events:
         for seed in args.seeds:
-            sampler = {k: getattr(args, k) for k in ("n_live", "n_delete", "n_inner_per_dim") if getattr(args, k)}
+            sampler = {k: getattr(args, k) for k in ("n_live", "n_delete", "n_inner_per_dim", "n_steps")
+                       if getattr(args, k)}
             result, info = analyse(event, seed, f"rung{args.rung}", args.revision, log=lambda m: print(m, flush=True),
                                    waveform=args.waveform, **sampler)
             info["command"] = shlex.join(["gwsl", *(sys.argv[1:] if argv is None else argv)])

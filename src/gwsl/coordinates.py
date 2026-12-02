@@ -203,6 +203,29 @@ class SamplingCoordinates:
             inside &= (c["cumchidiff"] > 0) & (c["cumchidiff"] < 1)
         return jnp.where(inside, self.prior.log_prior(b) + log_jacobian, -jnp.inf)
 
+    def box(self, d_hat_max):
+        """The range of each sampling coordinate, for a sampler on a unit cube (``gwsl.de``): that of the prior for
+        the coordinates it shares with the prior, the full range of the others, d_hat up to ``d_hat_max``, and tau over
+        the range of the time of the prior widened by the largest shift."""
+        out = {}
+        for k in self.sampled:
+            if k == "lnq":
+                out[k] = (float(np.log(self.prior.bounds.q_min)), 0.0)
+            elif k == "chi_eff":
+                out[k] = (-self.a_max, self.a_max)
+            elif k == "cumchidiff":
+                out[k] = (0.0, 1.0)
+            elif k.startswith("cos_"):
+                out[k] = (-1.0, 1.0)
+            elif k == "d_hat":
+                out[k] = (0.0, d_hat_max)
+            elif k == "tau":
+                lo, hi = self.prior.box[self.time]
+                out[k] = (lo - SHIFT_MAX, hi + SHIFT_MAX)
+            else:
+                out[k] = tuple(float(x) for x in self.prior.box[k])
+        return out
+
     def sample(self, rng, n):
         """Draw n points from the prior, in the sampling coordinates."""
         b = self.prior.sample(rng, n)

@@ -36,6 +36,7 @@ nav:
   - "Rung 2: the fiducial from the data": rung2.md
   - "Rung 3: single precision": rung3.md
   - "Rung 4: sampling coordinates": rung4.md
+  - "Rung 5: differential evolution": rung5.md
   - Injections and the P-P test: injections.md
   - IMRPhenomXPHM: xphm.md
   - IMRPhenomXPHM-SpinTaylor: xphm_st.md
@@ -48,6 +49,7 @@ nav:
       - gwsl.prior: reference/prior.md
       - gwsl.coordinates: reference/coordinates.md
       - gwsl.sampler: reference/sampler.md
+      - gwsl.de: reference/de.md
       - gwsl.search: reference/search.md
       - gwsl.relbin: reference/relbin.md
       - gwsl.rungs: reference/rungs.md
