@@ -106,7 +106,7 @@ class Prior:
         e_z = baseline / np.linalg.norm(baseline)
         e_x = np.cross([0.0, 0.0, 1.0], e_z)
         e_x /= np.linalg.norm(e_x)
-        self.basis = jnp.asarray(np.stack([e_x, np.cross(e_z, e_x), e_z], axis=1))
+        self.basis = np.stack([e_x, np.cross(e_z, e_x), e_z], axis=1)
         delay = np.linalg.norm(self.first.vertex) / 299792458.0
         self.box = {"M_c": bounds.M_c, "q": (bounds.q_min, 1.0), "chi_1": (-bounds.a_max, bounds.a_max),
                     "chi_2": (-bounds.a_max, bounds.a_max), "d_L": bounds.d_L, "iota": (0.0, np.pi),
@@ -129,8 +129,8 @@ class Prior:
     def sky(self, zenith, azimuth):
         """The right ascension and declination of the direction (zenith, azimuth) about the line between the first two
         detectors."""
-        n = self.basis @ jnp.stack([jnp.sin(zenith) * jnp.cos(azimuth), jnp.sin(zenith) * jnp.sin(azimuth),
-                                    jnp.cos(zenith)])
+        basis = jnp.asarray(self.basis, jnp.result_type(zenith, azimuth))
+        n = basis @ jnp.stack([jnp.sin(zenith) * jnp.cos(azimuth), jnp.sin(zenith) * jnp.sin(azimuth), jnp.cos(zenith)])
         return jnp.mod(jnp.arctan2(n[1], n[0]) + self.gmst, 2 * jnp.pi), jnp.arcsin(jnp.clip(n[2], -1.0, 1.0))
 
     def to_physical(self, c):

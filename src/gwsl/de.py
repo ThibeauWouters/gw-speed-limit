@@ -83,7 +83,7 @@ def _sampler(log_density, ndim, n_live, n_batch, n_steps, dtype, cr=0.9, jitter=
 
 
 def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_steps=112, seed=1, dlogz=0.1,
-                       max_iter=1000, dtype=jnp.float64, log=print):
+                       max_iter=1000, dtype=jnp.float64, double_density=False, log=print):
     """Run nested sampling with differential-evolution moves for one event.
 
     Args:
@@ -97,7 +97,11 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
         seed: the random seed.
         dlogz: the run stops once the evidence still in the live points would change ln Z by less than this.
         max_iter: the largest number of iterations.
-        dtype: the precision of the sampler.
+        dtype: the precision of the sampler. In single precision, the run is traced with JAX's 64-bit types switched
+            off, as otherwise its integers (indices and random draws) would be 64-bit, and any double-precision constant
+            in the functions it calls would promote the loop back to double precision.
+        double_density: if True, the density is computed in double precision within a single-precision run (its body
+            is traced with 64-bit types switched back on), for a likelihood whose waveform needs double precision.
         log: a function to report progress, or None.
 
     Returns:
@@ -114,34 +118,44 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
         x = jnp.asarray(lo, u.dtype) + jnp.asarray(width, u.dtype) * u
         return dict(zip(keys, x, strict=True))
 
-    def log_density(u):
+    def body(u):
         c = to_coordinates(u)
         lp, ll = prior.log_prior(c), log_likelihood(prior.to_physical(c))
-        return jnp.where(jnp.isfinite(lp) & jnp.isfinite(ll), ll + lp + log_volume, -jnp.inf).astype(u.dtype)
+        return jnp.where(jnp.isfinite(lp) & jnp.isfinite(ll), ll + lp + log_volume, -jnp.inf)
 
-    run, density = _sampler(log_density, d, n_live, n_delete, n_steps, dtype, dlogz=dlogz, max_iter=max_iter)
-    key_init, key_run = random.split(random.key(seed))
-    t0 = time.perf_counter()
-    u = jnp.zeros((4 * n_live, d), dtype)
-    density = density.lower(u).compile()
-    run = run.lower(key_run, u[:n_live], jnp.zeros(n_live, dtype), 0.0).compile()
-    time_compile = time.perf_counter() - t0
+    def log_density(u):
+        if double_density and dtype == jnp.float32:
+            with jax.enable_x64(True):
+                return body(u.astype(jnp.float64)).astype(jnp.float32)
+        return body(u).astype(u.dtype)
+
+    single = dtype == jnp.float32
+    with jax.enable_x64(not single):
+        run, density = _sampler(log_density, d, n_live, n_delete, n_steps, dtype, dlogz=dlogz, max_iter=max_iter)
+        key_init, key_run = random.split(random.key(seed))
+        t0 = time.perf_counter()
+        u = jnp.zeros((4 * n_live, d), dtype)
+        density = density.lower(u).compile()
+        run = run.lower(key_run, u[:n_live], jnp.zeros(n_live, dtype), jnp.zeros((), dtype)).compile()
+        time_compile = time.perf_counter() - t0
 
     t0 = time.perf_counter()
-    us, ls, n_drawn, key = [], [], 0, key_init
-    while sum(len(x) for x in us) < n_live:
-        key, k = random.split(key)
-        u = random.uniform(k, (4 * n_live, d), dtype)
-        logl = np.asarray(density(u))
-        ok = np.isfinite(logl)
-        n_drawn += len(ok)
-        us.append(np.asarray(u)[ok])
-        ls.append(logl[ok])
-    n_ok = sum(len(x) for x in us)
-    fraction = n_ok / n_drawn
-    log_x0, log_x0_error = float(np.log(fraction)), float(np.sqrt((1 - fraction) / n_ok))
-    state = jax.block_until_ready(run(key_run, jnp.asarray(np.concatenate(us)[:n_live], dtype),
-                                      jnp.asarray(np.concatenate(ls)[:n_live], dtype), log_x0))
+    with jax.enable_x64(not single):
+        us, ls, n_drawn, key = [], [], 0, key_init
+        while sum(len(x) for x in us) < n_live:
+            key, k = random.split(key)
+            u = random.uniform(k, (4 * n_live, d), dtype)
+            logl = np.asarray(density(u))
+            ok = np.isfinite(logl)
+            n_drawn += len(ok)
+            us.append(np.asarray(u)[ok])
+            ls.append(logl[ok])
+        n_ok = sum(len(x) for x in us)
+        fraction = n_ok / n_drawn
+        log_x0, log_x0_error = float(np.log(fraction)), float(np.sqrt((1 - fraction) / n_ok))
+        state = jax.block_until_ready(run(key_run, jnp.asarray(np.concatenate(us)[:n_live], dtype),
+                                          jnp.asarray(np.concatenate(ls)[:n_live], dtype),
+                                          jnp.asarray(log_x0, dtype)))
     time_sampling = time.perf_counter() - t0
 
     _, _, _, it, u, logl, dead_u, dead_l = state
@@ -162,12 +176,12 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
     if log is not None:
         log(f"{it} iterations, ln Z {log_z:.2f}, {time_sampling:.1f} s")
 
-    coordinates = jax.vmap(to_coordinates)(jnp.asarray(U))
+    coordinates = jax.vmap(to_coordinates)(jnp.asarray(U, jnp.float64))
     physical = jax.jit(jax.vmap(prior.to_physical))(coordinates)
     log_prior = np.asarray(jax.jit(jax.vmap(prior.log_prior))(coordinates))
     samples = {k: np.asarray(v) for k, v in coordinates.items()}
     samples.update({k: np.asarray(v) for k, v in physical.items() if k not in samples})
     settings = {"sampler": "differential evolution", "n_live": n_live, "n_delete": n_delete, "n_steps": n_steps,
-                "seed": seed, "dlogz": dlogz, "log_x0": log_x0}
+                "seed": seed, "dlogz": dlogz, "log_x0": log_x0, "precision": "single" if single else "double"}
     return Result(samples, weights / weights.sum(), log_z, float(np.hypot(sims.std(), log_x0_error)), it,
                   time_sampling, time_compile, settings, L - log_prior - log_volume, log_prior)
