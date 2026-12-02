@@ -41,6 +41,8 @@ nav:
   - "Rung 7: the calibration uncertainty": rung7.md
   - "Rung 8: compiled kernels": rung8.md
   - "Rung 9: the work around the sampler": rung9.md
+  - "Rung 10: fewer, larger moves": rung10.md
+  - "Rung 11: adaptive blocks": rung11.md
   - Injections and the P-P test: injections.md
   - IMRPhenomXPHM: xphm.md
   - IMRPhenomXPHM-SpinTaylor: xphm_st.md
@@ -54,6 +56,7 @@ nav:
       - gwsl.coordinates: reference/coordinates.md
       - gwsl.sampler: reference/sampler.md
       - gwsl.de: reference/de.md
+      - gwsl.latent: reference/latent.md
       - gwsl.search: reference/search.md
       - gwsl.relbin: reference/relbin.md
       - gwsl.calibration: reference/calibration.md
