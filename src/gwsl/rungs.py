@@ -144,18 +144,19 @@ def rung2(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
 def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings, refit_last=False,
              relbin=binned_likelihood, coordinates=False, de=False, single_loop=False, calibration=False,
              single_search=False, pilot=None, latent=False, compiled_refit=False, mc_prior="lvk"):
-    """The second rung of an aligned-spin waveform (with ``mc_prior="search"``, the chirp-mass prior of
-    ``search_mc_range``); with ``refit_last``, the fiducial is also refitted after the last
-    stage, and the best point of that refit (all of its physical parameters) is returned too. ``relbin`` builds the
-    binned likelihood (``gwsl.relbin.binned_likelihood`` or its single-precision form). With ``coordinates``, each stage
-    samples in the coordinates of ``gwsl.coordinates``, with the linear-free time of its fiducial, and with ``de``,
-    with the sampler of ``gwsl.de`` and the settings of ``DE``, whose loop is in single precision with
-    ``single_loop``. With ``calibration``, both the binned likelihood and the exact likelihood of the refits are
-    marginalised over the calibration uncertainty of the detectors (``gwsl.calibration``). With ``single_search``, the
-    search is in single precision, and ``pilot`` (settings of the sampler) replaces the settings of every stage but the
-    last, whose samples only pick the next fiducial. With ``latent`` (and ``de``), the stages use the sampler of
-    ``gwsl.latent`` with the settings of ``LATENT``. With ``compiled_refit`` (and ``calibration``), the exact
-    likelihood of the refits is the compiled kernel on the CPU (``gwsl.kernels.exact_likelihood``) where it is built."""
+    """The second rung of an aligned-spin waveform (with ``mc_prior="search"``, the coincident search of
+    ``gwsl.search.matched_filter`` over the bank of ``SEARCH_MC`` and the chirp-mass prior of ``search_mc_range``); with
+    ``refit_last``, the fiducial is also refitted after the last stage, and the best point of that refit (all of its
+    physical parameters) is returned too. ``relbin`` builds the binned likelihood (``gwsl.relbin.binned_likelihood`` or
+    its single-precision form). With ``coordinates``, each stage samples in the coordinates of ``gwsl.coordinates``,
+    with the linear-free time of its fiducial, and with ``de``, with the sampler of ``gwsl.de`` and the settings of
+    ``DE``, whose loop is in single precision with ``single_loop``. With ``calibration``, both the binned likelihood and
+    the exact likelihood of the refits are marginalised over the calibration uncertainty of the detectors
+    (``gwsl.calibration``). With ``single_search``, the search is in single precision, and ``pilot`` (settings of the
+    sampler) replaces the settings of every stage but the last, whose samples only pick the next fiducial. With
+    ``latent`` (and ``de``), the stages use the sampler of ``gwsl.latent`` with the settings of ``LATENT``. With
+    ``compiled_refit`` (and ``calibration``), the exact likelihood of the refits is the compiled kernel on the CPU
+    (``gwsl.kernels.exact_likelihood``) where it is built."""
     w = SETTINGS[waveform]
     defaults = LATENT[waveform] if latent else (DE[waveform] if de else w["sampler"])
     n_stages, settings = w["n_stages"], {**defaults, **settings}
@@ -166,7 +167,8 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     dets = {name: detector(name) for name in event.detectors}
     weights = network_weights(fd, event.detectors)
     bank = template_bank(SEARCH_MC if mc_prior == "search" else prior.bounds.M_c, prior.bounds.q_min, **w["bank"])
-    search = matched_filter(fd, event.detectors, t_trigger, s["f_ref"], single=single_search, **w["filter"])
+    search = matched_filter(fd, event.detectors, t_trigger, s["f_ref"], single=single_search,
+                            coincident=mc_prior == "search", **w["filter"])
     extra_relbin = {}
     if calibration:
         prior_calibration = event_calibration(event)
@@ -208,7 +210,10 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     trigger = {**fiducial, "snr": float(np.sqrt(rho2[j].sum())), "n_templates": len(bank[0]),
                "t_detectors": {det: t - t_trigger for det, t in t_detectors.items()}}
     if mc_prior == "search":                # the chirp-mass prior from the search, in place of the LVK range
-        trigger["candidates_M_c"], trigger["prior_M_c"] = search_mc_range(bank[0], rho2.sum(axis=1)[:len(bank[0])])
+        snr2 = rho2.sum(axis=1)[:len(bank[0])]
+        trigger["candidates_M_c"], trigger["prior_M_c"] = search_mc_range(bank[0], snr2)
+        trigger["coincident"] = True
+        trigger["n_candidates"] = int(np.sum(np.sqrt(snr2) >= np.sqrt(snr2.max()) - CANDIDATE_SNR))
         prior = type(prior)(replace(prior.bounds, M_c=trigger["prior_M_c"]), prior.detectors, prior.gmst)
     if log is not None:
         log(f"search: {len(bank[0])} templates in {time_search:.2f} s, M_c {fiducial['M_c']:.4f}, q {fiducial['q']}, "
@@ -273,9 +278,10 @@ CANDIDATE_SNR = 2.0        # the templates within this of the loudest network SN
 
 def search_mc_range(M_c, rho2):
     """The chirp-mass prior from the search: uniform in M_c over [M_lo e^-d_lo, M_hi e^d_hi], with M_lo and M_hi the
-    smallest and largest chirp masses of the candidates (the templates whose network SNR is within ``CANDIDATE_SNR`` of
-    the loudest), d_lo = min(0.1 + 0.015 M_lo, 1) and d_hi = min(0.2 + 0.03 M_hi, 1.5). It serves events whose LVK
-    range is wider than needed or not known, and is wider than the LVK range for most events.
+    smallest and largest chirp masses of the candidates (the templates whose network SNR, that of the coincident
+    search, is within ``CANDIDATE_SNR`` of the loudest), d_lo = min(0.1 + 0.015 M_lo, 1) and
+    d_hi = min(0.2 + 0.03 M_hi, 1.5). It serves events whose LVK range is wider than needed or not known, and is wider
+    than the LVK range for most events.
 
     Returns:
         (M_lo, M_hi) and the range of the prior.
