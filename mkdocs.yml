@@ -51,6 +51,7 @@ nav:
   - The catalogue: catalogue.md
   - The results: results.md
   - Timings and estimates: timing.md
+  - Running on other hardware: collaborators.md
   - Reference:
       - gwsl.data: reference/data.md
       - gwsl.detectors: reference/detectors.md

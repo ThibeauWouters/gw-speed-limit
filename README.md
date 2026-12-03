@@ -27,6 +27,9 @@ options:
 kernels when their source changes: install again, or build them into a folder with `scripts/build_kernels.sh <folder>`
 and set `GWSL_KERNEL_DIR=<folder>`.
 
+To run the ladder and the catalogue on other hardware and add the results to our datasets, see
+[Running on other hardware](docs/collaborators.md).
+
 ## Acknowledgements
 
 This code would not exist without the very solid libraries that the gravitational-wave community has built over many
