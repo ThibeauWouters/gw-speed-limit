@@ -153,7 +153,7 @@ def reconstruction(run, draws, rng):
     import jax
     import jax.numpy as jnp
 
-    from .data import frequency_domain
+    from .data import frequency_domain, recorded_window_power
     from .detectors import OMEGA_EARTH, detector, project, response, sidereal_time
     from .run import finite_detectors, get_event
     from .waveforms import phenomd
@@ -167,7 +167,7 @@ def reconstruction(run, draws, rng):
         return None
     event, _ = finite_detectors(event)
     s = event.settings
-    fd = frequency_domain(event)
+    fd = frequency_domain(event, rule=recorded_window_power(run["info"], "none"))
     f = jnp.asarray(fd.f)
     gmst = sidereal_time(s["trigger_time"])
     t_trigger = s["trigger_time"] - fd.t_start
@@ -312,7 +312,7 @@ def calibration_draws(run, n, rng):
     the CPU can hang in worker processes. Returns the prior (``calibration_prior``) and, for each detector, the values
     (n, 2, nodes) of the amplitude and the phase at the nodes; None where the run has no data or calibration."""
     from .calibration import SHIFT_MAX, calibrated, draw_nodes, event_calibration, spline_basis, variances
-    from .data import frequency_domain
+    from .data import frequency_domain, recorded_window_power
     from .likelihood import N_PHASE
     from .run import finite_detectors, get_event
     from .rungs import PRECESSING_PARAMETERS
@@ -325,7 +325,7 @@ def calibration_draws(run, n, rng):
     prior = event_calibration(event)
     if prior is None:
         return None
-    fd = frequency_domain(event)
+    fd = frequency_domain(event, rule=recorded_window_power(info, "none"))
     z = np.load(Path(run["dir"]) / "samples.npz")
     if (Path(run["dir"]) / "exact.npz").exists():
         e = np.load(Path(run["dir"]) / "exact.npz")
@@ -843,8 +843,9 @@ def _window_note(setups):
 ## The power of the window
 
 The LVK analyses of GWTC-1 to GWTC-3 multiplied the PSD by the power of the Tukey window of the segment,
-$\\overline{{w^2}}$, and `gwsl` does the same for the events of those releases by default (`GWSL_WINDOW_POWER=lvk`),
-as do the runs of the catalogue ([speed-limits/catalogue](https://huggingface.co/datasets/speed-limits/catalogue)).
+$\\overline{{w^2}}$, and `gwsl catalogue run` does the same for the events of those releases (`--window-power lvk`,
+its default), as do the runs of the catalogue ([speed-limits/catalogue](https://huggingface.co/datasets/speed-limits/catalogue)).
+The ladder is run without the factor (`--window-power none`, the default of `gwsl run`, `gwsl ladder` and `gwsl pp`).
 {which} here do not (`analysis.window_power` in `result.json`; runs from before it was recorded had no factor), so
 their likelihood is that of a PSD larger by $1/\\overline{{w^2}}$. For GW150914, whose 4 s segment has
 $\\overline{{w^2}} = 0.875$, ln Z is about 261 without the factor and about 303 with it; for the 128 s segment of
