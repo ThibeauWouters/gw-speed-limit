@@ -35,9 +35,9 @@ The rungs of the waveform models differ in the following ways:
 - IMRPhenomXPHM uses the precession angles of the multiple-scale analysis (MSA), LAL's default. Its second rung finds
   its fiducial through the second rung of IMRPhenomD. From rung 8 on, the same kernels give the angles of the
   multiple-scale analysis or those of SpinTaylor, as LAL's IMRPhenomXPHM-SpinTaylor does.
-- IMRPhenomXPHM-SpinTaylor enters as its own rungs on these kernels. Its earlier rungs integrate the spins for every
-  waveform, which makes them too slow to run in full, so their costs are estimated from the cost of a likelihood call
-  and the number of calls.
+- IMRPhenomXPHM-SpinTaylor enters at the twelfth rung only, on these kernels. Its earlier rungs integrate the spins
+  for every waveform, which makes them too slow to run in full, so their costs are estimated from the cost of a
+  likelihood call and the number of calls.
 - IMRPhenomD_NRTidalv2 starts at rung 2, as the likelihood over the 128 s of GW170817 is too slow to compute on every
   frequency, and its cost is estimated in the same way. Its sky position is fixed at that of the host galaxy, so its
   sampler has no mirror moves.
