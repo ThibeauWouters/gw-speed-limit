@@ -11,6 +11,8 @@ namespace ffi = xla::ffi;
 using Floats = ffi::Buffer<ffi::F32>;
 using Words = ffi::Buffer<ffi::U32>;      // doubles passed as their bits, two words each, so that
                                           // they keep their precision where JAX runs with 32-bit types
+using Doubles = ffi::Buffer<ffi::F64>;    // the physical parameters of the precessing likelihood, from a density
+                                          // traced with JAX's 64-bit types on
 
 // The tables of the likelihood from the arguments of the call (see gwsl.kernels for their shapes)
 inline Tables tables(const Floats& edges, const Floats& widths, const Floats& bins, const Floats& detectors,

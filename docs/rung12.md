@@ -27,7 +27,8 @@ What runs where:
 
 | | CPU | GPU |
 |---|---|---|
-| the likelihood of the eighth rung | a thread a point | a warp a point |
+| the aligned-spin likelihood of the eighth rung | a thread a point | a warp a point |
+| the IMRPhenomXPHM likelihood of the eighth rung | a thread a point | a launch a step (those of the density) |
 | the aligned-spin density and the DE stage | a thread a point | the staged form; the stage as one CUDA graph |
 | the aligned-spin latent stage | the walkers spread over the threads | one CUDA graph |
 | the IMRPhenomXPHM density and latent stage | a thread a point | a launch a step; the stage as one CUDA graph |

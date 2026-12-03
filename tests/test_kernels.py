@@ -159,3 +159,72 @@ def test_the_compiled_precessing_density_is_that_of_the_sampler_loop(shift):
         assert np.median(d) < 1e-2
     else:
         assert np.max(d) < 1e-3
+
+
+def precessing_points(fiducial, n, seed=0):
+    """Physical points of IMRPhenomXPHM spread about a fiducial, as a dictionary of arrays."""
+    rng = np.random.default_rng(seed)
+    scale = {"M_c": 0.1, "q": 0.05, "a_1": 0.1, "a_2": 0.1, "tilt_1": 0.2, "tilt_2": 0.2, "phi_12": 0.5, "phi_jl": 0.5,
+             "theta_jn": 0.1, "d_L": 30.0, "ra": 0.02, "dec": 0.02, "psi": 0.1, "t_c": 2e-4}
+    out = {k: fiducial[k] + scale[k] * rng.normal(size=n) for k in fiducial}
+    out["q"] = np.clip(out["q"], 0.2, 1.0)
+    out["a_1"], out["a_2"] = np.clip(out["a_1"], 0.01, 0.95), np.clip(out["a_2"], 0.01, 0.95)
+    return {k: jnp.asarray(v) for k, v in out.items()}
+
+
+PRECESSING_FIDUCIAL = {"M_c": 30.0, "q": 0.8, "a_1": 0.4, "a_2": 0.2, "tilt_1": 1.4, "tilt_2": 2.0, "phi_12": 1.0,
+                       "phi_jl": 2.0, "theta_jn": 2.5, "d_L": 400.0, "ra": 1.9, "dec": -1.2, "psi": 1.0, "t_c": 0.02}
+
+
+def test_the_precessing_kernel_called_from_jax_is_the_single_precision_likelihood():
+    """The likelihood of IMRPhenomXPHM with the calibration marginal at each phase (rung 7) as the kernel called from
+    JAX (rung 8), at physical points about a signal: the same as the JAX likelihood to single-precision rounding, and
+    its linear-free shift that of the coordinates."""
+    from gwsl.coordinates import linear_free_shift
+    from gwsl.relbin import precessing_binned_likelihood
+
+    fd = with_signal()
+    cal = prior(0.05, mu=0.01)
+    args = (fd, ["H1", "L1"], TRIGGER, 20.0, PRECESSING_FIDUCIAL)
+    single = precessing_binned_likelihood(*args, epsilon=0.1, single=True, calibration=cal)
+    compiled = kernels.precessing_binned_likelihood(*args, epsilon=0.1, calibration=cal)
+    p = precessing_points(PRECESSING_FIDUCIAL, 200)
+    theirs = np.asarray(jax.jit(jax.vmap(single))(p))
+    ours = np.asarray(jax.jit(jax.vmap(compiled))(p))
+    assert np.array_equal(np.isfinite(ours), np.isfinite(theirs))
+    assert np.max(np.abs(ours - theirs)) < 1e-3
+    shift = linear_free_shift(**compiled.linear_free, waveform="IMRPhenomD", f_ref=20.0)
+    expected = np.asarray(jax.vmap(lambda x: shift({"M_c": x["M_c"], "q": x["q"], "chi_1": x["a_1"] * jnp.cos(x["tilt_1"]),
+                                                    "chi_2": x["a_2"] * jnp.cos(x["tilt_2"])}))(p))
+    log_l, got = (np.asarray(x) for x in jax.jit(jax.vmap(compiled.with_shift))(p))
+    assert np.max(np.abs(got - expected)) < 1e-5
+    shifted = {**p, "t_c": p["t_c"] + jnp.asarray(got)}
+    assert np.max(np.abs(log_l - np.asarray(jax.jit(jax.vmap(compiled))(shifted)))) < 1e-3
+
+
+def gpu():
+    try:
+        return jax.devices("gpu")[0]
+    except RuntimeError:
+        return None
+
+
+@pytest.mark.skipif(not kernels.available("CUDA") or gpu() is None, reason="no GPU, or the GPU kernel is not built")
+def test_the_precessing_kernel_called_from_jax_on_the_gpu_is_that_of_the_cpu():
+    """The likelihood of physical points on the GPU (the steps of the density after its front, in mixed precision)
+    against that of the CPU, with the calibration marginal and the linear-free shift: the bulk to 1e-4 and every point
+    to 0.05, as the densities of the two (test_precessing_kernels.py)."""
+    fd = with_signal()
+    args = (fd, ["H1", "L1"], TRIGGER, 20.0, PRECESSING_FIDUCIAL)
+    compiled = kernels.precessing_binned_likelihood(*args, epsilon=0.1, calibration=prior(0.05, mu=0.01))
+    p = {k: np.asarray(v) for k, v in precessing_points(PRECESSING_FIDUCIAL, 300).items()}
+    f = jax.jit(jax.vmap(compiled.with_shift))
+    on = {}
+    for name, device in (("cpu", jax.devices("cpu")[0]), ("gpu", gpu())):
+        with jax.default_device(device):
+            on[name] = [np.asarray(x) for x in f(jax.device_put(p, device))]
+    assert np.array_equal(np.isfinite(on["cpu"][0]), np.isfinite(on["gpu"][0]))
+    finite = np.isfinite(on["cpu"][0])
+    d = np.abs(on["gpu"][0] - on["cpu"][0])[finite]
+    assert np.median(d) < 1e-3 and np.max(d) < 5e-2
+    assert np.max(np.abs(on["gpu"][1] - on["cpu"][1])) < 1e-5

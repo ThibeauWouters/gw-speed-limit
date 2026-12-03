@@ -244,6 +244,25 @@ __global__ void precessing_front(Chart c, PrecessingTables t, PrecessingRows r, 
     r.kind[j] = solve ? 1 : 2;
 }
 
+// The front of a batch of physical points rather than rows of the cube, with the MSA angles (the likelihood called from
+// JAX, gwsl.kernels.CompiledPrecessingLikelihood), a thread a point: the linear-free shift, which goes to shift, and
+// the point with it (precessing_physical_point), the detectors' response and the set-up of the waveform; no prior
+__global__ void precessing_front_physical(PrecessingTables t, PrecessingRows r, const double* params, const int* count,
+                                          const int* index, float* out, float* shift) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= *count) return;
+    PrecessingPoint& p = r.point[j];
+    shift[j] = precessing_physical_point(t, params + (size_t)N_PRECESSING_PARAMETERS * j, &p);
+    r.log_prior[j] = 0.0;
+    r.outside[j] = 0;
+    r.kind[j] = 0;
+    precessing_extrinsic(t, p, &r.extrinsic[j]);
+    xphm::XPHMST& w = r.waveform[j];
+    xphm::xphm_setup(p.m_1, p.m_2, p.chi_1, p.chi_2, 1.0, p.iota, 0.0, t.f_ref, &w.w);
+    w.msa = true;
+    end_row(r, j, xphm::VALID, index, out);
+}
+
 // A thread a (row, side), a warp a block, the first half of the blocks with side 0 and the second with side 1, and the
 // right-hand side of the equations in single precision (solve_side<float>). The stages and the constants of each lane
 // are in the block's shared memory, a word for each lane apart. A block takes the shared memory of SOLVE_OWN warps, so
@@ -862,12 +881,16 @@ struct PrecessingStreams {
     }
 };
 
+// The density of a batch of rows; with params (and the MSA angles), the likelihood of a batch of physical points, with
+// the linear-free shift of each to shift (precessing_front_physical)
 inline void precessing_batch_density(cudaStream_t stream, const PrecessingStreams& ps, const Chart& c,
                                      const PrecessingTables& t, const PrecessingRows& r, const float* rows,
                                      const int* count, const int* index, int max_rows, int d, float* out,
-                                     int item_blocks, const AcctTables& at) {
+                                     int item_blocks, const AcctTables& at, const double* params = nullptr,
+                                     float* shift = nullptr) {
     const unsigned blocks = (max_rows + 63) / 64;
-    if (t.waveform == XPHM_SPINTAYLOR) precessing_front<true><<<blocks, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
+    if (params) precessing_front_physical<<<blocks, 64, 0, stream>>>(t, r, params, count, index, out, shift);
+    else if (t.waveform == XPHM_SPINTAYLOR) precessing_front<true><<<blocks, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
     else precessing_front<false><<<blocks, 64, 0, stream>>>(c, t, r, rows, count, index, d, out);
     const int msa_blocks = item_blocks / ITEM_GRID * 4;     // 4 blocks a multiprocessor for the listed MSA rows
     if (t.waveform == XPHM_SPINTAYLOR) {
