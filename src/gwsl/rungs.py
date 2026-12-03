@@ -327,7 +327,8 @@ def from_aligned(p):
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
                      single=False, coordinates=False, de=False, single_loop=False, calibration=False, kernel=False,
-                     compiled=False, mc_prior="lvk", epsilon=None, pilot=True, spintaylor_end="root", **settings):
+                     single_search=False, compiled=False, mc_prior="lvk", epsilon=None, pilot=True,
+                     spintaylor_end="root", **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
     along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
@@ -343,15 +344,18 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     precision, as in the sixth rung, with the waveform of IMRPhenomXPHM still in double precision. With ``kernel`` (and
     ``calibration``), as in the eighth rung, both binned likelihoods are the compiled kernels of ``gwsl.kernels`` called
     from the loop of the sampler (for IMRPhenomXPHM with the angles of the multiple-scale analysis only), and the
-    density of a batch is no longer computed in chunks. With ``compiled`` (and the others), as in the twelfth rung: the
-    aligned-spin analysis is that of the twelfth rung of IMRPhenomD, refitting its fiducial from ``N_REFIT`` points
-    (``n_refit`` is for the precessing stages), and the stages of the precessing waveform sample the compiled density
-    (``gwsl.kernels.precessing_binned_likelihood``) with the compiled sampler of ``gwsl.latent`` (the settings of
-    ``LATENT`` and ``ADAPT``, and those of ``LATENT_PILOT`` in the stages before the last). ``epsilon``, if given, is
-    the phase tolerance of the bins of the precessing stages in place of that of ``PRECESSING``, and the settings of the
-    sampler in ``settings`` apply to the last stage (the pilot stages keep theirs). ``spintaylor_end`` is where the
-    compiled SpinTaylor angles take the end of their inspiral angles (``gwsl.kernels.SPINTAYLOR_END``): "root" as the
-    reference code, or "lal" for LAL's own end (the high-precision option, slower for heavy sources).
+    density of a batch is no longer computed in chunks. With ``single_search`` (and ``kernel``), as in the ninth rung,
+    the aligned-spin analysis is the ninth rung of IMRPhenomD (as in the twelfth rung, refitting its fiducial from
+    ``N_REFIT`` points), and the stages of the precessing waveform before the last run with the settings of ``PILOT``.
+    With ``compiled`` (and the others), as in the twelfth rung: the aligned-spin analysis is that of the twelfth rung of
+    IMRPhenomD, refitting its fiducial from ``N_REFIT`` points (``n_refit`` is for the precessing stages), and the
+    stages of the precessing waveform sample the compiled density (``gwsl.kernels.precessing_binned_likelihood``) with
+    the compiled sampler of ``gwsl.latent`` (the settings of ``LATENT`` and ``ADAPT``, and those of ``LATENT_PILOT`` in
+    the stages before the last). ``epsilon``, if given, is the phase tolerance of the bins of the precessing stages in
+    place of that of ``PRECESSING``, and the settings of the sampler in ``settings`` apply to the last stage (the pilot
+    stages keep theirs). ``spintaylor_end`` is where the compiled SpinTaylor angles take the end of their inspiral
+    angles (``gwsl.kernels.SPINTAYLOR_END``): "root" as the reference code, or "lal" for LAL's own end (the
+    high-precision option, slower for heavy sources).
     """
     from .relbin import precessing_binned_likelihood
     from .run import setup
@@ -368,12 +372,13 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     _, aligned, aligned_likelihood, aligned_prior = setup(event, waveform=w["aligned"]["waveform"])
     if compiled or kernel:
         from . import kernels
-    if compiled:
+    if compiled or single_search:
         aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log,
-                                                       N_REFIT, {"sampler": "compiled"}, refit_last=True,
-                                                       relbin=kernels.binned_likelihood, coordinates=True, de=True,
-                                                       single_loop=True, calibration=True, single_search=True,
-                                                       pilot=PILOT, compiled_refit=True, mc_prior=mc_prior)
+                                                       N_REFIT, {"sampler": "compiled"} if compiled else {},
+                                                       refit_last=True, relbin=kernels.binned_likelihood,
+                                                       coordinates=True, de=True, single_loop=True, calibration=True,
+                                                       single_search=True, pilot=PILOT, compiled_refit=compiled,
+                                                       mc_prior=mc_prior)
         if mc_prior == "search":
             prior = type(prior)(replace(prior.bounds, M_c=aligned_extra["trigger"]["prior_M_c"]), prior.detectors,
                                 prior.gmst)
@@ -448,8 +453,11 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
             stage_prior = SamplingCoordinates(prior, weights, gmst, shift)
         times_fiducial.append(time.perf_counter() - t0)
         stage_settings = settings
-        if compiled and pilot and stage < w["n_stages"] - 1:          # pilot=False: every stage has the settings
-            stage_settings = {**settings, **LATENT_PILOT}
+        if pilot and stage < w["n_stages"] - 1:                       # pilot=False: every stage has the settings
+            if compiled:
+                stage_settings = {**settings, **LATENT_PILOT}
+            elif single_search:
+                stage_settings = {**settings, **PILOT}
         if calibration and not kernel:
             stage_settings = {**stage_settings, "batch_size": CALIBRATION_BATCH}
         result = _sample(likelihood, stage_prior, seed + 1000 * stage, log, stage_settings, de, single_loop,
@@ -590,11 +598,17 @@ def rung9(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
     """The ninth rung: the eighth rung with the work around the sampler cut down. The search is in single precision
     (``gwsl.search.matched_filter`` with ``single``); the stages before the last, whose samples only pick the next
     fiducial, run with the settings of ``PILOT``; and the next fiducial is the best of the ``N_REFIT_TOP`` points of
-    largest binned likelihood, rather than of ``N_REFIT``, by the exact likelihood."""
+    largest binned likelihood, rather than of ``N_REFIT``, by the exact likelihood. For IMRPhenomXPHM, the search is
+    that of the ninth rung of IMRPhenomD, from which the first fiducial comes, and the stages of the precessing waveform
+    before the last run with the settings of ``PILOT`` (see ``precessing_rung2``)."""
     from . import kernels
 
-    if waveform not in kernels.WAVEFORMS:
+    if waveform not in kernels.WAVEFORMS and waveform != "IMRPhenomXPHM":
         raise NotImplementedError(f"the ninth rung is not built for {waveform} yet")
+    if waveform in PRECESSING:
+        return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, single=True,
+                                coordinates=True, de=True, single_loop=True, calibration=True, kernel=True,
+                                single_search=True, **settings)
     result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
                                 relbin=kernels.binned_likelihood, coordinates=True, de=True, single_loop=True,
                                 calibration=True, single_search=True, pilot=PILOT)
