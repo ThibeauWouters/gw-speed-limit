@@ -83,15 +83,21 @@ DE["IMRPhenomXPHM-SpinTaylor"] = DE["IMRPhenomXPHM"]
 # points and moves (pilot stages), and the next fiducial is the best of the N_REFIT_TOP points of largest binned
 # likelihood
 PILOT = {"n_live": 1024, "n_delete": 512, "n_steps": 28}
+# From the tenth rung on, the stages of the precessing waveforms run with the settings of the catalogue (the default
+# preset of ``gwsl.catalogue.PRESETS``): 4096 live points and 1024 replaced per iteration, bins of a phase tolerance of
+# 0.05, no pilot stage, and a fixed schedule of two blocks of an independence move and eleven latent slice moves (no
+# mirror move), with eight candidates a move and four modes found in phi_jl and cos theta_jn
+CATALOGUE = {"n_live": 4096, "n_delete": 1024, "epsilon": 0.05, "head": "", "block": "I" + "G" * 11, "n_blocks": 2,
+             "adapt": None, "n_candidates": 8, "n_modes": 4, "mode_keys": ["phi_jl", "cos_theta_jn"], "pilot": False}
 # From the tenth rung on, the sampler of ``gwsl.latent``: its live points and points replaced per iteration, the
-# coordinates in which the modes of its ellipsoids are found, and the largest d_hat of the box; its pilot stages have
-# half the live points
+# coordinates in which the modes of its ellipsoids are found, and the largest d_hat of the box (for the precessing
+# waveforms, with the settings of the sampler in ``CATALOGUE``); its pilot stages have half the live points
 LATENT = {"IMRPhenomD": {"sampler": "latent", "n_live": 2048, "n_delete": 1024, "mode_keys": ["iota"],
                          "d_hat_max": 2000.0},
           "IMRPhenomD_NRTidalv2": {"sampler": "latent", "n_live": 2048, "n_delete": 1024, "mode_keys": ["iota"],
                                    "d_hat_max": 4000.0},
-          "IMRPhenomXPHM": {"sampler": "latent", "n_live": 2048, "n_delete": 1024, "mode_keys": ["cos_theta_jn"],
-                            "d_hat_max": 2000.0}}
+          "IMRPhenomXPHM": {"sampler": "latent", "d_hat_max": 2000.0,
+                            **{k: v for k, v in CATALOGUE.items() if k not in ("epsilon", "pilot")}}}
 LATENT["IMRPhenomXPHM-SpinTaylor"] = LATENT["IMRPhenomXPHM"]
 LATENT_PILOT = {"n_live": 1024, "n_delete": 512}
 # The eleventh rung adapts the number of blocks of moves of each iteration (see ``gwsl.latent.latent_nested_sampling``)
@@ -327,7 +333,7 @@ def from_aligned(p):
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
                      single=False, coordinates=False, de=False, single_loop=False, calibration=False, kernel=False,
-                     single_search=False, latent=False, compiled=False, mc_prior="lvk", epsilon=None, pilot=True,
+                     single_search=False, latent=False, compiled=False, mc_prior="lvk", epsilon=None, pilot=None,
                      spintaylor_end="root", **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
@@ -348,13 +354,15 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     the aligned-spin analysis is the ninth rung of IMRPhenomD (as in the twelfth rung, refitting its fiducial from
     ``N_REFIT`` points), and the stages of the precessing waveform before the last run with the settings of ``PILOT``.
     With ``latent`` (and the others), as in the tenth rung, the stages of the precessing waveform use the sampler of
-    ``gwsl.latent`` with the settings of ``LATENT``, and those of ``LATENT_PILOT`` before the last stage. With
-    ``compiled`` (and the others), as in the twelfth rung: the aligned-spin analysis is that of the twelfth rung of
-    IMRPhenomD, refitting its fiducial from ``N_REFIT`` points (``n_refit`` is for the precessing stages), and the
-    stages of the precessing waveform sample the compiled density (``gwsl.kernels.precessing_binned_likelihood``) with
-    the compiled sampler of ``gwsl.latent`` (the settings of ``LATENT`` and ``ADAPT``, and those of ``LATENT_PILOT`` in
-    the stages before the last). ``epsilon``, if given, is the phase tolerance of the bins of the precessing stages in
-    place of that of ``PRECESSING``, and the settings of the sampler in ``settings`` apply to the last stage (the pilot
+    ``gwsl.latent`` with the settings of ``LATENT``. With ``compiled`` (and the others), as in the twelfth rung: the
+    aligned-spin analysis is that of the twelfth rung of IMRPhenomD, refitting its fiducial from ``N_REFIT`` points
+    (``n_refit`` is for the precessing stages), and the stages of the precessing waveform sample the compiled density
+    (``gwsl.kernels.precessing_binned_likelihood``) with the compiled sampler of ``gwsl.latent`` and the settings of
+    ``LATENT``. With ``latent`` or ``compiled``, the stages take the settings of the catalogue (``CATALOGUE``):
+    ``epsilon`` and ``pilot`` default to its phase tolerance of 0.05 and no pilot stage. ``epsilon``, if given, is the
+    phase tolerance of the bins of the precessing stages in place of that of ``PRECESSING``; with ``pilot`` (by default,
+    before the tenth rung), the stages before the last run with the settings of ``PILOT`` (``LATENT_PILOT`` with the
+    sampler of ``gwsl.latent``), and the settings of the sampler in ``settings`` apply to the last stage (the pilot
     stages keep theirs). ``spintaylor_end`` is where the compiled SpinTaylor angles take the end of their inspiral
     angles (``gwsl.kernels.SPINTAYLOR_END``): "root" as the reference code, or "lal" for LAL's own end (the
     high-precision option, slower for heavy sources).
@@ -368,6 +376,10 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
         raise NotImplementedError("spintaylor_end is an option of the compiled SpinTaylor angles only")
     if kernel and not compiled and waveform != "IMRPhenomXPHM":
         raise NotImplementedError(f"the kernel called from JAX is not built for {waveform}")
+    if compiled or latent:                  # the settings of the catalogue, see CATALOGUE
+        epsilon = CATALOGUE["epsilon"] if epsilon is None else epsilon
+        pilot = CATALOGUE["pilot"] if pilot is None else pilot
+    pilot = True if pilot is None else pilot
     if epsilon is not None:
         w = {**w, "relbin": {**w["relbin"], "epsilon": epsilon}}
     s = event.settings
@@ -441,7 +453,7 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
             f"a_2 {fiducial['a_2']:.3f}; {aligned_extra['time_total']:.1f} s")
 
     if compiled:
-        settings = {**LATENT[waveform], "sampler": "compiled latent", "adapt": ADAPT, **settings}
+        settings = {**LATENT[waveform], "sampler": "compiled latent", **settings}
     elif latent:
         settings = {**LATENT[waveform], **settings}
     else:
@@ -623,8 +635,9 @@ def rung10(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=prin
     """The tenth rung: the ninth rung with the nested sampler of ``gwsl.latent`` (latent slice moves, independence
     moves from the ellipsoids of the modes of the survivors, and mirror moves across the planes of the detector
     network), with the settings of ``LATENT``, and those of ``LATENT_PILOT`` in the stages before the last. For
-    IMRPhenomXPHM, these are the stages of the precessing waveform; the aligned-spin analysis that gives the first
-    fiducial stays that of the ninth rung, as in the twelfth."""
+    IMRPhenomXPHM, these are the stages of the precessing waveform, which run with the settings of the catalogue
+    (``CATALOGUE``: no pilot stage, and the bins of a phase tolerance of 0.05), as in the twelfth rung; the
+    aligned-spin analysis that gives the first fiducial stays that of the ninth rung, as in the twelfth."""
     from . import kernels
 
     if waveform not in kernels.WAVEFORMS and waveform != "IMRPhenomXPHM":
@@ -640,8 +653,9 @@ def rung10(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=prin
 
 
 def rung11(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT_TOP, **settings):
-    """The eleventh rung: the tenth rung with the number of blocks of moves of each iteration, between one and four,
-    adapted to how far the new points of the last iterations moved (the settings of ``ADAPT``)."""
+    """The eleventh rung: the tenth rung with the number of blocks of moves of each iteration, between one and four
+    (for IMRPhenomXPHM, one and two), adapted to how far the new points of the last iterations moved (the settings of
+    ``ADAPT``)."""
     return rung10(event, log_likelihood, prior, waveform, seed, log, n_refit, **{"adapt": ADAPT, **settings})
 
 
@@ -651,8 +665,8 @@ def rung12(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=prin
     the density (the chart, the prior and the likelihood) and the sampler, one call of the kernel a stage. For
     IMRPhenomXPHM (with the angles of the multiple-scale analysis or of the SpinTaylor equations), the aligned-spin
     analysis is this rung of IMRPhenomD, and the stages of the precessing waveform run the compiled sampler of
-    ``gwsl.latent`` with the adaptive blocks of the eleventh rung (see ``precessing_rung2``, which also takes
-    ``epsilon``, the phase tolerance of its bins)."""
+    ``gwsl.latent`` with the settings of the catalogue (``CATALOGUE``: the fixed blocks of the tenth rung) (see
+    ``precessing_rung2``, which also takes ``epsilon``, the phase tolerance of its bins)."""
     from . import kernels
 
     if waveform in PRECESSING:
