@@ -182,3 +182,37 @@ gwsl run GW150914 --rung 9 --waveform IMRPhenomXPHM --seeds 1 2 3
 Seed 1 on 8 threads of an Intel Core i9-14900K gives $\ln Z$ of 261.27 in 1307 s: the pilot stage takes 35 s rather
 than 1295 s, and the search and the aligned-spin analysis 10 s rather than 14 s. The posteriors differ from those of
 the seventh rung by at most 1 mbit.
+
+## The tenth rung
+
+From the tenth rung on, the stages of IMRPhenomXPHM run with the settings of [the catalogue](catalogue.md)
+(`gwsl.rungs.CATALOGUE`, the default preset of `gwsl.catalogue.PRESETS`), so that the top of the ladder is the
+analysis the catalogue was made with. The tenth rung samples them with the latent sampler of [Rung 10](rung10.md) in
+JAX (`gwsl.latent`), with 4096 live points and 1024 replaced in each iteration, and a fixed schedule of moves for each
+new point: two blocks of an independence move and eleven latent slice moves, with eight candidates a move and the
+ellipsoids of four modes found in $\phi_{JL}$ and $\cos \theta_{JN}$, and no mirror move. Both stages run with these
+settings (there is no pilot stage), and the bins have a phase tolerance of 0.05 rad (rather than 0.1). The analysis
+of IMRPhenomD that gives the first fiducial stays that of the ninth rung, as in the twelfth rung, so that for
+IMRPhenomXPHM the twelfth rung is the tenth compiled.
+
+```bash
+gwsl run GW150914 --rung 10 --waveform IMRPhenomXPHM --seeds 1 2 3
+```
+
+Three seeds on 8 threads of an Intel Core i9-14900K give $\ln Z$ of 260.92, 261.38 and 261.33 (seventh rung: 261.17,
+261.33 and 261.31), in 3235–3274 s, with the posteriors within 4 mbit of those of the seventh rung. A stage takes
+about as many iterations as with the sampler of the fifth rung (105–107), and about as many calls of the likelihood
+per new point (192 candidates, against 224 differential-evolution moves), but the finer bins (558 rather than 300)
+make each call slower, so that on the CPU this rung is slower than the ninth.
+
+## The eleventh rung
+
+The eleventh rung adapts the number of blocks of each iteration as for IMRPhenomD (see [Rung 11](rung11.md),
+`gwsl.rungs.ADAPT`), between one and the two of the tenth rung.
+
+```bash
+gwsl run GW150914 --rung 11 --waveform IMRPhenomXPHM --seeds 1 2 3
+```
+
+Three seeds on 8 threads of an Intel Core i9-14900K give $\ln Z$ of 261.28, 261.15 and 261.41 in 1815–1834 s, with
+the posteriors within 5 mbit of those of the seventh rung.
