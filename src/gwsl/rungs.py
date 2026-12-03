@@ -327,7 +327,7 @@ def from_aligned(p):
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
                      single=False, coordinates=False, de=False, single_loop=False, calibration=False, kernel=False,
-                     single_search=False, compiled=False, mc_prior="lvk", epsilon=None, pilot=True,
+                     single_search=False, latent=False, compiled=False, mc_prior="lvk", epsilon=None, pilot=True,
                      spintaylor_end="root", **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
@@ -347,7 +347,9 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     density of a batch is no longer computed in chunks. With ``single_search`` (and ``kernel``), as in the ninth rung,
     the aligned-spin analysis is the ninth rung of IMRPhenomD (as in the twelfth rung, refitting its fiducial from
     ``N_REFIT`` points), and the stages of the precessing waveform before the last run with the settings of ``PILOT``.
-    With ``compiled`` (and the others), as in the twelfth rung: the aligned-spin analysis is that of the twelfth rung of
+    With ``latent`` (and the others), as in the tenth rung, the stages of the precessing waveform use the sampler of
+    ``gwsl.latent`` with the settings of ``LATENT``, and those of ``LATENT_PILOT`` before the last stage. With
+    ``compiled`` (and the others), as in the twelfth rung: the aligned-spin analysis is that of the twelfth rung of
     IMRPhenomD, refitting its fiducial from ``N_REFIT`` points (``n_refit`` is for the precessing stages), and the
     stages of the precessing waveform sample the compiled density (``gwsl.kernels.precessing_binned_likelihood``) with
     the compiled sampler of ``gwsl.latent`` (the settings of ``LATENT`` and ``ADAPT``, and those of ``LATENT_PILOT`` in
@@ -440,6 +442,8 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
 
     if compiled:
         settings = {**LATENT[waveform], "sampler": "compiled latent", "adapt": ADAPT, **settings}
+    elif latent:
+        settings = {**LATENT[waveform], **settings}
     else:
         settings = {**(DE[waveform] if de else w["sampler"]), **settings}
     weights, gmst = network_weights(fd, event.detectors), sidereal_time(s["trigger_time"])
@@ -454,7 +458,7 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
         times_fiducial.append(time.perf_counter() - t0)
         stage_settings = settings
         if pilot and stage < w["n_stages"] - 1:                       # pilot=False: every stage has the settings
-            if compiled:
+            if compiled or latent:
                 stage_settings = {**settings, **LATENT_PILOT}
             elif single_search:
                 stage_settings = {**settings, **PILOT}
@@ -618,11 +622,17 @@ def rung9(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
 def rung10(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT_TOP, **settings):
     """The tenth rung: the ninth rung with the nested sampler of ``gwsl.latent`` (latent slice moves, independence
     moves from the ellipsoids of the modes of the survivors, and mirror moves across the planes of the detector
-    network), with the settings of ``LATENT``, and those of ``LATENT_PILOT`` in the stages before the last."""
+    network), with the settings of ``LATENT``, and those of ``LATENT_PILOT`` in the stages before the last. For
+    IMRPhenomXPHM, these are the stages of the precessing waveform; the aligned-spin analysis that gives the first
+    fiducial stays that of the ninth rung, as in the twelfth."""
     from . import kernels
 
-    if waveform not in kernels.WAVEFORMS:
+    if waveform not in kernels.WAVEFORMS and waveform != "IMRPhenomXPHM":
         raise NotImplementedError(f"the tenth rung is not built for {waveform} yet")
+    if waveform in PRECESSING:
+        return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, single=True,
+                                coordinates=True, de=True, single_loop=True, calibration=True, kernel=True,
+                                single_search=True, latent=True, **settings)
     result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
                                 relbin=kernels.binned_likelihood, coordinates=True, de=True, single_loop=True,
                                 calibration=True, single_search=True, pilot=LATENT_PILOT, latent=True)
