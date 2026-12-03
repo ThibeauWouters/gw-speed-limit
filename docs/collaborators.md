@@ -16,8 +16,10 @@ Please do not change any settings: the runs are only comparable with ours if the
 
 ## 1. Installing
 
-You need Linux, an NVIDIA GPU with a driver for CUDA 12, Python 3.11, `g++` with OpenMP, and the `nvcc` of CUDA 12
-(for the GPU kernels). The repository is private for now, so you also need access to it on GitHub.
+You need Linux, an NVIDIA GPU with a driver for CUDA 12, Python 3.11, `g++` with OpenMP, and a complete CUDA 12
+toolkit, i.e. `nvcc` together with its headers (on a cluster usually `module load cuda/12.x`; the `nvcc` of a conda
+environment only works while that environment is active). The repository is private for now, so you also need access
+to it on GitHub.
 
 Install from a clone of the tag, in editable mode, so that every run records the commit of the code it was made with:
 
@@ -25,21 +27,22 @@ Install from a clone of the tag, in editable mode, so that every run records the
 git clone --branch collaborators-2026-12 https://github.com/speed-limits/gw-speed-limit.git
 cd gw-speed-limit
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install -v -e ".[cuda,cards]"
+export CUDACXX=$CUDA_HOME/bin/nvcc           # the nvcc of the CUDA 12 toolkit
+pip install -v -e ".[cuda,cards]" -C cmake.define.GWSL_CUDA=ON
 ```
 
-This builds the kernels of `gwsl.kernels` with CMake, for the CPU and, when `nvcc` is found, for the GPUs of the
-machine (`CUDACXX=/path/to/nvcc` chooses the compiler, and `CUDAARCHS="80;90"` the architectures if you build on a
-machine without the GPU, e.g. a login node: 80 for an A100, 90 for an H100). The options are listed in the
-[README](https://github.com/speed-limits/gw-speed-limit#installation). To check that both kernels were built and that
-JAX sees the GPU:
+This builds the kernels of `gwsl.kernels` with CMake, for the CPU and for the GPUs of the machine, and installs JAX
+with its CUDA 12 runtime. `GWSL_CUDA=ON` makes the install fail if `nvcc` cannot compile, rather than quietly building
+the CPU kernel only. The architectures are those of the GPUs that `nvidia-smi` sees; if you build on a machine without
+the GPU (e.g. a login node), set them with `export CUDAARCHS=80` for an A100 or `90` for an H100. The other options are
+listed in the [README](https://github.com/speed-limits/gw-speed-limit#installation). The build takes a few minutes.
+To check that both kernels were built, and that JAX sees the GPU (run this on the GPU node):
 
 ```bash
-python -c "import jax; from gwsl import kernels; print(jax.devices(), kernels.available('CPU'), kernels.available('CUDA'))"
+python -c "import jax; from gwsl import kernels; print(jax.devices(), kernels.available('cpu'), kernels.available('CUDA'))"
 ```
 
-Both should be `True`. If the GPU one is `False`, `nvcc` was not found when installing: set `CUDACXX` and install
-again.
+This should print a `CudaDevice` and `True True`.
 
 ## 2. The Hugging Face token
 
@@ -133,6 +136,7 @@ LVK) is described in [the catalogue](catalogue.md) and is optional here.
 
 - *401 or 403 from Hugging Face*: the token does not have access to one of the datasets (step 2), or you are not
   logged in on this machine.
-- *`kernels.available('CUDA')` is `False`*: see step 1.
+- *The install stops at "GWSL_CUDA is ON but no CUDA compiler was found"*: `CUDACXX` does not point to
+  the `nvcc` of a complete CUDA 12 toolkit (step 1).
 - *Out of memory on the GPU*: another process is using it.
 - *`gwsl publish` fails with a conflict*: someone published at the same time; run it again.
