@@ -70,5 +70,5 @@ nav:
       - gwsl.xphm: reference/xphm.md
       - gwsl.xphm_st: reference/xphm_st.md
       - gwsl.run: reference/run.md
-      - gwsl.workflow and gwsl.compare: reference/workflow.md
+      - gwsl.workflow, gwsl.compare and gwsl.release: reference/workflow.md
       - gwsl.cards: reference/cards.md

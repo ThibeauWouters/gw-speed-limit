@@ -852,32 +852,42 @@ GW170817 ($\\overline{{w^2}} = 0.996$), ln L at the peak changes by about 2.
 """
 
 
-def dataset_card(root, setups, repo_id=None, title="gw-speed-limit: the ladder", about=LADDER, notes="",
-                 annotations=None):
-    """Write the README of the whole folder, and ``runs.csv``. The ``title``, the paragraph ``about`` the runs and
-    the ``notes`` after the layout (Markdown) say what the folder is; by default, the ladder. The ``annotations`` of
-    the runs (see ``build``) are extra columns of ``runs.csv``."""
+RUN_COLUMNS = ["event", "waveform", "rung", "hardware", "seed", "variant", "log_evidence", "log_evidence_error",
+               "log_evidence_exact", "log_evidence_exact_error", "ess_exact", "n_iterations", "ess", "time_total",
+               "time_sampling", "time_compile", "code_commit", "data_revision", "finished", "path"]
+
+
+def write_runs(root, runs, annotations=None):
+    """Write ``runs.csv`` in ``root``: one row per run (folders under ``root``), with the ``annotations`` of the runs
+    (see ``build``) as extra columns."""
     root = Path(root)
-    repo_id = repo_id or "<namespace>/<name>"
     extra = (annotations or {}).get("runs", {})
     more = list(dict.fromkeys(k for v in extra.values() for k in v))
-    columns = ["event", "waveform", "rung", "hardware", "seed", "variant", "log_evidence", "log_evidence_error",
-               "log_evidence_exact", "log_evidence_exact_error", "ess_exact", "n_iterations", "ess", "time_total",
-               "time_sampling", "time_compile", "code_commit", "data_revision", "finished", "path", *more]
+    columns = [*RUN_COLUMNS, *more]
     with open(root / "runs.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(columns)
-        for s in setups:
-            for r in s["runs"]:
-                i = r["info"]
-                z, dz, ess = evidence(r)
-                exact = [f"{z:.4f}", f"{dz:.4f}", f"{ess:.4f}"] if ess is not None else ["", "", ""]
-                w.writerow([i["event"], i["waveform"], i["rung"], i["hardware"]["label"], i["settings"]["seed"],
-                            variant(r), f"{i['log_evidence']:.4f}", f"{i['log_evidence_error']:.4f}", *exact,
-                            i["n_iterations"], f"{i['ess']:.1f}", f"{_total(i):.2f}", f"{i['time_sampling']:.2f}",
-                            f"{i['time_compile']:.2f}", i["code"]["commit"], i["data"].get("revision", i["data"]["source"]),
-                            i["finished"], _rel(r["dir"], root),
-                            *(_cell(extra.get(_rel(r["dir"], root), {}).get(k)) for k in more)])
+        for r in runs:
+            i = r["info"]
+            z, dz, ess = evidence(r)
+            exact = [f"{z:.4f}", f"{dz:.4f}", f"{ess:.4f}"] if ess is not None else ["", "", ""]
+            w.writerow([i["event"], i["waveform"], i["rung"], i["hardware"]["label"], i["settings"]["seed"],
+                        variant(r), f"{i['log_evidence']:.4f}", f"{i['log_evidence_error']:.4f}", *exact,
+                        i["n_iterations"], f"{i['ess']:.1f}", f"{_total(i):.2f}", f"{i['time_sampling']:.2f}",
+                        f"{i['time_compile']:.2f}", i["code"]["commit"], i["data"].get("revision", i["data"]["source"]),
+                        i["finished"], _rel(r["dir"], root),
+                        *(_cell(extra.get(_rel(r["dir"], root), {}).get(k)) for k in more)])
+
+
+def dataset_card(root, setups, repo_id=None, title="gw-speed-limit: the ladder", about=LADDER, notes="",
+                 annotations=None, window_note=True):
+    """Write the README of the whole folder, and ``runs.csv``. The ``title``, the paragraph ``about`` the runs and
+    the ``notes`` after the layout (Markdown) say what the folder is; by default, the ladder. The ``annotations`` of
+    the runs (see ``build``) are extra columns of ``runs.csv``. ``window_note``: the section on runs without the
+    power of the window in the PSD (``_window_note``), which the catalogue leaves out since it says it itself."""
+    root = Path(root)
+    repo_id = repo_id or "<namespace>/<name>"
+    write_runs(root, [r for s in setups for r in s["runs"]], annotations)
     n_runs = sum(len(s["runs"]) for s in setups)
     example = (f"root = snapshot_download(\"{repo_id}\", repo_type=\"dataset\", allow_patterns=\"{setups[0]['event']}/"
                f"{setups[0]['waveform']}/{setups[0]['rung']}/*\")") if setups else ""
@@ -933,20 +943,23 @@ from huggingface_hub import snapshot_download
 ```
 
 The cards are made from the runs by `gwsl cards`.
-""" + _window_note(setups) + (f"\n{notes.strip()}\n" if notes else "")
+""" + (_window_note(setups) if window_note else "") + (f"\n{notes.strip()}\n" if notes else "")
     (root / "README.md").write_text(text)
 
 
-def build(root, repo_id=None, only=None, log=print, reference="rung", jobs=1, annotations=None, **readme):
+def build(root, repo_id=None, only=None, log=print, reference="rung", jobs=1, annotations=None, hardware=None,
+          **readme):
     """Make the card of every setup under ``root`` (or only of the setups in ``only``, a set of (event, waveform,
-    rung)), and the READMEs of the events and of the folder (``readme``: the arguments of ``dataset_card``).
+    rung)), and the READMEs of the events and of the folder (``readme``: the arguments of ``dataset_card``). With
+    ``hardware`` (a label, e.g. ``rtx-4500-ada``) only the runs on that hardware go on the cards, the READMEs and
+    ``runs.csv``.
 
     The reference of each card is the previous rung (``reference="rung"``) or the LVK posterior (``"lvk"``). With
     ``jobs`` > 1 the cards are made in that many processes. ``annotations`` holds what a comparison made elsewhere
     says of the runs: ``{"runs": {<run folder>: {<column>: <value>}}, "setups": {<setup folder>: [<warning>]}}``, with
     the folders relative to ``root``; the columns go in ``runs.csv`` and the warnings on the cards."""
     annotations = annotations or {}
-    runs = find_runs(root)
+    runs = [r for r in find_runs(root) if hardware is None or r["info"]["hardware"]["label"] == hardware]
     setups, todo = [], []
     for key in sorted({setup_of(r) for r in runs}):
         mine = [r for r in runs if setup_of(r) == key]
