@@ -1,6 +1,7 @@
 """The command line.
 
     gwsl run GW150914 --seeds 1 2 3 --out results       analyse an event and save the runs
+    gwsl ladder --out results                           run the standard ladder of every waveform (resumable)
     gwsl cards results                                  write the cards of a folder of results
     gwsl publish results --repo-id <namespace>/<name>   add the runs to a dataset on Hugging Face, remaking their cards
     gwsl pp GW150914 --n 100 --out results              draw a set of injections, analyse them and score the P-P test
@@ -9,6 +10,7 @@
     gwsl catalogue publish cat --repo-id <namespace>/<name>   add a catalogue's runs to a dataset (see gwsl.release)
     gwsl catalogue --preset default --waveform IMRPhenomXPHM-SpinTaylor --out results     the catalogue's settings
     gwsl reweight results                               reweight the runs of a catalogue to the exact likelihood (CPU)
+    gwsl estimate <run>/result.json                     estimate the time of the same run on this device (see gwsl.estimate)
 """
 import argparse
 import json
@@ -16,10 +18,11 @@ import shlex
 import sys
 from pathlib import Path
 
-from .data import REVISION
+from .data import REVISION, WINDOW_POWERS, command_window_power, set_window_power
 from .run import Stream, analyse, save
 from .rungs import RUNGS, TOP
 
+WAVEFORMS = ["IMRPhenomD", "IMRPhenomD_NRTidalv2", "IMRPhenomXPHM", "IMRPhenomXPHM-SpinTaylor"]
 HIGH_PRECISION = ("IMRPhenomXPHM-SpinTaylor: the end of the inspiral angles from LAL's own integration of the end "
                   "of the inspiral, past the root of its energy test, rather than from the last time sample before "
                   "that root, as the reference code has it (spintaylor_end 'lal'; up to ten times slower for heavy "
@@ -36,14 +39,23 @@ def main(argv=None):
     run.add_argument("--seeds", nargs="+", type=int, default=[1], help="random seeds, one run each (default 1)")
     run.add_argument("--out", default="results", help="folder for the results (default ./results)")
     run.add_argument("--revision", default=REVISION, help=f"revision of the dataset (default {REVISION})")
-    run.add_argument("--waveform", choices=["IMRPhenomD", "IMRPhenomD_NRTidalv2", "IMRPhenomXPHM",
-                                                 "IMRPhenomXPHM-SpinTaylor"],
+    run.add_argument("--waveform", choices=WAVEFORMS,
                      help="the waveform model (default: that of the class of the event)")
     run.add_argument("--n-live", type=int, help="live points (default: that of the rung and waveform)")
     run.add_argument("--n-delete", type=int, help="points replaced per iteration (default: that of the rung and waveform)")
     run.add_argument("--n-inner-per-dim", type=int, help="slice steps per new point and dimension (rungs 1 to 4)")
     run.add_argument("--n-steps", type=int, help="differential-evolution moves per new point (from rung 5 on)")
     run.add_argument("--high-precision", action="store_true", help=HIGH_PRECISION)
+    ladder = commands.add_parser("ladder", help="run the standard ladder of each waveform model in order, skipping the "
+                                 "runs already saved (see gwsl.ladder)")
+    ladder.add_argument("--waveform", nargs="+", choices=WAVEFORMS, help="only these waveform models (default all)")
+    ladder.add_argument("--rungs", nargs="+", type=int, help="only these rungs (default the standard set)")
+    ladder.add_argument("--seeds", nargs="+", type=int, default=[1, 2, 3], help="random seeds (default 1 2 3)")
+    ladder.add_argument("--out", default="results", help="folder for the results (default ./results)")
+    ladder.add_argument("--revision", default=REVISION, help=f"revision of the dataset (default {REVISION})")
+    ladder.add_argument("--n-live", type=int, help="live points of every run (default: that of the rung and waveform)")
+    ladder.add_argument("--n-delete", type=int, help="points replaced per iteration (default: that of the rung)")
+    ladder.add_argument("--dry-run", action="store_true", help="list the runs, with their time on an RTX 4500 Ada")
     cards = commands.add_parser("cards", help="write the cards of a folder of results")
     cards.add_argument("root", nargs="?", default="results", help="the folder of results (default ./results)")
     cards.add_argument("--repo-id", help="the Hugging Face dataset the folder is published to, for the cards")
@@ -144,10 +156,36 @@ def main(argv=None):
     reweight.add_argument("--events", nargs="+", help="only these events (full or short names)")
     reweight.add_argument("--n-draws", type=int, default=5000, help="equal-weight draws of each posterior (default 5000)")
     reweight.add_argument("--high-precision", action="store_true", help=HIGH_PRECISION + " (default: that of each run)")
+    for command, default in ((run, "none"), (ladder, "none"), (pp, "none"), (catalogue, "lvk")):
+        command.add_argument("--window-power", choices=WINDOW_POWERS, help="multiply the PSD by the power of the "
+                             "window: lvk (as the LVK analysis of the event), all or none (default: GWSL_WINDOW_POWER "
+                             f"if set, else {default}; see gwsl.data.window_power)")
+        command.set_defaults(window_default=default)
+    estimate = commands.add_parser("estimate", help="(experimental) estimate the time of a run on this device from a short run and "
+                                   "the numbers of iterations of the same run made elsewhere (see gwsl.estimate)")
+    estimate.add_argument("reference", help="the result.json of the run made elsewhere")
+    estimate.add_argument("--iterations", type=int, default=20, help="the iterations of each stage that are run "
+                          "(default 20)")
+    estimate.add_argument("--warm-up", type=int, default=5, help="the first of them, left out of the time per "
+                          "iteration (default 5)")
+    estimate.add_argument("--counts", nargs="+", default=[], help="more result.json of the same configuration whose "
+                          "numbers of iterations to scale to as well")
+    estimate.add_argument("--out", help="write the estimate to this JSON file")
+    estimate.add_argument("--revision", default=REVISION, help=f"revision of the dataset (default {REVISION})")
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["catalogue"] and (len(argv) == 1 or argv[1] not in actions.choices and argv[1] not in ("-h", "--help")):
         argv.insert(1, "run")                                       # gwsl catalogue [options] is gwsl catalogue run
     args = parser.parse_args(argv)
+    if args.command == "ladder":
+        from .ladder import main as ladder_main
+
+        ladder_main(args, argv)
+        return
+    if hasattr(args, "window_default"):
+        set_window_power(command_window_power(args.window_default, args.window_power))
+    if args.command == "estimate":
+        _estimate(args)
+        return
     if args.command == "reweight":
         from .reweight import reweight_catalogue
 
@@ -212,6 +250,19 @@ def main(argv=None):
     summary = stream.summary()
     print(f"{len(summary['events'])} runs: start-up {summary['time_startup']:.1f} s, "
           f"{summary['time_process']:.1f} s in total", flush=True)
+
+
+def _estimate(args):
+    """gwsl estimate (see gwsl.estimate)."""
+    from .estimate import estimate, rescale
+
+    out = estimate(args.reference, args.iterations, args.warm_up, args.revision, log=lambda m: print(m, flush=True))
+    out["counts"] = {path: rescale(out, path) for path in args.counts}
+    for path, t in out["counts"].items():
+        print(f"with the iterations of {path}: {t:.1f} s", flush=True)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(out, indent=2) + "\n")
 
 
 def _pp(args):

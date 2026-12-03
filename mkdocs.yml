@@ -50,6 +50,7 @@ nav:
   - IMRPhenomXPHM-SpinTaylor: xphm_st.md
   - The catalogue: catalogue.md
   - The results: results.md
+  - Timings and estimates: timing.md
   - Reference:
       - gwsl.data: reference/data.md
       - gwsl.detectors: reference/detectors.md
@@ -70,5 +71,6 @@ nav:
       - gwsl.xphm: reference/xphm.md
       - gwsl.xphm_st: reference/xphm_st.md
       - gwsl.run: reference/run.md
+      - gwsl.estimate: reference/estimate.md
       - gwsl.workflow, gwsl.compare and gwsl.release: reference/workflow.md
       - gwsl.cards: reference/cards.md

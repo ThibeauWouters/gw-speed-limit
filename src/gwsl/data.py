@@ -17,9 +17,33 @@ DATASET = "speed-limits/lvk-catalogue"
 REVISION = "v1.0"
 # Whether the PSD is multiplied by the power of the window, mean(w^2), as bilby did before version 2.3 (its
 # ``window_factor``; since then only with BILBY_INCORRECT_PSD_NORMALIZATION set): "lvk" follows the LVK analysis of each
-# event (see ``window_power``), "all" multiplies every event's PSD, "none" none
-WINDOW_POWER = os.environ.get("GWSL_WINDOW_POWER", "lvk")
-assert WINDOW_POWER in ("lvk", "all", "none"), f"GWSL_WINDOW_POWER={WINDOW_POWER!r}: lvk, all or none"
+# event (see ``window_power``), "all" multiplies every event's PSD, "none" none. The ladder is run with "none" and the
+# catalogue with "lvk", which the commands set (``set_window_power``); GWSL_WINDOW_POWER, if set, overrides the default
+# of a command, and the default of the library is "lvk"
+WINDOW_POWERS = ("lvk", "all", "none")
+WINDOW_POWER = os.environ.get("GWSL_WINDOW_POWER") or "lvk"
+assert WINDOW_POWER in WINDOW_POWERS, f"GWSL_WINDOW_POWER={WINDOW_POWER!r}: lvk, all or none"
+
+
+def set_window_power(rule):
+    """Set the rule of the window power (``WINDOW_POWERS``) for what follows in this process."""
+    global WINDOW_POWER
+    if rule not in WINDOW_POWERS:
+        raise ValueError(f"window power {rule!r}: lvk, all or none")
+    WINDOW_POWER = rule
+
+
+def command_window_power(default, option=None):
+    """The rule of the window power of a command: ``option`` (its --window-power) if given, else GWSL_WINDOW_POWER if
+    set, else the command's own ``default``."""
+    return option or os.environ.get("GWSL_WINDOW_POWER") or default
+
+
+def recorded_window_power(info, missing=None):
+    """The rule that gives a run's PSD again, from its ``result.json``: "all" or "none" as the factor was applied or
+    not, or ``missing`` (None: the current rule) for a run from before it was recorded."""
+    record = info.get("analysis", {}).get("window_power")
+    return missing if record is None else ("all" if record["applied"] else "none")
 
 
 @dataclass
@@ -197,7 +221,7 @@ def window_power(event, rule=None):
     """
     rule = WINDOW_POWER if rule is None else rule
     if rule != "lvk":
-        return rule == "all", f"GWSL_WINDOW_POWER={rule}"
+        return rule == "all", f"window power {rule}"
     if event.info.get("simulated"):
         return False, "simulated data"
     release = event.info.get("release", "")
@@ -206,7 +230,13 @@ def window_power(event, rule=None):
     return False, f"{release or 'no release'}: the LVK analysis (bilby >= 2.3) has no window factor"
 
 
-def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=None, roll_off=None):
+def window_info(event):
+    """What ``result.json`` records of the window power of an event: whether it applied, why, and the rule."""
+    applied, reason = window_power(event)
+    return {"applied": applied, "reason": reason, "rule": WINDOW_POWER}
+
+
+def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=None, roll_off=None, rule=None):
     """The windowed Fourier transform of the analysis segment and the PSD, in the analysis band.
 
     Every argument defaults to the LVK analysis settings of the event. The segment ends ``post_trigger`` seconds after
@@ -216,7 +246,7 @@ def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=
     of the LVK PSDs are infinite at frequencies outside the band, which we leave out when interpolating. Where the
     detectors start at different frequencies (with one highest frequency), the band starts at the lowest, and the PSD
     of each detector is infinite below its own start, which gives those frequencies no weight. The PSD is multiplied by
-    the power of the window where ``window_power`` says so.
+    the power of the window where ``window_power`` says so, under ``rule`` (by default ``WINDOW_POWER``).
     """
     s = event.settings
     duration = s["duration"] if duration is None else duration
@@ -228,7 +258,7 @@ def frequency_domain(event, duration=None, post_trigger=None, f_min=None, f_max=
         raise NotImplementedError("the detectors have different highest frequencies; pass f_max explicitly")
     lo, hi = min(starts.values()), hi.pop()
     start = s["trigger_time"] + post_trigger - duration
-    factor = window_power(event)[0]
+    factor = window_power(event, rule)[0]
     data, psd = {}, {}
     for det in event.detectors:
         x, t0, rate = event.strain[det]

@@ -22,7 +22,7 @@ import numpy as np
 from jax import lax, random
 from jax.scipy.special import logsumexp
 
-from .sampler import Result
+from .sampler import IterationLimit, Result
 
 
 def _sampler(log_density, ndim, n_live, n_batch, n_steps, dtype, cr=0.9, jitter=1e-4, log2_gamma=(-3.0, 1.0),
@@ -288,7 +288,7 @@ def nested_run(make_sampler, log_likelihood, prior, box, n_live, n_delete, seed,
     it, u, logl, dead_u, dead_l = state[-5:]
     it = int(it)
     if it >= max_iter:
-        raise RuntimeError(f"the sampler reached its largest number of iterations, {max_iter}")
+        raise IterationLimit(it, time_sampling, time_compile)
     order = np.argsort(np.asarray(logl, float))
     # the dead points are cut on the host, as a cut on the device would be compiled for each number of iterations
     U = np.concatenate([np.asarray(dead_u)[:it * n_delete].astype(float), np.asarray(u, float)[order]])

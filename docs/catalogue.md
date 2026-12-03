@@ -25,7 +25,9 @@ The presets (`gwsl.catalogue.PRESETS`) are
 | pilot stages | none | none |
 | chirp-mass prior | the LVK's range where the event has an LVK prior, the search's otherwise | the same |
 
-`gwsl catalogue run` is also `gwsl catalogue` without an action, and its options override those of a preset.
+`gwsl catalogue run` is also `gwsl catalogue` without an action, and its options override those of a preset. The
+PSD is multiplied by the power of the window where the LVK analysis of the event had the factor (`--window-power
+lvk`, the default of `gwsl catalogue run`; see [the ladder](ladder.md#the-power-of-the-window)).
 
 `gwsl catalogue compare` compares each run with the LVK posterior of its event, both on the prior of our run
 (`gwsl.compare`): the largest Jensen-Shannon divergence over M_c, q, chi_eff, chi_p, d_L, theta_jn, ra and dec, before
