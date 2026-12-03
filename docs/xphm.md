@@ -165,3 +165,20 @@ Seed 1 on 8 threads of an Intel Core i9-14900K gives $\ln Z$ of 261.13 in 2588 s
 against 261.17, 261.33 and 261.31 for three seeds of the seventh rung on an NVIDIA RTX 4500 Ada (about 7100 s each);
 the Jensen-Shannon divergence of the posteriors of $\mathcal{M}_c$, $q$, $a_1$, $d_L$, $\theta_{JN}$ and
 $\chi_\mathrm{eff}$ from those of the seventh rung (seed 1) is at most 2 mbit, as between its own seeds.
+
+## The ninth rung
+
+The ninth rung cuts down the work around the sampler as for IMRPhenomD (see [Rung 9](rung9.md)). The analysis that
+gives the first fiducial is the ninth rung of IMRPhenomD (the search in single precision, and its stages before the
+last with the settings of `gwsl.rungs.PILOT`), refitting its fiducial from 64 points as in the twelfth rung. The
+precessing stage before the last only picks the fiducial of the last, and runs with the settings of `PILOT` too (1024
+live points, 512 replaced in each iteration and 28 moves each, rather than 4096, 1024 and 224), and the fiducial of
+the last stage is the best of the 8 points of largest binned likelihood.
+
+```bash
+gwsl run GW150914 --rung 9 --waveform IMRPhenomXPHM --seeds 1 2 3
+```
+
+Seed 1 on 8 threads of an Intel Core i9-14900K gives $\ln Z$ of 261.27 in 1307 s: the pilot stage takes 35 s rather
+than 1295 s, and the search and the aligned-spin analysis 10 s rather than 14 s. The posteriors differ from those of
+the seventh rung by at most 1 mbit.
