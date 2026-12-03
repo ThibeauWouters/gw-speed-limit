@@ -295,6 +295,34 @@ static ffi::Error latent_stage_cpu(Floats u0, Floats l0, Floats log_x0, ffi::Buf
                       f_ref, gmst, f_min, delta_f, f_top, tol, spintaylor_end, df, prune, calibration_shift_max,   \
                       shift_max)
 
+// The precessing likelihood of a batch of physical points (n, N_PRECESSING_PARAMETERS) with the linear-free shift of
+// each, called from the loop of a JAX sampler
+static ffi::Error precessing_likelihood_cpu(Doubles params, GWSL_PRECESSING_ARGUMENTS,
+                                            ffi::ResultBuffer<ffi::F32> log_likelihood, ffi::ResultBuffer<ffi::F32> shift) {
+    const PrecessingTables t = GWSL_PRECESSING_TABLES;
+    ffi::Error error = check(t, doubles, floats);
+    if (error.failure()) return error;
+    if (params.dimensions().size() != 2 || params.dimensions()[1] != N_PRECESSING_PARAMETERS)
+        return ffi::Error::InvalidArgument("the parameters must be of shape (n, 14)");
+    const int n = (int)params.dimensions()[0];
+    const double* x = params.typed_data();
+    float* out = log_likelihood->typed_data();
+    float* out_shift = shift->typed_data();
+    const Chart none{};
+    const PrecessingDensity density(none, t);
+#pragma omp parallel
+    {
+        PrecessingDensity::State state(density);
+#pragma omp for schedule(dynamic, 16)
+        for (int j = 0; j < n; j++) {
+            PrecessingPoint p;
+            out_shift[j] = precessing_physical_point(density.t, x + (size_t)N_PRECESSING_PARAMETERS * j, &p);
+            out[j] = precessing_log_likelihood_cpu(density.t, density.cpu, p, state.ws, state.scratch);
+        }
+    }
+    return ffi::Error::Success();
+}
+
 static ffi::Error precessing_density_cpu(Floats points, Floats chart, GWSL_PRECESSING_ARGUMENTS,
                                          ffi::ResultBuffer<ffi::F32> log_density_out) {
     const PrecessingTables t = GWSL_PRECESSING_TABLES;
@@ -474,6 +502,11 @@ extern "C" int gwsl_exact_log_likelihood(int n_frequencies, int n_detectors, int
     gwsl::exact_log_likelihoods(t, n, n_parameters, candidates, out);
     return 0;
 }
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_precessing_likelihood_cpu, gwsl::precessing_likelihood_cpu,
+                              GWSL_BIND_PRECESSING(xla::ffi::Ffi::Bind().Arg<gwsl::Doubles>())   // params
+                                  .Ret<gwsl::Floats>()                                         // log_likelihood
+                                  .Ret<gwsl::Floats>());                                       // shift
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_precessing_density_cpu, gwsl::precessing_density_cpu,
                               GWSL_BIND_PRECESSING(xla::ffi::Ffi::Bind()

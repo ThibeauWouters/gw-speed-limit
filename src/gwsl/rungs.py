@@ -326,8 +326,8 @@ def from_aligned(p):
 
 
 def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", seed=1, log=print, n_refit=N_REFIT,
-                     single=False, coordinates=False, de=False, single_loop=False, calibration=False, compiled=False,
-                     mc_prior="lvk", epsilon=None, pilot=True, spintaylor_end="root", **settings):
+                     single=False, coordinates=False, de=False, single_loop=False, calibration=False, kernel=False,
+                     compiled=False, mc_prior="lvk", epsilon=None, pilot=True, spintaylor_end="root", **settings):
     """The second rung of a precessing waveform. The second rung of IMRPhenomD (the search and its stages, see
     ``rung2``) runs first, with its fiducial refitted after its last stage too, and its best point, with the spins
     along the orbital angular momentum (``from_aligned``), is the first fiducial. Then come stages of nested sampling
@@ -336,20 +336,22 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     becomes the next fiducial. The posterior and evidence are those of the last stage.
 
     The aligned-spin analysis, the fiducial of each stage and the stages are timed separately, excluding compilation,
-    and their sum is the total time of the analysis. The stages of each waveform use the seeds
-    ``seed + 1000 * stage``. With ``single``, both binned likelihoods are computed in single precision, as in the
-    third rung, with ``coordinates``, both waveforms are sampled in the coordinates of ``gwsl.coordinates``, as in
-    the fourth rung, with ``de``, both use the sampler of ``gwsl.de``, as in the fifth rung, and with ``single_loop``,
-    its loop is in single precision, as in the sixth rung, with the waveform of IMRPhenomXPHM still in double
-    precision. With ``compiled`` (and the others), as in the twelfth rung: the aligned-spin analysis is that of the
-    twelfth rung of IMRPhenomD, refitting its fiducial from ``N_REFIT`` points (``n_refit`` is for the precessing
-    stages), and the stages of the precessing waveform sample the compiled density
+    and their sum is the total time of the analysis. The stages of each waveform use the seeds ``seed + 1000 * stage``.
+    With ``single``, both binned likelihoods are computed in single precision, as in the third rung, with
+    ``coordinates``, both waveforms are sampled in the coordinates of ``gwsl.coordinates``, as in the fourth rung, with
+    ``de``, both use the sampler of ``gwsl.de``, as in the fifth rung, and with ``single_loop``, its loop is in single
+    precision, as in the sixth rung, with the waveform of IMRPhenomXPHM still in double precision. With ``kernel`` (and
+    ``calibration``), as in the eighth rung, both binned likelihoods are the compiled kernels of ``gwsl.kernels`` called
+    from the loop of the sampler (for IMRPhenomXPHM with the angles of the multiple-scale analysis only), and the
+    density of a batch is no longer computed in chunks. With ``compiled`` (and the others), as in the twelfth rung: the
+    aligned-spin analysis is that of the twelfth rung of IMRPhenomD, refitting its fiducial from ``N_REFIT`` points
+    (``n_refit`` is for the precessing stages), and the stages of the precessing waveform sample the compiled density
     (``gwsl.kernels.precessing_binned_likelihood``) with the compiled sampler of ``gwsl.latent`` (the settings of
-    ``LATENT`` and ``ADAPT``, and those of ``LATENT_PILOT`` in the stages before the last). ``epsilon``, if given,
-    is the phase tolerance of the bins of the precessing stages in place of that of ``PRECESSING``, and the settings
-    of the sampler in ``settings`` apply to the last stage (the pilot stages keep theirs). ``spintaylor_end`` is where
-    the compiled SpinTaylor angles take the end of their inspiral angles (``gwsl.kernels.SPINTAYLOR_END``): "root" as
-    the reference code, or "lal" for LAL's own end (the high-precision option, slower for heavy sources).
+    ``LATENT`` and ``ADAPT``, and those of ``LATENT_PILOT`` in the stages before the last). ``epsilon``, if given, is
+    the phase tolerance of the bins of the precessing stages in place of that of ``PRECESSING``, and the settings of the
+    sampler in ``settings`` apply to the last stage (the pilot stages keep theirs). ``spintaylor_end`` is where the
+    compiled SpinTaylor angles take the end of their inspiral angles (``gwsl.kernels.SPINTAYLOR_END``): "root" as the
+    reference code, or "lal" for LAL's own end (the high-precision option, slower for heavy sources).
     """
     from .relbin import precessing_binned_likelihood
     from .run import setup
@@ -358,13 +360,15 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
     w = PRECESSING[waveform]
     if spintaylor_end != "root" and not (compiled and waveform == "IMRPhenomXPHM-SpinTaylor"):
         raise NotImplementedError("spintaylor_end is an option of the compiled SpinTaylor angles only")
+    if kernel and not compiled and waveform != "IMRPhenomXPHM":
+        raise NotImplementedError(f"the kernel called from JAX is not built for {waveform}")
     if epsilon is not None:
         w = {**w, "relbin": {**w["relbin"], "epsilon": epsilon}}
     s = event.settings
     _, aligned, aligned_likelihood, aligned_prior = setup(event, waveform=w["aligned"]["waveform"])
-    if compiled:
+    if compiled or kernel:
         from . import kernels
-
+    if compiled:
         aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log,
                                                        N_REFIT, {"sampler": "compiled"}, refit_last=True,
                                                        relbin=kernels.binned_likelihood, coordinates=True, de=True,
@@ -374,11 +378,11 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
             prior = type(prior)(replace(prior.bounds, M_c=aligned_extra["trigger"]["prior_M_c"]), prior.detectors,
                                 prior.gmst)
     else:
+        relbin = kernels.binned_likelihood if kernel else (float32_binned_likelihood if single else binned_likelihood)
         aligned_result, aligned_extra, best = _aligned(event, aligned_likelihood, aligned_prior, aligned, seed, log,
                                                        n_refit, w["aligned"]["sampler"], refit_last=True,
-                                                       relbin=float32_binned_likelihood if single else binned_likelihood,
-                                                       coordinates=coordinates, de=de, single_loop=single_loop,
-                                                       calibration=calibration)
+                                                       relbin=relbin, coordinates=coordinates, de=de,
+                                                       single_loop=single_loop, calibration=calibration)
     time_compile = aligned_result.time_compile
     fd = frequency_domain(event)
     f_min = waveform_f_min(event, fd)          # where the waveform starts (the PN integration of the SpinTaylor angles)
@@ -409,6 +413,10 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
         binned = lambda fiducial: kernels.precessing_binned_likelihood(fd, event.detectors, s["trigger_time"],
                                                                        s["f_ref"], fiducial, waveform=angles,
                                                                        f_min=f_min, spintaylor_end=spintaylor_end,
+                                                                       **w["relbin"], **extra_relbin)
+    elif kernel:
+        binned = lambda fiducial: kernels.precessing_binned_likelihood(fd, event.detectors, s["trigger_time"],
+                                                                       s["f_ref"], fiducial, f_min=f_min,
                                                                        **w["relbin"], **extra_relbin)
     else:
         binned = lambda fiducial: precessing_binned_likelihood(fd, event.detectors, s["trigger_time"], s["f_ref"],
@@ -442,7 +450,7 @@ def precessing_rung2(event, log_likelihood, prior, waveform="IMRPhenomXPHM", see
         stage_settings = settings
         if compiled and pilot and stage < w["n_stages"] - 1:          # pilot=False: every stage has the settings
             stage_settings = {**settings, **LATENT_PILOT}
-        if calibration:
+        if calibration and not kernel:
             stage_settings = {**stage_settings, "batch_size": CALIBRATION_BATCH}
         result = _sample(likelihood, stage_prior, seed + 1000 * stage, log, stage_settings, de, single_loop,
                          double_density=True)
@@ -557,14 +565,21 @@ def rung7(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print
 def rung8(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=print, n_refit=N_REFIT, **settings):
     """The eighth rung: the seventh rung with its binned likelihood, and the linear-free shift that comes with it, as
     a compiled kernel (``gwsl.kernels``) on the device on which JAX runs, called from the loop of the sampler. The
-    kernel computes what the JAX likelihood of the seventh rung computes, in single precision."""
+    kernel computes what the JAX likelihood of the seventh rung computes, in single precision. For IMRPhenomXPHM (with
+    the angles of the multiple-scale analysis), both the precessing likelihood and that of IMRPhenomD, from which the
+    first fiducial comes, are kernels (``gwsl.kernels.precessing_binned_likelihood``, with the waveform in double
+    precision as in the seventh rung)."""
     from . import kernels
 
-    if waveform not in kernels.WAVEFORMS:
+    if waveform not in kernels.WAVEFORMS and waveform != "IMRPhenomXPHM":
         raise NotImplementedError(f"the eighth rung is not built for {waveform} yet")
     platform = "CUDA" if jax.default_backend() == "gpu" else "cpu"
     if not kernels.available(platform):
         raise RuntimeError(f"the kernel for {platform} is not built (see scripts/build_kernels.sh)")
+    if waveform in PRECESSING:
+        return precessing_rung2(event, log_likelihood, prior, waveform, seed, log, n_refit, single=True,
+                                coordinates=True, de=True, single_loop=True, calibration=True, kernel=True,
+                                **settings)
     result, extra, _ = _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, settings,
                                 relbin=kernels.binned_likelihood, coordinates=True, de=True, single_loop=True,
                                 calibration=True)

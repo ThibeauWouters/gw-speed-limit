@@ -2,6 +2,7 @@
 equations, as a compiled kernel (``likelihood/precessing.h`` and ``waveforms/xphm/``)."""
 import ctypes
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -10,11 +11,25 @@ from ..coordinates import SHIFT_MAX
 from .aligned import _edge_weights
 from .library import available, library, register
 
+# The physical parameters of a point of the precessing likelihood called from JAX (density/density.h)
+PRECESSING_PARAMETERS = ["M_c", "q", "a_1", "a_2", "tilt_1", "tilt_2", "phi_12", "phi_jl", "theta_jn", "d_L", "ra",
+                         "dec", "psi", "t_c"]
+PRECESSING_TARGET = "gwsl_precessing_likelihood"
+
 
 class CompiledPrecessingLikelihood:
-    """The likelihood of ``gwsl.relbin.precessing_binned_likelihood`` (with ``single=True``) as a compiled kernel, for
-    the density and the stages of the compiled samplers (``precessing.h``). It is not called from JAX on its own:
-    ``density``, ``de_nested_sampling`` and ``latent_nested_sampling`` take it in place of a ``CompiledLikelihood``."""
+    """The likelihood of ``gwsl.relbin.precessing_binned_likelihood`` (with ``single=True``) as a compiled kernel
+    (``precessing.h``). The density and the stages of the compiled samplers (``density``, ``de_nested_sampling`` and
+    ``latent_nested_sampling``) take it in place of a ``CompiledLikelihood``; with the angles of the multiple-scale
+    analysis, it is also called from JAX, as the binned likelihood of the samplers of ``gwsl.de`` and ``gwsl.latent``
+    (the eighth rung).
+
+    Called with a dictionary of physical parameters (scalars, or arrays under ``jax.vmap``), it returns the log
+    likelihood, like the functions of ``gwsl.relbin``; ``with_shift`` takes the parameters with the arrival time before
+    the linear-free shift, and returns the log likelihood at the shifted time together with the shift, as
+    ``CompiledLikelihood.with_shift``. The parameters go to the kernel in double precision, as the waveform takes them,
+    so the call is traced with JAX's 64-bit types on (as the density of the seventh rung is, with ``double_density``).
+    """
 
     prefix = "gwsl_precessing"
 
@@ -22,6 +37,46 @@ class CompiledPrecessingLikelihood:
         register()
         self.arrays, self.stage_attributes, self.n_bins, self.linear_free = arrays, stage_attributes, n_bins, linear_free
         self.stage_arrays = [jnp.asarray(a) for a in arrays]          # on the device, passed to the compiled stages
+        self._plain = self._point(0.0)
+        self._shifted = self._point(SHIFT_MAX)
+
+    def _call(self, points, shift_max):
+        out = jax.ShapeDtypeStruct((points.shape[0],), jnp.float32)
+        call = jax.ffi.ffi_call(PRECESSING_TARGET, (out, out), vmap_method="sequential")
+        return call(points, *self.arrays, **{**self.stage_attributes, "shift_max": np.float32(shift_max)})
+
+    def _point(self, shift_max):
+        """The likelihood of one point as a function of its parameters (14,), such that ``jax.vmap`` makes it one
+        call of the kernel for the whole batch."""
+
+        @jax.custom_batching.custom_vmap
+        def point(x):
+            log_l, shift = self._call(x[None], shift_max)
+            return log_l[0], shift[0]
+
+        @point.def_vmap
+        def _(axis_size, in_batched, x):
+            if not in_batched[0]:
+                x = jnp.broadcast_to(x, (axis_size,) + x.shape)
+            return self._call(x, shift_max), (True, True)
+
+        return point
+
+    def _vector(self, p):
+        if jax.dtypes.canonicalize_dtype(jnp.float64) != jnp.float64:
+            raise RuntimeError("the compiled precessing likelihood takes its parameters in double precision: call it "
+                               "with JAX's 64-bit types on")
+        dtype = jnp.result_type(*p.values())
+        return jnp.stack([jnp.asarray(p[k], jnp.float64) for k in PRECESSING_PARAMETERS]), dtype
+
+    def __call__(self, p):
+        x, dtype = self._vector(p)
+        return self._plain(x)[0].astype(dtype)
+
+    def with_shift(self, p):
+        x, dtype = self._vector(p)
+        log_l, shift = self._shifted(x)
+        return log_l.astype(dtype), shift.astype(dtype)
 
 
 def _spline_tables(f_edges, f_nodes, basis):

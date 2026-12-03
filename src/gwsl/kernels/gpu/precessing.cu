@@ -1,5 +1,6 @@
-// The density of IMRPhenomXPHM as an XLA custom call on the GPU, for a batch of points (precessing_gpu.cuh), and the
-// density of the rows of a latent stage (samplers.cu).
+// The density of IMRPhenomXPHM as an XLA custom call on the GPU, for a batch of points (precessing_gpu.cuh), the
+// likelihood of a batch of physical points (the eighth rung) and the density of the rows of a latent stage
+// (samplers.cu).
 #include "gpu/common.cuh"
 #include "likelihood/precessing_gpu.cuh"
 
@@ -99,7 +100,8 @@ static bool precessing_device_tables(cudaStream_t stream, PrecessingTables& t, T
 // The density of a batch of rows of the precessing likelihood (precessing_gpu.cuh), with the memory of max_rows rows
 template <class Take>
 static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, PrecessingTables t, int d, int max_rows,
-                                          Take take, PrecessingRows* rows_out = nullptr) {
+                                          Take take, PrecessingRows* rows_out = nullptr, const double* params = nullptr,
+                                          float* shift = nullptr) {
     AcctTables at;
     if (!precessing_device_tables(stream, t, take, &at)) return {};
     void* base = take(precessing_rows_bytes(t, max_rows));
@@ -122,7 +124,7 @@ static BatchDensity precessing_density_of(cudaStream_t stream, const Chart& c, P
     if (!streams.make()) return {};
     const PrecessingStreams ps = streams;
     return [=](cudaStream_t s, const float* rows, const int* count, const int* index, int n, float* out) {
-        precessing_batch_density(s, ps, c, t, r, rows, count, index, n, d, out, item_blocks, at);
+        precessing_batch_density(s, ps, c, t, r, rows, count, index, n, d, out, item_blocks, at, params, shift);
     };
 }
 
@@ -176,7 +178,45 @@ static ffi::Error precessing_density_cuda(cudaStream_t stream, ffi::ScratchAlloc
     return ffi::Error::Success();
 }
 
+// The precessing likelihood of a batch of physical points (n, N_PRECESSING_PARAMETERS) with the linear-free shift of
+// each, called from the loop of a JAX sampler: the steps of the density after its front (precessing_front_physical),
+// with the MSA angles
+static ffi::Error precessing_likelihood_cuda(cudaStream_t stream, ffi::ScratchAllocator scratch, Doubles params,
+                                             GWSL_PRECESSING_ARGUMENTS, ffi::ResultBuffer<ffi::F32> log_likelihood,
+                                             ffi::ResultBuffer<ffi::F32> shift) {
+    PrecessingTables t = GWSL_PRECESSING_TABLES;
+    ffi::Error error = check(t, doubles, floats);
+    if (error.failure()) return error;
+    if (t.waveform != XPHM_MSA)
+        return ffi::Error::InvalidArgument("the likelihood of physical points is built for the MSA angles only");
+    if (params.dimensions().size() != 2 || params.dimensions()[1] != N_PRECESSING_PARAMETERS)
+        return ffi::Error::InvalidArgument("the parameters must be of shape (n, 14)");
+    const int n = (int)params.dimensions()[0];
+    if (n == 0) return ffi::Error::Success();
+    auto take = [&](size_t bytes) -> void* {
+        auto memory = scratch.Allocate(bytes, 16);
+        return memory.has_value() ? *memory : nullptr;
+    };
+    int* rows = static_cast<int*>(take(sizeof(int) * (n + 1)));
+    BatchDensity density = precessing_density_of(stream, Chart{}, t, 0, n, take, nullptr, params.typed_data(),
+                                                 shift->typed_data());
+    if (!rows || !density) return ffi::Error::Internal("could not allocate the memory of the likelihood");
+    identity_rows<<<(n + 127) / 128, 128, 0, stream>>>(n, rows, rows + 1);
+    density(stream, nullptr, rows, rows + 1, n, log_likelihood->typed_data());
+    cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+    return ffi::Error::Success();
+}
+
 }  // namespace gwsl
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_precessing_likelihood_cuda, gwsl::precessing_likelihood_cuda,
+                              GWSL_BIND_PRECESSING(xla::ffi::Ffi::Bind()
+                                                       .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
+                                                       .Ctx<xla::ffi::ScratchAllocator>()
+                                                       .Arg<gwsl::Doubles>())   // params
+                                  .Ret<gwsl::Floats>()                          // log_likelihood
+                                  .Ret<gwsl::Floats>());                        // shift
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(gwsl_precessing_density_cuda, gwsl::precessing_density_cuda,
                               GWSL_BIND_PRECESSING(xla::ffi::Ffi::Bind()

@@ -98,6 +98,38 @@ GWSL_HD bool precessing_point(const Chart& c, const PrecessingTables& t, const f
     return true;
 }
 
+// The physical parameters of the precessing likelihood called from JAX (gwsl.kernels.CompiledPrecessingLikelihood), in
+// the order of gwsl.rungs.PRECESSING_PARAMETERS, with t_c before the linear-free shift
+constexpr int N_PRECESSING_PARAMETERS = 14;
+
+// The point of the precessing likelihood at the physical parameters x, as precessing_point makes it from a point of the
+// chart: the masses and the spins in LAL's frame in double precision, and t_c with the linear-free shift, which is
+// returned
+GWSL_HD float precessing_physical_point(const PrecessingTables& t, const double* x, PrecessingPoint* p) {
+    PrecessingChartPoint c;
+    c.M_c = x[0];
+    c.q = x[1];
+    c.a[0] = x[2];
+    c.a[1] = x[3];
+    c.tilt[0] = x[4];
+    c.tilt[1] = x[5];
+    c.phi_12 = x[6];
+    c.phi_jl = x[7];
+    c.theta_jn = x[8];
+    const float shift = precessing_shift(t.linear_free, t.n_edges, (float)c.M_c, (float)c.q,
+                                         (float)(c.a[0] * cos(c.tilt[0])), (float)(c.a[1] * cos(c.tilt[1])));
+    const double m_1 = c.M_c * pow(1.0 + c.q, 0.2) / pow(c.q, 0.6);
+    p->m_1 = m_1;
+    p->m_2 = c.q * m_1;
+    lal_frame_spins(c, t.f_ref, p->m_1, p->m_2, &p->iota, p->chi_1, p->chi_2);
+    p->d_L = x[9];
+    p->ra = x[10];
+    p->dec = x[11];
+    p->psi = x[12];
+    p->t_c = x[13] + (double)shift;
+    return shift;
+}
+
 // The density of a point of the precessing chart, in turn (the CPU)
 GWSL_HD float precessing_log_density(const Chart& c, const PrecessingTables& t, const float* u,
                                      const PrecessingWorkspace& ws) {

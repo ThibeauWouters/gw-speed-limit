@@ -10,6 +10,10 @@ A call takes the parameters of a set of points and returns the log likelihood of
 time shift, which needs the phase of the waveform at the edges of the bins and so is computed with the likelihood
 rather than separately (see ``CompiledLikelihood.with_shift``).
 
+The likelihood of IMRPhenomXPHM with the angles of the multiple-scale analysis is called from JAX in the same way
+(``CompiledPrecessingLikelihood``, on the CPU in ``cpu.cc`` and on the GPU in the steps of ``gpu/precessing.cu``), with
+the physical parameters in double precision.
+
 The density of the samplers and their stages are compiled too (``density/``, ``samplers/``), for the aligned-spin
 waveforms and for IMRPhenomXPHM with the angles of the multiple-scale analysis or of the SpinTaylor equations
 (``likelihood/precessing.h`` and ``waveforms/xphm/``, with ``precessing_binned_likelihood``). Each device has its own
@@ -26,6 +30,8 @@ from .exact import EXACT_KEYS, EXACT_NODES, EXACT_PRUNE, exact_likelihood, exact
 from .library import HANDLERS, LIBRARIES, available, library, register
 from .precessing import (
     ANGLES,
+    PRECESSING_PARAMETERS,
+    PRECESSING_TARGET,
     PRUNE,
     SPINTAYLOR_END,
     SPINTAYLOR_TOLERANCE,
@@ -37,7 +43,7 @@ from .precessing import (
 from .sampling import CHART_SIZE, MAX_DIMENSIONS, chart_array, de_nested_sampling, density, latent_nested_sampling
 
 __all__ = ["ANGLES", "CHART_SIZE", "EXACT_KEYS", "EXACT_NODES", "EXACT_PRUNE", "HANDLERS", "LIBRARIES",
-           "MAX_DIMENSIONS", "PARAMETERS", "PRUNE", "SPINTAYLOR_END", "SPINTAYLOR_TOLERANCE", "TARGET", "WAVEFORMS",
+           "MAX_DIMENSIONS", "PARAMETERS", "PRECESSING_PARAMETERS", "PRECESSING_TARGET", "PRUNE", "SPINTAYLOR_END", "SPINTAYLOR_TOLERANCE", "TARGET", "WAVEFORMS",
            "CompiledLikelihood", "CompiledPrecessingLikelihood", "available", "binned_likelihood", "chart_array", "de_nested_sampling",
            "density", "exact_likelihood", "exact_precessing_likelihood", "latent_nested_sampling", "library",
            "precessing_binned_likelihood", "register", "spintaylor_pieces", "spintaylor_pieces_many"]
