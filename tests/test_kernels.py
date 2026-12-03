@@ -212,19 +212,23 @@ def gpu():
 @pytest.mark.skipif(not kernels.available("CUDA") or gpu() is None, reason="no GPU, or the GPU kernel is not built")
 def test_the_precessing_kernel_called_from_jax_on_the_gpu_is_that_of_the_cpu():
     """The likelihood of physical points on the GPU (the steps of the density after its front, in mixed precision)
-    against that of the CPU, with the calibration marginal and the linear-free shift: the bulk to 1e-4 and every point
-    to 0.05, as the densities of the two (test_precessing_kernels.py)."""
+    against that of the CPU, with the calibration marginal: the bulk to 1e-4 and every point to 0.05, as the densities
+    of the two (test_precessing_kernels.py). ln L is compared at the same arrival time: the linear-free shifts of the
+    two, both in single precision (with fast maths on the GPU), are a few microseconds apart at most, which moves ln L
+    near this loud signal by up to a few tenths (test_the_compiled_precessing_density_is_that_of_the_sampler_loop)."""
     fd = with_signal()
     args = (fd, ["H1", "L1"], TRIGGER, 20.0, PRECESSING_FIDUCIAL)
     compiled = kernels.precessing_binned_likelihood(*args, epsilon=0.1, calibration=prior(0.05, mu=0.01))
     p = {k: np.asarray(v) for k, v in precessing_points(PRECESSING_FIDUCIAL, 300).items()}
-    f = jax.jit(jax.vmap(compiled.with_shift))
-    on = {}
+    plain, shifted = jax.jit(jax.vmap(compiled)), jax.jit(jax.vmap(compiled.with_shift))
+    log_l, shift = {}, {}
     for name, device in (("cpu", jax.devices("cpu")[0]), ("gpu", gpu())):
         with jax.default_device(device):
-            on[name] = [np.asarray(x) for x in f(jax.device_put(p, device))]
-    assert np.array_equal(np.isfinite(on["cpu"][0]), np.isfinite(on["gpu"][0]))
-    finite = np.isfinite(on["cpu"][0])
-    d = np.abs(on["gpu"][0] - on["cpu"][0])[finite]
+            log_l[name] = np.asarray(plain(jax.device_put(p, device)))
+            shift[name] = np.asarray(shifted(jax.device_put(p, device))[1])
+    assert np.array_equal(np.isfinite(log_l["cpu"]), np.isfinite(log_l["gpu"]))
+    finite = np.isfinite(log_l["cpu"])
+    d = np.abs(log_l["gpu"] - log_l["cpu"])[finite]
     assert np.median(d) < 1e-3 and np.max(d) < 5e-2
-    assert np.max(np.abs(on["gpu"][1] - on["cpu"][1])) < 1e-5
+    d = np.abs(shift["gpu"] - shift["cpu"])
+    assert np.median(d) < 1e-6 and np.max(d) < 5e-5
