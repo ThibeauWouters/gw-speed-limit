@@ -23,7 +23,8 @@ Every rung is run, and timed, on both a CPU and a GPU. Rungs 1 to 7 are written 
 for either. From rung 8 on, the likelihood and then the sampler are written by hand for each kind of device, CUDA for
 NVIDIA GPUs and C++ with OpenMP (and the vector instructions of the processor) for CPUs, with the same algorithm and
 the same settings on both, so that the two give the same posteriors and the cost of the optimised analysis can be
-quoted for either. The evidence is
+quoted for either (what is timed, and how the time of a run on another device is estimated from a short run, is
+in [Timings and estimates](timing.md)). The evidence is
 compared with that of rung 7 from rung 7 on, since the marginalisation over the calibration changes the likelihood.
 Rungs 10 and 11 each change the sampler, so each is also checked with a P-P test on a set of injections
 ([Injections and the P-P test](injections.md)).

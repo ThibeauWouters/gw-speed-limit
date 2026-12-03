@@ -9,6 +9,7 @@
     gwsl catalogue compare|escalate|summarise ...       the workflow of a catalogue (see gwsl.workflow)
     gwsl catalogue --preset default --waveform IMRPhenomXPHM-SpinTaylor --out results     the catalogue's settings
     gwsl reweight results                               reweight the runs of a catalogue to the exact likelihood (CPU)
+    gwsl estimate <run>/result.json                     estimate the time of the same run on this device (see gwsl.estimate)
 """
 import argparse
 import json
@@ -139,6 +140,17 @@ def main(argv=None):
                              "window: lvk (as the LVK analysis of the event), all or none (default: GWSL_WINDOW_POWER "
                              f"if set, else {default}; see gwsl.data.window_power)")
         command.set_defaults(window_default=default)
+    estimate = commands.add_parser("estimate", help="(experimental) estimate the time of a run on this device from a short run and "
+                                   "the numbers of iterations of the same run made elsewhere (see gwsl.estimate)")
+    estimate.add_argument("reference", help="the result.json of the run made elsewhere")
+    estimate.add_argument("--iterations", type=int, default=20, help="the iterations of each stage that are run "
+                          "(default 20)")
+    estimate.add_argument("--warm-up", type=int, default=5, help="the first of them, left out of the time per "
+                          "iteration (default 5)")
+    estimate.add_argument("--counts", nargs="+", default=[], help="more result.json of the same configuration whose "
+                          "numbers of iterations to scale to as well")
+    estimate.add_argument("--out", help="write the estimate to this JSON file")
+    estimate.add_argument("--revision", default=REVISION, help=f"revision of the dataset (default {REVISION})")
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["catalogue"] and (len(argv) == 1 or argv[1] not in actions.choices and argv[1] not in ("-h", "--help")):
         argv.insert(1, "run")                                       # gwsl catalogue [options] is gwsl catalogue run
@@ -150,6 +162,9 @@ def main(argv=None):
         return
     if hasattr(args, "window_default"):
         set_window_power(command_window_power(args.window_default, args.window_power))
+    if args.command == "estimate":
+        _estimate(args)
+        return
     if args.command == "reweight":
         from .reweight import reweight_catalogue
 
@@ -214,6 +229,19 @@ def main(argv=None):
     summary = stream.summary()
     print(f"{len(summary['events'])} runs: start-up {summary['time_startup']:.1f} s, "
           f"{summary['time_process']:.1f} s in total", flush=True)
+
+
+def _estimate(args):
+    """gwsl estimate (see gwsl.estimate)."""
+    from .estimate import estimate, rescale
+
+    out = estimate(args.reference, args.iterations, args.warm_up, args.revision, log=lambda m: print(m, flush=True))
+    out["counts"] = {path: rescale(out, path) for path in args.counts}
+    for path, t in out["counts"].items():
+        print(f"with the iterations of {path}: {t:.1f} s", flush=True)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(out, indent=2) + "\n")
 
 
 def _pp(args):
