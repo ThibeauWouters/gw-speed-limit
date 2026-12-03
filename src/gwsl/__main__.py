@@ -7,6 +7,7 @@
     gwsl pp GW150914 --n 100 --out results              draw a set of injections, analyse them and score the P-P test
     gwsl catalogue --class BBH --out results            analyse every event of a class in one process (resumable)
     gwsl catalogue compare|escalate|summarise ...       the workflow of a catalogue (see gwsl.workflow)
+    gwsl catalogue publish cat --repo-id <namespace>/<name>   add a catalogue's runs to a dataset (see gwsl.release)
     gwsl catalogue --preset default --waveform IMRPhenomXPHM-SpinTaylor --out results     the catalogue's settings
     gwsl reweight results                               reweight the runs of a catalogue to the exact likelihood (CPU)
     gwsl estimate <run>/result.json                     estimate the time of the same run on this device (see gwsl.estimate)
@@ -129,6 +130,26 @@ def main(argv=None):
         action.add_argument("--root", default=".", help="the folder the catalogue was run from (default .)")
         action.add_argument("--out", help="the folder for the summary (default <folder>)")
         action.add_argument("--title", default="Catalogue", help="the title of summary.md")
+    release = actions.add_parser("publish", help="add the runs of a catalogue folder to a dataset on Hugging Face, "
+                                 "remaking the cards, READMEs, runs.csv and hardware.csv (see gwsl.release)")
+    release.add_argument("folder", help="the folder of the catalogue (seed<N>, escalated/seed<N>, <variant>/seed<N>, "
+                         "each run, reweighted and compared)")
+    release.add_argument("--repo-id", help="the Hugging Face dataset, e.g. speed-limits/catalogue")
+    release.add_argument("--root", default=".", help="the folder the catalogue was run from (default .)")
+    release.add_argument("--out", help="build the dataset's new files in this folder and commit nothing")
+    release.add_argument("--jobs", type=int, default=1, help="make the cards in this many processes (default 1)")
+    release.add_argument("--message", help="the commit message")
+    release.add_argument("--reference", choices=["lvk", "rung"], default="lvk",
+                         help="the grey reference of each card: the LVK posterior (default) or the previous rung")
+    release.add_argument("--reference-hardware", help="the hardware label of the runs on the cards (default "
+                         "rtx-4500-ada)")
+    release.add_argument("--title", help="the title of the dataset's README (default: that of our catalogue)")
+    release.add_argument("--about", help="a Markdown file with the paragraph that says what the runs are (default: "
+                         "that of our catalogue)")
+    release.add_argument("--notes", help="a Markdown file of notes for the end of the README (default: those of our "
+                         "catalogue)")
+    release.add_argument("--causes", help="a JSON file of the likely cause of the flags of each event, for the cards "
+                         "(default: those of our catalogue)")
     reweight = commands.add_parser("reweight", help="reweight the runs of a catalogue folder to the exact likelihood, "
                                    "on the CPU, skipping those already done (see gwsl.reweight)")
     reweight.add_argument("folder", help="the folder of the catalogue (with catalogue.json)")
@@ -266,6 +287,18 @@ def _workflow(args):
     from . import workflow
 
     log = lambda m: print(m, flush=True)
+    if args.action == "publish":
+        from .release import publish
+
+        text = {"title": args.title, "reference_hardware": args.reference_hardware,
+                "about": args.about and Path(args.about).read_text(), "notes": args.notes and Path(args.notes).read_text(),
+                "causes": args.causes and json.loads(Path(args.causes).read_text())}
+        if not args.repo_id and not args.out:
+            raise SystemExit("gwsl catalogue publish: give --repo-id, or --out to build without committing")
+        result = publish(args.folder, args.repo_id, args.root, args.out, args.jobs, args.message, args.reference,
+                         download=bool(args.repo_id), log=log, **text)
+        print(result if not args.out else f"{len(result)} files in {args.out}", flush=True)
+        return
     if args.action == "compare":
         from .compare import compare_catalogue
 

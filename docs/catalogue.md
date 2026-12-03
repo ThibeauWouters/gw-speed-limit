@@ -62,3 +62,43 @@ run.
 `summarise` reads the folders `seed1`, `seed2` and `escalated/{seed1,seed2}` of the root by default, or those given by
 `--seed1`, `--seed2` and `--escalated` (several folders of escalated runs, each with `seed1` and `seed2`). The paths of
 the runs in `catalogue.json` are relative to the folder the catalogue was run from (`--root`).
+
+## 4. Publishing
+
+```bash
+gwsl catalogue publish cat --repo-id speed-limits/catalogue --jobs 8
+```
+
+This adds every run of the catalogue that is done and reweighted to the dataset, in the layout of the ladder's
+datasets (`gwsl.cards`):
+
+```
+<event>/<waveform>/<rung>/<hardware>/seed<N>[-<variant>]/{result.json,samples.npz,exact.npz}
+<event>/<waveform>/<rung>/{card.pdf,card.png,README.md}
+<event>/README.md
+README.md, runs.csv, hardware.csv
+```
+
+The hardware is the label in each run's `result.json`. The variant is the first folder under the root of the catalogue:
+none for `seed<N>`, `escalated` for `escalated/seed<N>` (or several batches under `escalated/`), and so on for any
+other rerun, e.g. `high-precision/seed1`. `--root` is the folder the catalogue was run from, as for `summarise`.
+
+- **The cards** show the runs on the reference hardware (`rtx-4500-ada`) only, against the LVK posterior. A card is
+  remade only when the publish has a run of its setup on that hardware, so publishing runs from other hardware leaves
+  every card as it is.
+- **`runs.csv`** has one row per run, on any hardware, with its largest JSD against the LVK and its flags
+  (`jsd>50mbit`, `ess<0.9`, `detector_left_out`, `mc_rail`; `high_precision_differs` where a seed and its
+  high-precision rerun disagree by more than the escalation's thresholds; `chosen`, the run the rule above picks).
+  The rows of runs already in the dataset are kept.
+- **`hardware.csv`** compares each run on other hardware with the run of the same seed and settings on the reference
+  hardware (or with the chosen run where there is none): ln Z under the exact likelihood and its difference, the total
+  time and the speed-up, and the largest JSD between the two posteriors. The README sums it up per hardware.
+
+Only what is needed is downloaded: every `result.json` and `exact.npz` of the dataset, its tables, and the samples of
+the runs on the cards being remade or being compared across hardware. They go to the cache of `huggingface_hub`, so a
+second publish only downloads what changed. Everything is committed together on top of the revision that was
+downloaded, so if someone else publishes in the meantime the commit fails, and running it again includes their runs.
+
+`--out <folder>` builds the new files there and commits nothing, to look at them first. The text of the README (the
+title, the paragraph about the runs and the notes) and the likely causes of flags shown on the cards are those of our
+catalogue (`gwsl/catalogue_release/`); `--title`, `--about`, `--notes` and `--causes` replace them for another catalogue.

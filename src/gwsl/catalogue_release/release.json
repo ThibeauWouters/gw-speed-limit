@@ -1,0 +1,14 @@
+{
+ "title": "IMRPhenomXPHM-SpinTaylor catalogue",
+ "reference_hardware": "rtx-4500-ada",
+ "checks": {
+  "high-precision": "LAL's end of the SpinTaylor inspiral"
+ },
+ "causes": {
+  "GW190720_000836": "no V1 strain in the dataset, so H1 and L1 only and a different sky",
+  "GW191109_010717": "SpinTaylor against the LVK's MSA precession",
+  "GW191113_071753": "SpinTaylor against the LVK's MSA precession (the lowest SNR of the catalogue)",
+  "GW191216_213338": "an unresolved second mode at q ~ 0.1, chi_eff ~ 0.6, and SpinTaylor against the LVK's MSA",
+  "GW200316_215756": "low SNR, with modes in the sky and M_c"
+ }
+}
