@@ -6,7 +6,11 @@ rung compiles the rest of a stage as well: the density of the samplers (the map 
 parameters, the prior and the likelihood) and the loop of the sampler, so that a stage is one call of the kernel. Both
 samplers of the ladder are compiled, the differential-evolution sampler of the fifth rung and the latent sampler of
 the eleventh, on the CPU and on the GPU. The aligned-spin waveforms run the differential-evolution sampler, and
-IMRPhenomXPHM (with the MSA or the SpinTaylor angles) the latent sampler with adaptive blocks.
+IMRPhenomXPHM (with the MSA or the SpinTaylor angles) the latent sampler with the settings of the catalogue
+(`gwsl.rungs.CATALOGUE`, the default preset of [the catalogue](catalogue.md)): 4096 live points and 1024 replaced per
+iteration, bins of a phase tolerance of 0.05, no pilot stage, and two fixed blocks of an independence move and eleven
+latent slice moves, with eight candidates a move and four modes found in $\phi_{JL}$ and $\cos \theta_{JN}$. These are
+the settings of the tenth rung of IMRPhenomXPHM, so that for it the twelfth rung is the tenth compiled.
 
 ## The code
 
@@ -86,8 +90,8 @@ functions on both devices (`moves.h`).
   the rounds of the staged density, with up to three candidates of a walker in a round (its next move, and the move
   after it whether or not the next is taken). In the latent sampler an iteration is a sequence of kernels: the fits to
   the halves of the survivors, the moves that do not depend on the walkers' points made ahead on side streams, and for
-  each move the valid candidates of all walkers gathered into one batch for the density; the adaptive blocks are
-  conditional nodes of the graph.
+  each move the valid candidates of all walkers gathered into one batch for the density; adaptive blocks, where a
+  run asks for them, are conditional nodes of the graph.
 
 ## The refits
 
