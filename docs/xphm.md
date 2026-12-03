@@ -137,3 +137,31 @@ expensive part of the likelihood. The density of a batch of points is therefore 
 ```bash
 gwsl run GW150914 --rung 7 --waveform IMRPhenomXPHM --seeds 1 2 3
 ```
+
+## The eighth rung
+
+The eighth rung replaces both binned likelihoods of the seventh rung with the compiled kernels of
+[Rung 8](rung8.md), called from the loop of the JAX sampler: that of IMRPhenomD for the analysis that gives the first
+fiducial, and that of IMRPhenomXPHM (`gwsl.kernels.precessing_binned_likelihood`) for the precessing stages. The
+precessing kernel is the likelihood of the twelfth rung (`likelihood/precessing.h`) as an XLA custom call of its own,
+which takes a batch of physical points in double precision and returns $\ln \mathcal{L}$ and the linear-free shift of
+each, as the aligned-spin kernel does. The waveform is in double precision as in the seventh rung, and everything
+after it in single precision. On the CPU each thread computes a point in turn; on the GPU the call runs the steps of
+the compiled density (one launch a step over the batch), after a first step that reads the physical points in place
+of points of the unit cube. Everything else is that of the seventh rung, apart from the chunks of 128 points in which
+the JAX density was computed, which the kernel does not need.
+
+On GW150914, at 4000 points (2000 drawn from the posterior of the seventh rung, 1000 of its dead points and 1000
+from the prior), around the last fiducial of that run and with its calibration prior, the kernel differs from the JAX
+likelihood of the seventh rung by a median of $3 \times 10^{-5}$ and at most $1.5 \times 10^{-4}$ in
+$\ln \mathcal{L}$ on the CPU, and its linear-free shift from that of the coordinates by a median of
+0.2 μs and at most 14 μs (both are computed in single precision, from IMRPhenomD written in C++ and in JAX).
+
+```bash
+gwsl run GW150914 --rung 8 --waveform IMRPhenomXPHM --seeds 1 2 3
+```
+
+Seed 1 on 8 threads of an Intel Core i9-14900K gives $\ln Z$ of 261.13 in 2588 s, two stages of 1295 and 1278 s,
+against 261.17, 261.33 and 261.31 for three seeds of the seventh rung on an NVIDIA RTX 4500 Ada (about 7100 s each);
+the Jensen-Shannon divergence of the posteriors of $\mathcal{M}_c$, $q$, $a_1$, $d_L$, $\theta_{JN}$ and
+$\chi_\mathrm{eff}$ from those of the seventh rung (seed 1) is at most 2 mbit, as between its own seeds.
