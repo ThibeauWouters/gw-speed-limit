@@ -33,8 +33,9 @@ def test_gw150914_reference_points():
     ref = json.loads(POINTS.read_text())
     event = load_event(ref["event"])
     s = event.settings
-    log_likelihood = jax.jit(phase_marginalised_likelihood(frequency_domain(event), event.detectors, s["trigger_time"],
-                                                           s["f_ref"]))
+    # the reference points were computed without the power of the window in the PSD
+    log_likelihood = jax.jit(phase_marginalised_likelihood(frequency_domain(event, rule="none"), event.detectors,
+                                                           s["trigger_time"], s["f_ref"]))
     for point in ref["points"]:
         p = {k: jnp.asarray(v) for k, v in point.items() if k != "ln_l"}
         assert abs(float(log_likelihood(p)) - point["ln_l"]) < 1e-8
