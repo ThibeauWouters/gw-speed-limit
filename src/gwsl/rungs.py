@@ -62,7 +62,7 @@ SETTINGS = {
                    "refit": None},
     "IMRPhenomD_NRTidalv2": {"n_stages": 2, "sampler": {"n_live": 1000, "n_delete": 100},
                              "bank": {"step": 1e-4, "q": (0.9,), "chi": (0.0,)}, "filter": {"f_max": 1024.0, "batch": 32},
-                             "fiducial": {"lambda_1": 300.0, "lambda_2": 300.0}, "relbin": {"epsilon": 0.03, "df_max": 1.0},
+                             "fiducial": {"lambda_1": 300.0, "lambda_2": 300.0}, "relbin": {"epsilon": 0.3, "df_max": 4.0},
                              "refit": 8},
 }
 # The second rung of IMRPhenomXPHM: the fiducial of the first stage comes from the second rung of IMRPhenomD, with the
@@ -192,8 +192,9 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
         exact = jax.jit(jax.vmap(log_likelihood))
     else:
         exact = jax.jit(lambda p: jax.lax.map(log_likelihood, p, batch_size=w["refit"]))
-    binned = lambda fiducial, t_detectors: relbin(fd, event.detectors, s["trigger_time"], s["f_ref"], fiducial,
-                                                  t_detectors, waveform=waveform, **w["relbin"], **extra_relbin)
+    binned = lambda fiducial, t_detectors: relbin(fd, event.detectors, s["trigger_time"], s["f_ref"],
+                                                  without_tides(fiducial), t_detectors, waveform=waveform,
+                                                  **w["relbin"], **extra_relbin)
     keys = INTRINSIC[waveform] + EXTRINSIC
 
     padded = _padded_bank(bank)
@@ -264,6 +265,17 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     extra = {"time_total": time_search + sum(times_fiducial) + time_stages, "time_search": time_search,
              "time_fiducial": times_fiducial, "trigger": trigger, "stages": stages, "n_bins": likelihood.n_bins}
     return result, extra, (p if refit_last else None)
+
+
+def without_tides(fiducial):
+    """The fiducial of relative binning for a point of the analysis: the point with no tides (lambda_1 = lambda_2 = 0)
+    for a binary neutron star, and the point itself otherwise.
+
+    The tides end the waveform of IMRPhenomD_NRTidalv2 earlier the larger they are. With the tides of the point, the
+    fiducial can end below the frequencies at which the waveforms of other points of the posterior, with smaller tides,
+    still have signal; there the ratio of the two waveforms at the edges of the bins is enormous, and the binned
+    likelihood far below the exact one. Without tides the fiducial reaches the highest frequency for its masses."""
+    return {**fiducial, **{k: 0.0 for k in ("lambda_1", "lambda_2") if k in fiducial}}
 
 
 BANK_BLOCK = 256       # the smallest number of templates the bank is filtered in (see ``_padded_bank``)
