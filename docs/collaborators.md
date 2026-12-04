@@ -2,8 +2,13 @@
 
 This page is for collaborators who run the ladder and the catalogue on their own GPUs (an A100, an H100, ...) and add
 the results to our datasets on Hugging Face, so that every device is measured in the same way. It is written for one
-round of runs from a fixed version of the code, the tag `collaborators-2026-12`, and will be replaced once the code
+round of runs from a fixed version of the code, the tag `collaborators-2026-12.1`, and will be replaced once the code
 is released more generally.
+
+The tag `collaborators-2026-12.1` replaces `collaborators-2026-12`, under which the catalogue ran at rung 7 rather than
+rung 12 and stopped on the settings of the sampler. Runs of the ladder made from the first tag are fine and need not
+be repeated; for the catalogue, update the clone (`git fetch --tags && git checkout collaborators-2026-12.1`) and
+reinstall as below.
 
 In short:
 
@@ -24,7 +29,7 @@ to it on GitHub.
 Install from a clone of the tag, in editable mode, so that every run records the commit of the code it was made with:
 
 ```bash
-git clone --branch collaborators-2026-12 https://github.com/speed-limits/gw-speed-limit.git
+git clone --branch collaborators-2026-12.1 https://github.com/speed-limits/gw-speed-limit.git
 cd gw-speed-limit
 python3.11 -m venv .venv && source .venv/bin/activate
 export CUDACXX=$CUDA_HOME/bin/nvcc           # the nvcc of the CUDA 12 toolkit
