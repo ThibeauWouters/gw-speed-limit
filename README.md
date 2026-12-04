@@ -42,12 +42,12 @@ libraries, it is because this was the only way to achieve the performance we wer
 of the analysis compiled and run together on the same device, rather than because of any shortcoming in the original
 implementations.
 
-We believe strongly in the value of software that is reviewed, tested and maintained by a community, and we think it
-matters more, not less, now that much new code is written with the help of AI. A library such as this one is quick to
-write and hard to trust; the tools above have earned their trust over years of use and review. We therefore hope that
-gwsl gets smaller over time: as we find ways to keep its performance, we would like to move its core pieces back into
-these community packages (the compiled waveforms into ripple, for example) and keep here only what is specific to this
-work.
+We believe strongly in the value of software that is reviewed, tested and maintained by a community. We think this
+matters even more now that a significant amount of new code is written with the help of AI. This library is well
+tested (we hope), but experimental, aimed at high performance and a demonstration that this type of analysis speed is
+possible. Our general goal is that gwsl gets smaller over time: as we find ways to keep its performance, we would love
+to move its core pieces back into the core community packages (the compiled waveforms into ripple, for example) and
+keep here only what is specific to this work and the pipelines we developed.
 
 ### Citing
 
