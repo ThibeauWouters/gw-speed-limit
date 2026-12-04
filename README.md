@@ -40,5 +40,33 @@ particular, we build on [LALSuite](https://git.ligo.org/lscsoft/lalsuite), [bilb
 released by the LVK through [GWOSC](https://gwosc.org) and Zenodo. Where we have reimplemented parts of these
 libraries, it is because this was the only way to achieve the performance we were aiming for, i.e. to have every step
 of the analysis compiled and run together on the same device, rather than because of any shortcoming in the original
-implementations. We hope that the community continues to build high-quality, open tools such as these, since they are
-ultimately what makes work like this possible.
+implementations.
+
+We believe strongly in the value of software that is reviewed, tested and maintained by a community. We think this
+matters even more now that a significant amount of new code is written with the help of AI. This library is well
+tested (we hope), but experimental, aimed at high performance and a demonstration that this type of analysis speed is
+possible. Our general goal is that gwsl gets smaller over time: as we find ways to keep its performance, we would love
+to move its core pieces back into the core community packages (the compiled waveforms into ripple, for example) and
+keep here only what is specific to this work and the pipelines we developed.
+
+### Citing
+
+If you use gwsl, please also cite the work it builds on:
+
+- **bilby**: G. Ashton et al., *BILBY: A user-friendly Bayesian inference library for gravitational-wave astronomy*,
+  ApJS 241, 27 (2019), [arXiv:1811.02042](https://arxiv.org/abs/1811.02042).
+- **ripple**: T. D. P. Edwards et al., *Differentiable and hardware-accelerated waveforms for gravitational wave data
+  analysis*, Phys. Rev. D 110, 064028 (2024), [arXiv:2302.05329](https://arxiv.org/abs/2302.05329) (a second paper on
+  ripple is in preparation, and will be added here).
+- **jim**: K. W. K. Wong, M. Isi and T. D. P. Edwards, *Fast gravitational-wave parameter estimation without
+  compromises*, ApJ 958, 129 (2023), [arXiv:2302.05333](https://arxiv.org/abs/2302.05333).
+- **LALSuite**: LIGO Scientific, Virgo and KAGRA Collaborations, *LVK Algorithm Library - LALSuite*, free software
+  (GPL) (2018), [doi:10.7935/GT1W-FZ16](https://doi.org/10.7935/GT1W-FZ16).
+- **BlackJAX**: A. Cabezas et al., *BlackJAX: Composable Bayesian inference in JAX* (2024),
+  [arXiv:2402.10797](https://arxiv.org/abs/2402.10797).
+- **GWOSC**: M. Vallisneri et al., *The LIGO Open Science Center*, J. Phys. Conf. Ser. 610, 012021 (2015),
+  [arXiv:1410.4839](https://arxiv.org/abs/1410.4839); and LIGO Scientific, Virgo and KAGRA Collaborations, *Open data
+  from the third observing run of LIGO, Virgo, KAGRA and GEO*, ApJS 267, 29 (2023),
+  [arXiv:2302.03676](https://arxiv.org/abs/2302.03676).
+
+The analyses of each event should also cite the LVK catalogue papers that released its data and posterior samples.
