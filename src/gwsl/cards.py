@@ -999,6 +999,16 @@ def _setup_card(item):
     return key, len(runs)
 
 
+def injection_files(root):
+    """The files of the P-P tests in a folder of results, relative to it: the set of each waveform
+    (``<event>/<waveform>/injections.json``), every injection run (``inj<N>/result.json`` and ``samples.npz``) and the
+    score of each folder of hardware (``pp.json``, ``pp.pdf``, ``stream.json``)."""
+    root = Path(root)
+    patterns = ["*/*/injections.json", "*/*/rung*/*/inj*/result.json", "*/*/rung*/*/inj*/samples.npz",
+                "*/*/rung*/*/pp.json", "*/*/rung*/*/pp.pdf", "*/*/rung*/*/stream.json"]
+    return sorted({p.relative_to(root) for pattern in patterns for p in root.glob(pattern)})
+
+
 def publish(root, repo_id, private=True, message=None, log=print):
     """Add the runs in a local folder to a dataset on Hugging Face, and remake the cards of their setups.
 
@@ -1007,6 +1017,8 @@ def publish(root, repo_id, private=True, message=None, log=print):
     together. The commit is made on top of the revision that was downloaded, so if someone else publishes to the
     dataset in the meantime it fails, and running it again remakes the cards with their runs included. A run that is
     already in the dataset at the same path is replaced. The dataset is created (private) if it does not exist.
+
+    The injections of P-P tests in the folder (``injection_files``) are added as they are, without cards.
     """
     import shutil
     import tempfile
@@ -1014,7 +1026,8 @@ def publish(root, repo_id, private=True, message=None, log=print):
     from huggingface_hub import CommitOperationAdd, HfApi, snapshot_download
 
     local = find_runs(root)
-    if not local:
+    injections = injection_files(root)
+    if not local and not injections:
         raise FileNotFoundError(f"there are no runs in {root}")
     touched = {setup_of(r) for r in local}
     api = HfApi()
@@ -1033,11 +1046,17 @@ def publish(root, repo_id, private=True, message=None, log=print):
                 if (r["dir"] / name).exists():
                     shutil.copyfile(r["dir"] / name, stage / path / name)
                     files.append(path / name)
-        build(stage, repo_id, only=touched, log=log)
-        files += [Path(*k) / name for k in sorted(touched) for name in ("card.pdf", "card.png", "README.md")]
-        files += [Path(e) / "README.md" for e in sorted({k[0] for k in touched})] + [Path("README.md"), Path("runs.csv")]
+        if local:
+            build(stage, repo_id, only=touched, log=log)
+            files += [Path(*k) / name for k in sorted(touched) for name in ("card.pdf", "card.png", "README.md")]
+            files += [Path(e) / "README.md" for e in sorted({k[0] for k in touched})]
+            files += [Path("README.md"), Path("runs.csv")]
         operations = [CommitOperationAdd(f.as_posix(), str(stage / f)) for f in files]
-        default = f"Add {_count(len(local), 'run')} to " + ", ".join("/".join(k) for k in sorted(touched))
+        operations += [CommitOperationAdd(f.as_posix(), str(Path(root) / f)) for f in injections]
+        n_injections = sum(f.name == "result.json" for f in injections)
+        parts = [f"{_count(len(local), 'run')} to " + ", ".join("/".join(k) for k in sorted(touched))] if local else []
+        parts += [f"{_count(n_injections, 'injection')} of P-P tests"] if n_injections else []
+        default = "Add " + " and ".join(parts)
         return api.create_commit(repo_id, operations, commit_message=message or default, repo_type="dataset",
                                  parent_commit=head)
 

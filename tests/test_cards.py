@@ -87,6 +87,45 @@ def test_publishing_adds_new_runs_to_those_on_the_hub_and_remakes_their_cards(tm
     assert not any("rtx-4500-ada" in p for p in paths)
 
 
+def test_publishing_injections_alone_adds_them_as_they_are_without_cards(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    from gwsl.cards import injection_files, publish
+
+    hw = tmp_path / "GW150914_095045" / "IMRPhenomD" / "rung12" / "rtx-4500-ada"
+    for i in range(2):
+        (hw / f"inj{i:03d}").mkdir(parents=True)
+        (hw / f"inj{i:03d}" / "result.json").write_text("{}")
+        np.savez(hw / f"inj{i:03d}" / "samples.npz", weights=np.ones(3))
+    (hw / "pp.json").write_text("{}")
+    (hw.parents[1] / "injections.json").write_text("{}")
+    commits = []
+
+    class Api:
+        def create_repo(self, *args, **kwargs):
+            pass
+
+        def repo_info(self, *args, **kwargs):
+            return type("Info", (), {"sha": "abc"})
+
+        def create_commit(self, repo_id, operations, commit_message, repo_type, parent_commit):
+            commits.append((commit_message, sorted(op.path_in_repo for op in operations)))
+            return "committed"
+
+    def snapshot_download(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    assert len(injection_files(tmp_path)) == 6
+    assert publish(tmp_path, "speed-limits/test", log=None) == "committed"
+    message, paths = commits[0]
+    assert message == "Add 2 injections of P-P tests"
+    assert "GW150914_095045/IMRPhenomD/injections.json" in paths
+    assert "GW150914_095045/IMRPhenomD/rung12/rtx-4500-ada/inj001/samples.npz" in paths
+    assert not any(p.endswith(("card.pdf", "runs.csv")) for p in paths)
+
+
 def test_the_reference_of_a_rung_is_the_previous_rung_of_the_same_waveform_and_event(tmp_path):
     rng = np.random.default_rng(3)
     for seed in (1, 2):
