@@ -178,8 +178,8 @@ def draw_set(event, n, snr_min=SNR_MIN, seed=SEED, log=print, waveform="IMRPheno
     ``first`` (a multiple of 256) and ``n_draws``, only the draws from ``first`` to ``first + n_draws`` are made, and
     joining the pieces in order gives the draws of the whole set.
     """
-    from .rungs import SETTINGS
     from .run import prior_of
+    from .rungs import SETTINGS
 
     prior = prior_of(event, waveform)
     simulator = Simulator(event, waveform)
