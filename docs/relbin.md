@@ -50,17 +50,19 @@ where `fiducial` holds the chirp mass, mass ratio and spins of the fiducial, and
 detector relative to the start of the segment.
 
 For a binary neutron star the tidal phase grows quickly at high frequencies, faster than the power laws allow for, so
-the bins are made narrower ($\epsilon = 0.03$ rad) and no bin is allowed to be wider than 1 Hz. For GW170817 (23 to
-2048 Hz over 128 s) this gives 2667 bins instead of 259 201 frequencies.
-
-The bins have to be this narrow because the posterior of a binary neutron star runs along a long, thin ridge in the
-chirp mass, mass ratio and effective spin, and the binned likelihood must hold along all of it, not only near the
-fiducial. With $\epsilon = 0.3$ rad and 4 Hz (564 bins) it does not: in simulated signals the binned likelihood at the
-true parameters, on the ridge, can be lower than the exact one by hundreds of nats or more, so that the sampler never
-goes there, and the P-P test of the chirp mass, mass ratio and spins fails (90% intervals hold the truth about 80% of
-the time). With the narrower bins it passes. Reweighting the samples to the exact likelihood does not show this, as it
-only weighs again the points the sampler visited. The fiducial then also holds the two tidal
+the bins are made narrower ($\epsilon = 0.3$ rad) and no bin is allowed to be wider than 4 Hz. For GW170817 (23 to
+2048 Hz over 128 s) this gives 564 bins instead of 259 201 frequencies. The fiducial then also holds the two tidal
 deformabilities, and the model is passed by name (`waveform="IMRPhenomD_NRTidalv2"`).
+
+The bins are built around the fiducial without its tides ($\Lambda_1 = \Lambda_2 = 0$, `gwsl.rungs.without_tides`). The
+tides end the waveform earlier the larger they are, so a fiducial with large tides can end below the frequencies at
+which points of the posterior with smaller tides still have signal. At the last edges of its band the ratio of the two
+waveforms is then enormous ($10^9$ and more), and the binned likelihood of those points is far below the exact one: in
+simulated signals, by hundreds of nats or more at the true parameters, so that the sampler never went there, and the
+P-P test of the chirp mass, mass ratio and spins failed (90% intervals held the truth about 80% of the time). Without
+tides the fiducial reaches the highest frequency for its masses, the binned likelihood follows the exact one along the
+whole posterior (to a few tenths of a nat), and the P-P test passes. Reweighting the samples to the exact likelihood
+does not show a problem of this kind, as it only weighs again the points the sampler visited.
 
 ## Checks
 

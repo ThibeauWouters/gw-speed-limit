@@ -88,3 +88,15 @@ def test_the_single_precision_binned_likelihood_agrees_with_the_double_precision
     for q in (p, near):
         assert single(q).dtype == jnp.float64
         assert abs(float(single(q)) - float(double(q))) < 0.05
+
+
+def test_a_fiducial_without_tides_reaches_the_highest_frequency_of_a_binary_neutron_star():
+    from gwsl.rungs import without_tides
+
+    f = jnp.linspace(300.0, 2000.0, 3401)
+    point = {"M_c": 1.188, "q": 0.3, "chi_1": 0.02, "chi_2": 0.0, "lambda_1": 2000.0, "lambda_2": 2000.0, "d_L": 40.0,
+             "iota": 0.5}
+    end = lambda p: float(f[np.flatnonzero(np.abs(np.asarray(WAVEFORMS["IMRPhenomD_NRTidalv2"](f, p, 20.0)[0])) > 0)[-1]])
+    small = {**point, "lambda_1": 300.0, "lambda_2": 100.0}
+    assert end(point) < end(small) < end(without_tides(point))
+    assert without_tides(P) == P
