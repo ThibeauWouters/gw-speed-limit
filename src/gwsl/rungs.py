@@ -62,7 +62,7 @@ SETTINGS = {
                    "refit": None},
     "IMRPhenomD_NRTidalv2": {"n_stages": 2, "sampler": {"n_live": 1000, "n_delete": 100},
                              "bank": {"step": 1e-4, "q": (0.9,), "chi": (0.0,)}, "filter": {"f_max": 1024.0, "batch": 32},
-                             "fiducial": {"lambda_1": 300.0, "lambda_2": 300.0}, "relbin": {"epsilon": 0.3, "df_max": 4.0},
+                             "fiducial": {"lambda_1": 300.0, "lambda_2": 300.0}, "relbin": {"epsilon": 0.03, "df_max": 1.0},
                              "refit": 8},
 }
 # The second rung of IMRPhenomXPHM: the fiducial of the first stage comes from the second rung of IMRPhenomD, with the
