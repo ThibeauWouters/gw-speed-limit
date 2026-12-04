@@ -687,4 +687,4 @@ def rung12(event, log_likelihood, prior, waveform="IMRPhenomD", seed=1, log=prin
 RUNGS = {"rung1": rung1, "rung2": rung2, "rung3": rung3, "rung4": rung4, "rung5": rung5, "rung6": rung6,
          "rung7": rung7, "rung8": rung8, "rung9": rung9, "rung10": rung10, "rung11": rung11,
          "rung12": rung12}
-TOP = "rung7"
+TOP = "rung12"

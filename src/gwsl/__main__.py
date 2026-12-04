@@ -201,6 +201,8 @@ def main(argv=None):
     if args.command == "catalogue":
         from .catalogue import PRESETS, run_catalogue
 
+        if args.preset and args.rung != "12":     # the settings of a preset are those of the sampler of rung 12
+            raise SystemExit(f"--preset {args.preset} is the catalogue at rung 12, not rung {args.rung}")
         preset = PRESETS[args.preset] if args.preset else {"mc_prior": "search", "settings": {}}
         settings = dict(preset["settings"])
         settings.update({k: getattr(args, k) for k in ("n_live", "n_delete", "epsilon") if getattr(args, k) is not None})
