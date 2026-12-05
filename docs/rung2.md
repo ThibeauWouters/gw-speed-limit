@@ -21,11 +21,10 @@ The analysis runs in three steps, all of which are part of its cost:
 
 Each stage is a full run of the sampler of the first rung, with the seed `seed + 1000 * stage`. The search, the work
 on the fiducial (building the summary data and refitting) and the stages are timed separately, excluding compilation,
-and their sum is the total time recorded for the run. The second rung is the top of the ladder at present, so it is
-what `gwsl run` does by default:
+and their sum is the total time recorded for the run:
 
 ```bash
-gwsl run GW150914 --seeds 1 2 3 --out results
+gwsl run GW150914 --rung 2 --seeds 1 2 3 --out results
 ```
 
 ## GW150914

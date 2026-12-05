@@ -54,6 +54,16 @@ the bins are made narrower ($\epsilon = 0.3$ rad) and no bin is allowed to be wi
 2048 Hz over 128 s) this gives 564 bins instead of 259 201 frequencies. The fiducial then also holds the two tidal
 deformabilities, and the model is passed by name (`waveform="IMRPhenomD_NRTidalv2"`).
 
+The bins are built around the fiducial without its tides ($\Lambda_1 = \Lambda_2 = 0$, `gwsl.rungs.without_tides`). The
+tides end the waveform earlier the larger they are, so a fiducial with large tides can end below the frequencies at
+which points of the posterior with smaller tides still have signal. At the last edges of its band the ratio of the two
+waveforms is then enormous ($10^9$ and more), and the binned likelihood of those points is far below the exact one: in
+simulated signals, by hundreds of nats or more at the true parameters, so that the sampler never went there, and the
+P-P test of the chirp mass, mass ratio and spins failed (90% intervals held the truth about 80% of the time). Without
+tides the fiducial reaches the highest frequency for its masses, the binned likelihood follows the exact one along the
+whole posterior (to a few tenths of a nat), and the P-P test passes. Reweighting the samples to the exact likelihood
+does not show a problem of this kind, as it only weighs again the points the sampler visited.
+
 ## Checks
 
 At the fiducial itself the ratio is constant, and the binned likelihood equals the exact one to rounding, and close to

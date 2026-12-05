@@ -51,6 +51,22 @@ class Result:
         return 1 / np.sum(self.weights ** 2)
 
 
+class IterationLimit(RuntimeError):
+    """A run that reached its largest number of iterations before its stopping rule, with what it took.
+
+    Attributes:
+        n_iterations: the iterations run.
+        time_sampling: the time they took [s], excluding compilation, as in ``Result``.
+        time_compile: the time spent compiling the sampler [s].
+        times: the time from the start of the sampling to the end of each iteration [s], for a sampler that returns to
+            Python at every iteration (``nested_sampling``), or None.
+    """
+
+    def __init__(self, n_iterations, time_sampling, time_compile, times=None):
+        super().__init__(f"the sampler reached its largest number of iterations, {n_iterations}")
+        self.n_iterations, self.time_sampling, self.time_compile, self.times = n_iterations, time_sampling, time_compile, times
+
+
 def _wrap(x, direction, t, periodic):
     """One step along a slice direction, wrapping the periodic coordinates (e.g. the polarisation angle)."""
     y = {k: x[k] + t * direction[k] for k in x}
@@ -59,7 +75,8 @@ def _wrap(x, direction, t, periodic):
     return y, True
 
 
-def nested_sampling(log_likelihood, prior, n_live=2000, n_delete=200, n_inner_per_dim=10, seed=1, stop=-3.0, log=print):
+def nested_sampling(log_likelihood, prior, n_live=2000, n_delete=200, n_inner_per_dim=10, seed=1, stop=-3.0, log=print,
+                    max_iter=None):
     """Run nested sampling for one event.
 
     Args:
@@ -72,6 +89,8 @@ def nested_sampling(log_likelihood, prior, n_live=2000, n_delete=200, n_inner_pe
         stop: the run stops once the evidence still in the live points is below exp(stop) times the evidence
             accumulated in the dead points.
         log: a function to report progress, or None.
+        max_iter: if given, the run stops after this many iterations, raising ``IterationLimit`` if its stopping rule
+            has not been met by then (to time the first iterations of a run, see ``gwsl.estimate``).
 
     Returns:
         A ``Result``.
@@ -88,8 +107,12 @@ def nested_sampling(log_likelihood, prior, n_live=2000, n_delete=200, n_inner_pe
     jax.block_until_ready(step(key, state))                     # compile, and discard the result
     time_compile = time.perf_counter() - t0
 
-    dead, n_iterations, t0 = [], 0, time.perf_counter()
-    while float(state.integrator.logZ_live - state.integrator.logZ) > stop:
+    dead, n_iterations, times, t0 = [], 0, [], time.perf_counter()
+    while float(state.integrator.logZ_live - state.integrator.logZ) > stop:     # waits for the last iteration
+        if n_iterations > 0:
+            times.append(time.perf_counter() - t0)
+        if n_iterations == max_iter:
+            raise IterationLimit(n_iterations, times[-1], time_compile, times)
         key, subkey = jax.random.split(key)
         state, info = step(subkey, state)
         dead.append(info)

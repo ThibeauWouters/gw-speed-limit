@@ -2,17 +2,19 @@ import json
 
 import numpy as np
 
-from gwsl.pp import PARAMETERS, credible_level, score
+from gwsl.pp import PARAMETERS, SCORED, credible_level, score
 
 
-def fake_set(root, n, width, rng):
+def fake_set(root, n, width, rng, waveform=None):
     """Injections whose posteriors are Gaussians of the given width about a noisy estimate of unit error."""
+    parameters = SCORED[waveform] if waveform else PARAMETERS
     for i in range(n):
-        truth = {k: rng.normal() for k in PARAMETERS}
+        truth = {k: rng.normal() for k in parameters}
         path = root / f"inj{i:03d}"
         path.mkdir(parents=True)
-        (path / "result.json").write_text(json.dumps({"injection": {"parameters": truth}}))
-        samples = {k: truth[k] + rng.normal() + width * rng.standard_normal(2000) for k in PARAMETERS}
+        info = {"injection": {"parameters": truth}, **({"waveform": waveform} if waveform else {})}
+        (path / "result.json").write_text(json.dumps(info))
+        samples = {k: truth[k] + rng.normal() + width * rng.standard_normal(2000) for k in parameters}
         np.savez(path / "samples.npz", weights=np.ones(2000), **samples)
 
 
@@ -27,3 +29,10 @@ def test_calibrated_posteriors_pass_and_too_narrow_ones_fail(tmp_path):
     good, bad = score(tmp_path / "calibrated", plot=False), score(tmp_path / "narrow", plot=False)
     assert good["n"] == 100 and good["passed"] and not bad["passed"]
     assert all(0.8 < c < 1.0 for c in good["coverage"]["90"].values())
+
+
+def test_the_parameters_scored_are_those_of_the_waveform_of_the_runs(tmp_path):
+    rng = np.random.default_rng(4)
+    for waveform in ("IMRPhenomD_NRTidalv2", "IMRPhenomXPHM-SpinTaylor"):
+        fake_set(tmp_path / waveform, 20, 1.0, rng, waveform)
+        assert list(score(tmp_path / waveform, plot=False)["p"]) == SCORED[waveform]

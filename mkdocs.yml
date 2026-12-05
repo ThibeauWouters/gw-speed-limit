@@ -24,6 +24,7 @@ plugins:
             show_source: true
 nav:
   - Introduction: index.md
+  - The ladder: ladder.md
   - The data: data.md
   - The detector response: detectors.md
   - The waveform: waveforms.md
@@ -34,19 +35,43 @@ nav:
   - The search: search.md
   - Relative binning: relbin.md
   - "Rung 2: the fiducial from the data": rung2.md
+  - "Rung 3: single precision": rung3.md
+  - "Rung 4: sampling coordinates": rung4.md
+  - "Rung 5: differential evolution": rung5.md
+  - "Rung 6: the sampler in single precision": rung6.md
+  - "Rung 7: the calibration uncertainty": rung7.md
+  - "Rung 8: compiled kernels": rung8.md
+  - "Rung 9: the work around the sampler": rung9.md
+  - "Rung 10: fewer, larger moves": rung10.md
+  - "Rung 11: adaptive blocks": rung11.md
+  - "Rung 12: the whole run compiled": rung12.md
   - Injections and the P-P test: injections.md
+  - IMRPhenomXPHM: xphm.md
+  - IMRPhenomXPHM-SpinTaylor: xphm_st.md
+  - The catalogue: catalogue.md
   - The results: results.md
+  - Timings and estimates: timing.md
+  - Running on other hardware: collaborators.md
   - Reference:
       - gwsl.data: reference/data.md
       - gwsl.detectors: reference/detectors.md
       - gwsl.waveforms: reference/waveforms.md
       - gwsl.likelihood: reference/likelihood.md
       - gwsl.prior: reference/prior.md
+      - gwsl.coordinates: reference/coordinates.md
       - gwsl.sampler: reference/sampler.md
+      - gwsl.de: reference/de.md
+      - gwsl.latent: reference/latent.md
       - gwsl.search: reference/search.md
       - gwsl.relbin: reference/relbin.md
+      - gwsl.calibration: reference/calibration.md
+      - gwsl.kernels: reference/kernels.md
       - gwsl.rungs: reference/rungs.md
       - gwsl.injections: reference/injections.md
       - gwsl.pp: reference/pp.md
+      - gwsl.xphm: reference/xphm.md
+      - gwsl.xphm_st: reference/xphm_st.md
       - gwsl.run: reference/run.md
+      - gwsl.estimate: reference/estimate.md
+      - gwsl.workflow, gwsl.compare and gwsl.release: reference/workflow.md
       - gwsl.cards: reference/cards.md
