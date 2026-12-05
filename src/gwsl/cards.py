@@ -501,7 +501,8 @@ def card(runs, folder, reference=None, rng=None, warnings=(), chosen=None):
     Jensen-Shannon divergence of all the runs together against it, its evidence, and its total time on the same
     hardware. The ``warnings`` (lines of text, e.g. flags from a comparison made elsewhere) go under what was run, in
     the colour of a warning. For IMRPhenomXPHM-SpinTaylor the card also shows the calibration of each detector under
-    the run named ``chosen`` (the folder of the run, e.g. ``seed1-escalated``; the first run if None).
+    the run named ``chosen`` (its hardware and folder, e.g. ``rtx-4500-ada/seed1-escalated``, or the folder alone where
+    the runs are on one kind of hardware; the first run if None).
     """
     import corner
     from matplotlib.lines import Line2D
@@ -523,7 +524,7 @@ def card(runs, folder, reference=None, rng=None, warnings=(), chosen=None):
     to_ref = {k: jsd(pooled[k], ref["pooled"][k]) for k in keys} if ref else None
     i = rng.choice(len(pooled["M_c"]), N_DRAWS, replace=False)
     rec = reconstruction(runs[0], {k: v[i] for k, v in pooled.items()}, rng)
-    cal_run = next((r for r in runs if Path(r["dir"]).name == chosen), runs[0])
+    cal_run = next((r for r in runs if chosen in (Path(r["dir"]).name, _hardware_name(r))), runs[0])
     cal = None
     if runs[0]["info"]["waveform"] == "IMRPhenomXPHM-SpinTaylor":
         try:
@@ -718,7 +719,8 @@ def card(runs, folder, reference=None, rng=None, warnings=(), chosen=None):
     _table(fig, W, H, cols, rows, y, row, xr + wr, fontsize=10.5)
     y += row * (K + 1) + 0.1 + 0.75
     if cal is not None:
-        name = f"seed {_seed(cal_run)}" + (" (chosen run)" if chosen is not None else "")
+        name = (f"seed {_seed(cal_run)}" + (f" on the {_chip(cal_run['info']['hardware'])}" if len(labels) > 1 else "")
+                + (" (chosen run)" if chosen is not None else ""))
         _calibration_panels(fig, box, cal, xr, y, wr, tex, _tex(name, tex), C)
 
     made = f"gwsl {__version__} ({(_commit() or 'unknown commit')[:7]})"
@@ -1027,7 +1029,7 @@ def build(root, repo_id=None, only=None, log=print, reference="rung", jobs=1, an
         folder = Path(root).joinpath(*key)
         if only is None or key in only:
             ref = lvk_reference(mine) if reference == "lvk" else find_reference(root, *key)
-            chosen = next((Path(r["dir"]).name for r in mine
+            chosen = next((_hardware_name(r) for r in mine
                            if "chosen" in annotations.get("runs", {}).get(_rel(r["dir"], root), {}).get("flags", [])),
                           None)
             todo.append((key, mine, folder, ref, annotations.get("setups", {}).get("/".join(key), []), chosen))
@@ -1227,9 +1229,23 @@ def _analysis(i):
     return a
 
 
+def _settings(i):
+    """The settings of a run, as the runs of a setup should share them. A run of IMRPhenomXPHM-SpinTaylor records
+    ``spintaylor_end`` only where it was given, so one without it took the rung's default (``root``)."""
+    s = {k: v for k, v in i["settings"].items() if k not in PER_RUN}
+    if i.get("waveform") == "IMRPhenomXPHM-SpinTaylor":
+        s.setdefault("spintaylor_end", "root")
+    return s
+
+
 CHECKS = {"data": lambda i: {k: v for k, v in i["data"].items() if k != "source"},
           "analysis settings": _analysis,
-          "sampler settings": lambda i: {k: v for k, v in i["settings"].items() if k not in PER_RUN}}
+          "sampler settings": _settings}
+
+
+def _hardware_name(run):
+    """``<hardware>/<folder>`` of a run, e.g. ``rtx-4500-ada/seed1``: its name among the runs of a setup."""
+    return f"{run['info']['hardware']['label']}/{Path(run['dir']).name}"
 
 
 def _differences(runs):

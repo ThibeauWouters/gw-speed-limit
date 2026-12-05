@@ -83,9 +83,11 @@ The hardware is the label in each run's `result.json`. The variant is the first 
 none for `seed<N>`, `escalated` for `escalated/seed<N>` (or several batches under `escalated/`), and so on for any
 other rerun, e.g. `high-precision/seed1`. `--root` is the folder the catalogue was run from, as for `summarise`.
 
-- **The cards** show the runs on the reference hardware (`rtx-4500-ada`) only, against the LVK posterior. A card is
-  remade only when the publish has a run of its setup on that hardware, so publishing runs from other hardware leaves
-  every card as it is.
+- **The cards** show the runs of every kind of hardware, each kind with its own line style, against the LVK
+  posterior; a publish remakes the card of every setup it adds a run to. The calibration panel names the chosen run
+  with its hardware. With `"cards": "reference"` in `catalogue_release/release.json` (or `--reference-only`)
+  they show the runs on the reference hardware (`rtx-4500-ada`) only, and a card is remade only when the publish has
+  a run of its setup on that hardware.
 - **`runs.csv`** has one row per run, on any hardware, with its largest JSD against the LVK and its flags
   (`jsd>50mbit`, `ess<0.9`, `detector_left_out`, `mc_rail`; `high_precision_differs` where a seed and its
   high-precision rerun disagree by more than the escalation's thresholds; `chosen`, the run the rule above picks).
@@ -102,6 +104,12 @@ rather than about 20 MB), which each run gets when it is published, or its `samp
 either. They go to the cache of `huggingface_hub`, so a
 second publish only downloads what changed. Everything is committed together on top of the revision that was
 downloaded, so if someone else publishes in the meantime the commit fails, and running it again includes their runs.
+
+`gwsl catalogue remake --repo-id speed-limits/catalogue` makes every card and README again from the dataset as it
+is, without adding runs: after a change of the cards, or of which runs they show. It downloads every `result.json`,
+`exact.npz` and `card.npz`, works out the `chosen` and `<variant>_differs` flags as a publish does, and stops if
+`runs.csv` would then differ in any way from the dataset's, so that only the cards and READMEs change; `hardware.csv`
+is left as it is. `--events` with `--out` remakes the setups of a few events into a folder, to check them first.
 
 `--out <folder>` builds the new files there and commits nothing, to look at them first. The text of the README (the
 title, the paragraph about the runs and the notes) and the likely causes of flags shown on the cards are those of our

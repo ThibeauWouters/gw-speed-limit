@@ -1,6 +1,7 @@
 {
  "title": "IMRPhenomXPHM-SpinTaylor catalogue",
  "reference_hardware": "rtx-4500-ada",
+ "cards": "all",
  "checks": {
   "high-precision": "LAL's end of the SpinTaylor inspiral"
  },

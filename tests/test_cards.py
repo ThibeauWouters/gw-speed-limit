@@ -185,3 +185,15 @@ def test_a_record_without_the_window_power_or_the_lvk_prior_is_the_same_analysis
     lvk = {"data": {}, "settings": {}, "analysis": {**analysis, "window_power": {"applied": True, "reason": "GWTC-2.1"}}}
     assert _differences([{"dir": Path("a"), "info": old}, {"dir": Path("b"), "info": new}]) == []
     assert _differences([{"dir": Path("a"), "info": old}, {"dir": Path("c"), "info": lvk}]) == ["analysis settings"]
+
+
+def test_a_spintaylor_run_without_its_end_of_the_inspiral_recorded_took_the_default():
+    from gwsl.cards import _differences
+
+    info = {"waveform": "IMRPhenomXPHM-SpinTaylor", "data": {}, "analysis": {},
+            "settings": {"seed": 1, "n_live": 4096, "spintaylor_end": "root"}}
+    without = {**info, "settings": {"seed": 1, "n_live": 4096}}
+    lal = {**info, "settings": {"seed": 1, "n_live": 4096, "spintaylor_end": "lal"}}
+    runs = lambda *infos: [{"dir": Path(f"seed{k}"), "info": i} for k, i in enumerate(infos)]
+    assert _differences(runs(info, without)) == []
+    assert _differences(runs(without, lal)) == ["sampler settings"]
