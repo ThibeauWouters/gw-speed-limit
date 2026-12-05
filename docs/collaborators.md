@@ -118,8 +118,8 @@ gwsl catalogue publish cat --repo-id speed-limits/catalogue --jobs 8
 - `reweight` computes the exact likelihood of each posterior and runs on the CPU (`--jobs` is not needed; it uses the
   threads of the machine). Only reweighted runs are published.
 - `catalogue publish` adds your runs to `runs.csv` and compares each with our run of the same event and seed in
-  `hardware.csv` (ln Z, the speed-up and the largest Jensen-Shannon divergence between the two posteriors). The cards
-  of the catalogue show our reference runs only, so your runs do not change them. `--out <folder>` builds the new
+  `hardware.csv` (ln Z, the speed-up and the largest Jensen-Shannon divergence between the two posteriors). Your runs
+  also go on the cards of their setups, with their own line style. `--out <folder>` builds the new
   files without committing anything, to look at them first.
 
 The rest of the workflow (the second seed, the escalation of the events whose seeds disagree, the comparison with the

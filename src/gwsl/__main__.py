@@ -8,6 +8,7 @@
     gwsl catalogue --class BBH --out results            analyse every event of a class in one process (resumable)
     gwsl catalogue compare|escalate|summarise ...       the workflow of a catalogue (see gwsl.workflow)
     gwsl catalogue publish cat --repo-id <namespace>/<name>   add a catalogue's runs to a dataset (see gwsl.release)
+    gwsl catalogue remake --repo-id <namespace>/<name>        make every card of a catalogue's dataset again
     gwsl catalogue --preset default --waveform IMRPhenomXPHM-SpinTaylor --out results     the catalogue's settings
     gwsl reweight results                               reweight the runs of a catalogue to the exact likelihood (CPU)
     gwsl estimate <run>/result.json                     estimate the time of the same run on this device (see gwsl.estimate)
@@ -152,6 +153,20 @@ def main(argv=None):
                          "catalogue)")
     release.add_argument("--causes", help="a JSON file of the likely cause of the flags of each event, for the cards "
                          "(default: those of our catalogue)")
+    release.add_argument("--reference-only", action="store_true", help="the cards show the runs on the reference "
+                         "hardware only (default: those of every hardware, as our catalogue's settings have it)")
+    remake = actions.add_parser("remake", help="make every card and README of a catalogue's dataset on Hugging Face "
+                                "again from the dataset as it is, leaving its runs, runs.csv and hardware.csv as they "
+                                "are (see gwsl.release.remake)")
+    remake.add_argument("--repo-id", required=True, help="the Hugging Face dataset, e.g. speed-limits/catalogue")
+    remake.add_argument("--out", help="build the files in this folder and commit nothing")
+    remake.add_argument("--events", nargs="+", help="only the setups of these events, to check a remake (needs --out)")
+    remake.add_argument("--jobs", type=int, default=1, help="make the cards in this many processes (default 1)")
+    remake.add_argument("--message", help="the commit message")
+    remake.add_argument("--reference", choices=["lvk", "rung"], default="lvk",
+                        help="the grey reference of each card: the LVK posterior (default) or the previous rung")
+    remake.add_argument("--reference-only", action="store_true", help="the cards show the runs on the reference "
+                        "hardware only (default: those of every hardware, as our catalogue's settings have it)")
     reweight = commands.add_parser("reweight", help="reweight the runs of a catalogue folder to the exact likelihood, "
                                    "on the CPU, skipping those already done (see gwsl.reweight)")
     reweight.add_argument("folder", help="the folder of the catalogue (with catalogue.json)")
@@ -297,11 +312,21 @@ def _workflow(args):
 
         text = {"title": args.title, "reference_hardware": args.reference_hardware,
                 "about": args.about and Path(args.about).read_text(), "notes": args.notes and Path(args.notes).read_text(),
-                "causes": args.causes and json.loads(Path(args.causes).read_text())}
+                "causes": args.causes and json.loads(Path(args.causes).read_text()),
+                "cards": "reference" if args.reference_only else None}
         if not args.repo_id and not args.out:
             raise SystemExit("gwsl catalogue publish: give --repo-id, or --out to build without committing")
         result = publish(args.folder, args.repo_id, args.root, args.out, args.jobs, args.message, args.reference,
                          download=bool(args.repo_id), log=log, **text)
+        print(result if not args.out else f"{len(result)} files in {args.out}", flush=True)
+        return
+    if args.action == "remake":
+        from .release import remake
+
+        if args.events and not args.out:
+            raise SystemExit("gwsl catalogue remake: --events needs --out (a remake of some events is a check)")
+        result = remake(args.repo_id, args.out, args.jobs, args.reference, args.message, args.events, log=log,
+                        cards="reference" if args.reference_only else None)
         print(result if not args.out else f"{len(result)} files in {args.out}", flush=True)
         return
     if args.action == "compare":

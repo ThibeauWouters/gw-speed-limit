@@ -1,6 +1,7 @@
 """A catalogue as a dataset on Hugging Face: its runs, cards and tables, in the layout of ``gwsl.cards``.
 
     gwsl catalogue publish cat --repo-id speed-limits/catalogue
+    gwsl catalogue remake --repo-id speed-limits/catalogue
 
 The folder of a catalogue (``gwsl.workflow``) holds folders of runs, each with ``catalogue.json``, ``exact.json``
 (``gwsl reweight``) and ``comparison.json`` (``gwsl catalogue compare``): ``seed<N>`` for the default settings,
@@ -12,9 +13,11 @@ The folder of a catalogue (``gwsl.workflow``) holds folders of runs, each with `
 under the hardware it ran on (``hardware.label`` of its ``result.json``), with ``-<variant>`` from the first folder
 under the root of the catalogue (none for ``seed<N>``).
 
-The cards and the READMEs show the runs on the reference hardware (``rtx-4500-ada``) only. The card of a setup is
-remade only when the publish holds a run of it on that hardware, so a publish of runs on other hardware leaves every
-card as it was. Every run, on any hardware, is a row of ``runs.csv``, with what the comparison with the LVK says of it:
+The cards show the runs of every kind of hardware, each with its own line style (``cards: "all"`` in the release's
+settings): a publish remakes the card of every setup it adds a run to. With ``cards: "reference"`` they show the runs
+on the reference hardware (``rtx-4500-ada``) only, and a card is remade only when the publish holds a run of it on that
+hardware, so a publish of runs on other hardware leaves every card as it was. ``remake`` makes every card and README
+again from the dataset as it is, e.g. after a change of the cards or of that setting. Every run, on any hardware, is a row of ``runs.csv``, with what the comparison with the LVK says of it:
 its largest JSD against the LVK (``jsd_lvk_max_mbit``, ``jsd_lvk_param``) and its ``flags`` (``gwsl.workflow``):
 
 - ``jsd>50mbit``, ``ess<0.9``, ``detector_left_out``, ``mc_rail``: as ``gwsl.workflow.run_flags``;
@@ -53,15 +56,19 @@ HARDWARE_COLUMNS = ["event", "waveform", "rung", "hardware", "seed", "variant", 
                     "reference_time_total", "speed_up", "jsd_max_mbit", "jsd_param", "path"]
 
 
-def release(title=None, about=None, notes=None, causes=None, reference_hardware=None):
-    """The text and settings of a release: those of our catalogue (``catalogue_release/``) unless given."""
+def release(title=None, about=None, notes=None, causes=None, reference_hardware=None, cards=None):
+    """The text and settings of a release: those of our catalogue (``catalogue_release/``) unless given. ``cards``:
+    the runs on the cards, ``all`` (every kind of hardware) or ``reference`` (the reference hardware only)."""
     settings = json.loads((TEXT / "release.json").read_text())
+    cards = cards or settings.get("cards", "reference")
+    if cards not in ("all", "reference"):
+        raise ValueError(f"cards is 'all' or 'reference', not {cards!r}")
     return {"title": title or settings["title"],
             "about": (about if about is not None else (TEXT / "about.md").read_text()).strip(),
             "notes": notes if notes is not None else (TEXT / "notes.md").read_text(),
             "causes": causes if causes is not None else settings["causes"],
             "reference_hardware": reference_hardware or settings["reference_hardware"],
-            "checks": settings["checks"]}
+            "all_hardware": cards == "all", "checks": settings["checks"]}
 
 
 def local_runs(folder, root=".", log=print):
@@ -245,13 +252,16 @@ def hardware_rows(stage, pairs, todo, previous, reference):
     return rows
 
 
-def hardware_section(rows, reference):
+def hardware_section(rows, reference, all_hardware=False):
     """The section of the dataset's README on the runs on other hardware, from the rows of ``hardware.csv`` ("" if
-    there are none)."""
+    there are none). ``all_hardware``: whether the cards and tables show the runs of every kind of hardware."""
     if not rows:
         return ""
+    shown = ("The cards and the tables above show the runs of every kind of hardware, each kind with its own line style "
+             f"on the cards; the reference hardware is `{reference}`." if all_hardware else
+             f"The cards and the tables above show the runs on the reference hardware (`{reference}`) only.")
     lines = ["## Other hardware", "",
-             (f"The cards and the tables above show the runs on the reference hardware (`{reference}`) only. The runs on "
+             (f"{shown} The runs on "
              "other hardware are in the same folders, under their own hardware label, and in `runs.csv`. "
              "`hardware.csv` compares each of them with the run of the same seed and settings on the reference "
              "hardware (or with the chosen run where there is none): ln Z under the exact likelihood "
@@ -299,7 +309,8 @@ def _download(repo_id, revision, patterns):
 def publish(folder, repo_id=None, root=".", out=None, jobs=1, message=None, reference="lvk", private=True,
             download=True, log=print, **text):
     """Add the runs of the folder of a catalogue to a dataset on Hugging Face, remaking the cards of the setups with
-    a new run on the reference hardware, the READMEs, ``runs.csv`` and ``hardware.csv``.
+    a new run (on any hardware, or with ``cards: "reference"`` on the reference hardware), the READMEs, ``runs.csv``
+    and ``hardware.csv``.
 
     Only what the cards and tables need is downloaded: every ``result.json`` and ``exact.npz`` of the dataset, its
     ``runs.csv`` and ``hardware.csv``, and the posteriors of the runs on the cards to be remade and of the runs to be
@@ -316,7 +327,7 @@ def publish(folder, repo_id=None, root=".", out=None, jobs=1, message=None, refe
         jobs: processes for the cards.
         reference: the grey reference of the cards, ``lvk`` (the LVK posterior) or ``rung`` (``gwsl.cards``).
         download: False to build from the local runs alone, without reading the dataset (with ``out``).
-        text: ``title``, ``about``, ``notes``, ``causes``, ``reference_hardware`` (see ``release``).
+        text: ``title``, ``about``, ``notes``, ``causes``, ``reference_hardware``, ``cards`` (see ``release``).
 
     Returns:
         The commit, or with ``out`` the list of the files that would be committed.
@@ -329,7 +340,8 @@ def publish(folder, repo_id=None, root=".", out=None, jobs=1, message=None, refe
     local = local_runs(folder, root, log)
     if not local:
         raise FileNotFoundError(f"there are no reweighted runs in {folder}")
-    remade = {setup_of(r) for r in local if r["info"]["hardware"]["label"] == hw}
+    all_hw = text["all_hardware"]
+    remade = {setup_of(r) for r in local if all_hw or r["info"]["hardware"]["label"] == hw}
     head = None
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(out) if out else Path(tmp)
@@ -363,7 +375,8 @@ def publish(folder, repo_id=None, root=".", out=None, jobs=1, message=None, refe
         todo = [(a, b) for a, b in pairs
                 if _rel(a["dir"], stage) in mine or (b is not None and _rel(b["dir"], stage) in mine)
                 or _rel(a["dir"], stage) not in {row["path"] for row in previous_hw}]
-        need = {_rel(r["dir"], stage) for r in runs if setup_of(r) in remade and r["info"]["hardware"]["label"] == hw}
+        need = {_rel(r["dir"], stage) for r in runs
+                if setup_of(r) in remade and (all_hw or r["info"]["hardware"]["label"] == hw)}
         need |= {_rel(r["dir"], stage) for pair in todo for r in pair if r is not None}
         missing = sorted(p for p in need if not has_posterior(stage / p))
         if missing:
@@ -382,10 +395,10 @@ def publish(folder, repo_id=None, root=".", out=None, jobs=1, message=None, refe
                         _link(snapshot / p / name, stage / p / name)
         annotations = annotate(stage, local, previous, remade, text)
         rows = hardware_rows(stage, pairs, mine, previous_hw, hw)
-        notes = hardware_section(rows, hw) + ("\n" + text["notes"] if rows and text["notes"] else text["notes"])
+        notes = hardware_section(rows, hw, all_hw) + ("\n" + text["notes"] if rows and text["notes"] else text["notes"])
         setups = cards.build(stage, repo_id, only=remade, log=log, reference=reference, jobs=jobs,
-                             annotations=annotations, hardware=hw, title=text["title"], about=text["about"],
-                             notes=notes, window_note=False)
+                             annotations=annotations, hardware=None if all_hw else hw, title=text["title"],
+                             about=text["about"], notes=notes, window_note=False)
         cards.write_runs(stage, find_runs(stage), annotations)
         files = [Path(r["path"]) / name for r in local for name in DATA if (stage / r["path"] / name).exists()]
         files += [Path(*k) / name for k in sorted(remade) for name in ("card.pdf", "card.png", "README.md")]
@@ -393,7 +406,7 @@ def publish(folder, repo_id=None, root=".", out=None, jobs=1, message=None, refe
         for run, _ in pairs:
             others.setdefault(setup_of(run), []).append(run)
         touched = remade | {setup_of(r) for r in local}
-        for key in sorted(k for k in others if k in touched):
+        for key in sorted(k for k in others if k in touched and not all_hw):   # with all_hw, the card shows them
             folder_ = stage.joinpath(*key)
             ref_runs = next((s["runs"] for s in setups if (s["event"], s["waveform"], s["rung"]) == key), [])
             if ref_runs:
@@ -416,6 +429,103 @@ def publish(folder, repo_id=None, root=".", out=None, jobs=1, message=None, refe
         labels = sorted({r["info"]["hardware"]["label"] for r in local})
         default = (f"Add {_count(len(local), 'run')} ({', '.join(labels)}) of "
                    f"{_count(len({r['info']['event'] for r in local}), 'event')}")
+        operations = [CommitOperationAdd(f.as_posix(), str((stage / f).resolve())) for f in files]
+        return api.create_commit(repo_id, operations, commit_message=message or default, repo_type="dataset",
+                                 parent_commit=head)
+
+
+def remake(repo_id, out=None, jobs=1, reference="lvk", message=None, events=None, log=print, **text):
+    """Make every card and README of a dataset again from the dataset as it is, without adding runs: after a change of
+    the cards, or of which runs they show (``cards`` in the release's settings).
+
+    Only what the cards need is downloaded, at one revision: every ``result.json``, ``exact.npz`` and ``card.npz``
+    (``samples.npz`` where a run has no ``card.npz``), ``runs.csv`` and ``hardware.csv``. The rows of ``runs.csv`` are
+    kept, and the ``chosen`` and ``<variant>_differs`` flags, with the warnings on the cards that come with them, are
+    worked out again as a publish does (``annotate``); the remake stops if ``runs.csv`` would then differ from the
+    dataset's, so that it changes the cards and READMEs and nothing else. ``hardware.csv`` is left as it is. The cards,
+    the READMEs of the setups and events and the dataset's README are committed together on top of the revision that
+    was downloaded, so a publish in the meantime makes the commit fail.
+
+    Args:
+        repo_id: the dataset, e.g. ``speed-limits/catalogue``.
+        out: a folder to build the files in, without committing them (by default a temporary folder, and a commit).
+        jobs: processes for the cards.
+        reference: the grey reference of the cards, ``lvk`` or ``rung`` (``gwsl.cards``).
+        message: the commit message.
+        events: only the setups of these events, to check a remake (with ``out``; the dataset's README then lists only
+            them).
+        text: ``title``, ``about``, ``notes``, ``causes``, ``reference_hardware``, ``cards`` (see ``release``).
+
+    Returns:
+        The commit, or with ``out`` the list of the files that would be committed.
+    """
+    from huggingface_hub import HfApi
+
+    if events and not out:
+        raise ValueError("a remake of some events only is a check: give a folder to build in (out)")
+    log = log or (lambda m: None)
+    text = release(**text)
+    hw, all_hw = text["reference_hardware"], text["all_hardware"]
+    api = HfApi()
+    head = api.repo_info(repo_id, repo_type="dataset").sha
+    prefixes = [f"{e}/" for e in events] if events else [""]
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(out) if out else Path(tmp)
+        stage.mkdir(parents=True, exist_ok=True)
+        log(f"downloading the runs of {repo_id} at {head[:10]}")
+        data = _download(repo_id, head, [f"{p}*/*/*/seed*/{name}" for p in prefixes
+                                         for name in ("result.json", "exact.npz", CARD_DATA)] + ["runs.csv", "hardware.csv"])
+        previous, previous_hw = _read_csv(data / "runs.csv"), _read_csv(data / "hardware.csv")
+        if events:
+            previous = [r for r in previous if r["event"] in events]
+            previous_hw = [r for r in previous_hw if r["event"] in events]
+        for p in data.glob("*/*/*/*/seed*/*"):
+            if p.name in DATA:
+                _link(p, stage / p.relative_to(data))
+        runs = find_runs(stage)
+        missing = sorted(_rel(r["dir"], stage) for r in runs if not has_posterior(r["dir"]))
+        if missing:
+            log(f"downloading the samples.npz of {_count(len(missing), 'run')} without {CARD_DATA}")
+            samples = _download(repo_id, head, [f"{p}/samples.npz" for p in missing])
+            for p in missing:
+                _link(samples / p / "samples.npz", stage / p / "samples.npz")
+        remade = {setup_of(r) for r in runs}
+        log(f"{_count(len(runs), 'run')} in {_count(len(remade), 'setup')}")
+        annotations = annotate(stage, [], previous, remade, text)
+        cards.write_runs(stage, runs, annotations)
+        ours = _read_csv(stage / "runs.csv")
+        same = ours == previous
+        if same and not events:
+            same = (stage / "runs.csv").read_bytes() == (data / "runs.csv").read_bytes()
+        if not same:
+            mine = {r["path"]: r for r in ours}
+            changed = [r["path"] for r in previous if mine.get(r["path"]) != r] or ["(the order or the columns)"]
+            raise ValueError(f"the remade runs.csv differs from the dataset's in {_count(len(changed), 'run')}, e.g. "
+                             f"{changed[:3]}: the remake would change more than the cards")
+        notes = hardware_section(previous_hw, hw, all_hw)
+        notes += "\n" + text["notes"] if previous_hw and text["notes"] else text["notes"]
+        setups = cards.build(stage, repo_id, log=log, reference=reference, jobs=jobs, annotations=annotations,
+                             hardware=None if all_hw else hw, title=text["title"], about=text["about"], notes=notes,
+                             window_note=False)
+        cards.write_runs(stage, runs, annotations)          # the dataset's: dataset_card writes only those on the cards
+        if not all_hw:
+            others = {}
+            for r in runs:
+                if r["info"]["hardware"]["label"] != hw:
+                    others.setdefault(setup_of(r), []).append(r)
+            for s in setups:
+                key = (s["event"], s["waveform"], s["rung"])
+                if key in others:
+                    _setup_readme(s["folder"], s["runs"], others[key], hw)
+        keys = sorted({(s["event"], s["waveform"], s["rung"]) for s in setups})
+        files = [Path(*k) / name for k in keys for name in ("card.pdf", "card.png", "README.md")]
+        files += [Path(e) / "README.md" for e in sorted({k[0] for k in keys})] + [Path("README.md")]
+        if out:
+            log(f"{_count(len(files), 'file')} to commit, in {stage}")
+            return files
+        from huggingface_hub import CommitOperationAdd
+
+        default = "Remake the cards with the runs of every hardware" if all_hw else "Remake the cards"
         operations = [CommitOperationAdd(f.as_posix(), str((stage / f).resolve())) for f in files]
         return api.create_commit(repo_id, operations, commit_message=message or default, repo_type="dataset",
                                  parent_commit=head)
