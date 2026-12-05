@@ -340,6 +340,9 @@ def precessing_binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, e
     fiducial_pieces = _precessing_pieces if pieces is None else pieces
     h_f, tp_f, tc_f = (np.asarray(x) for x in fiducial_pieces(fid, jnp.asarray(f), f_ref))
     h_fe, tp_fe, tc_fe = (np.asarray(x) for x in fiducial_pieces(fid, f_e, f_ref))
+    # a fiducial whose waveform is not finite would make every summary datum, and so every likelihood, NaN
+    if not all(np.isfinite(x).all() for x in (h_f, tp_f, tc_f, h_fe, tp_fe, tc_fe)):
+        raise FloatingPointError(f"the waveform of the fiducial of relative binning is not finite: {fiducial}")
     h_max = np.abs(h_f).max(axis=1, keepdims=True)
     h_floor = lambda h: h / np.where(np.abs(h) > 0, np.abs(h), 1.0) * (np.abs(h) + H_FLOOR * h_max)
     h_f, h_fe = h_floor(h_f), h_floor(h_fe)

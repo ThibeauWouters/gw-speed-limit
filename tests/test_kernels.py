@@ -232,3 +232,23 @@ def test_the_precessing_kernel_called_from_jax_on_the_gpu_is_that_of_the_cpu():
     assert np.median(d) < 1e-3 and np.max(d) < 5e-2
     d = np.abs(shift["gpu"] - shift["cpu"])
     assert np.median(d) < 1e-6 and np.max(d) < 5e-5
+
+
+def test_the_spintaylor_pieces_are_finite_where_two_roots_of_the_msa_cubic_coincide():
+    # The first fiducial of a run on GW190403_051519 (from the aligned-spin stages: tilts of 1e-3 and pi - 1e-3), a
+    # heavy source that takes the MSA angles. Two roots of the cubic of the spin magnitude coincide at some
+    # frequencies, where the Jacobi sn is at its limit m = 1; the twist was NaN there, and so the likelihood.
+    from gwsl.kernels.precessing import spintaylor_pieces
+
+    fiducial = {"M_c": 57.69474973704341, "q": 0.13491871162084687, "d_L": 3487.272461220904,
+                "ra": 4.030964330714124, "dec": 0.7858802013514179, "psi": 1.7800933246263833,
+                "t_c": 0.05908722911878907, "a_1": 0.9025757469123861, "tilt_1": 0.001, "a_2": 0.48862429797649387,
+                "tilt_2": 3.1405926535897932, "phi_12": 0.0, "phi_jl": 0.0, "theta_jn": 2.2433049641190275}
+    f = np.arange(20.0, 448.0 + 1e-9, 0.25)
+    pieces = spintaylor_pieces(20.0, 0.25, 448.0)
+    h, t_plus, t_cross = pieces(fiducial, f, 5.0)
+    assert all(np.isfinite(x).all() for x in (h, t_plus, t_cross))
+    # and the polarisations are close to those of a source with its tilts moved by 1e-4, where the roots are apart
+    h_2, t_plus_2, _ = pieces({**fiducial, "tilt_1": 0.0011}, f, 5.0)
+    h_plus, h_plus_2 = np.sum(h * t_plus, axis=0), np.sum(h_2 * t_plus_2, axis=0)
+    assert np.max(np.abs(h_plus - h_plus_2)) < 0.1 * np.max(np.abs(h_plus_2))

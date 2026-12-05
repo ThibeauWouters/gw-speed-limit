@@ -109,10 +109,18 @@ GWSL_HD void msa_hoist(Msa* r) {
 
 // sn(u | m)^2 from the arithmetic-geometric mean (gsl_sf_elljac_e): one sine and cosine, then multiplications,
 // additions and divisions. The input is m1 = 1 - m, so that m1 keeps its precision for m near 1. The loop stops at
-// GSL's tolerance: 5 steps for m1 = 1e-2, 7 for m1 = 1e-12, 10 for m1 = 1e-100.
+// GSL's tolerance: 5 steps for m1 = 1e-2, 7 for m1 = 1e-12 (and below 2 DBL_EPSILON, GSL's limit of m = 1).
 constexpr int AGM_STEPS = 10;
 
 GWSL_HD double jacobi_sn2(double u, double m1) {
+    // GSL's limit m = 1 (|m - 1| < 2 DBL_EPSILON): sn = tanh(u). The mean below does not converge there (nu stays 0)
+    // and gives 0 / 0. It is reached where two roots of the cubic of the spin magnitude coincide, S3^2 = S_-^2, as for
+    // spins almost along the orbital angular momentum with the secondary's opposite (e.g. the first fiducial of a weak
+    // event, which has tilts of 1e-3 and pi - 1e-3).
+    if (m1 < 4.440892098500626e-16) {
+        const double t = tanh(u);
+        return t * t;
+    }
     double mu[AGM_STEPS + 1], nu[AGM_STEPS + 1];
     mu[0] = 1.0;
     nu[0] = sqrt(m1);

@@ -201,6 +201,8 @@ def spintaylor_pieces(f_min, delta_f, f_top, tolerance=SPINTAYLOR_TOLERANCE, end
         if entry(ctypes.c_int(1), pointer(params), ctypes.c_int(len(f)), pointer(f), ctypes.c_double(f_ref),
                  pointer(settings), pointer(out), pointer(ok)) != 0:
             raise RuntimeError("the SpinTaylor pieces kernel failed")
+        if not ok[0]:      # the kernel then gives zeros, which relative binning cannot divide by
+            raise RuntimeError(f"no SpinTaylor waveform for the fiducial {p}")
         z = out[..., 0] + 1j * out[..., 1]
         return z[0], z[1], z[2]
 
