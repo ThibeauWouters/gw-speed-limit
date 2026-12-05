@@ -4,6 +4,7 @@ grid, legends without frames) and one colour per role, read from ``style/colours
 Text is set with LaTeX if a ``latex`` binary is on the path, and with matplotlib's Computer Modern otherwise (set
 ``GWSL_USETEX`` to 0 or 1 to force either). The two render slightly differently.
 """
+import functools
 import os
 import re
 import shutil
@@ -38,8 +39,21 @@ def use_style(tex=None):
     plt.rcParams["text.usetex"] = tex
     if tex:
         plt.rcParams["text.latex.preamble"] = r"\usepackage{amsmath,amssymb}"
+        _cache_font_encodings()
     else:
         plt.rcParams.update({"font.family": "serif", "font.serif": ["cmr10", "DejaVu Serif"], "mathtext.fontset": "cm",
                              "axes.formatter.use_mathtext": True, "axes.unicode_minus": False})
     plt.rcParams["figure.facecolor"] = "w"
     return plt
+
+
+def _cache_font_encodings():
+    """Keep the font encodings that matplotlib reads for LaTeX text. Each piece of text has its own fonts, and each
+    font reads and parses its encoding file (``dviread._parse_enc``) again, which takes most of the time of saving a
+    figure with a lot of text (about 2 s of each of the two saves of a card). The encoding depends only on the file, so
+    it is kept once read; with a matplotlib that has no ``_parse_enc``, nothing changes."""
+    from matplotlib import dviread
+
+    parse = getattr(dviread, "_parse_enc", None)
+    if parse is not None and not hasattr(parse, "cache_info"):
+        dviread._parse_enc = functools.lru_cache(maxsize=None)(parse)

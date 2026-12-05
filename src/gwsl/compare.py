@@ -103,16 +103,18 @@ def exact_draws(run, s=None):
     """5000 draws of the posterior of a run under the exact likelihood (``exact.npz``), or of its own posterior if it
     has not been reweighted: a dict of the headline parameters."""
     run = Path(run)
-    if s is None:
-        s, w = samples(run)
-    else:
-        w = None
+    if s is None:                       # the rows of the posterior alone, from card.npz where the run has one
+        from .posterior import read
+
+        x, w, exact = read(run, SAMPLE_KEYS)
+        x["chi_eff"], x["chi_p"] = effective_spins(x["q"], x["a_1"], x["a_2"], x["tilt_1"], x["tilt_2"])
+        pick = np.random.default_rng(0).choice(len(w), N_DRAWS, p=w if exact else w / w.sum())
+        return {k: x[k][pick] for k in PARAMS}
     if (run / "exact.npz").exists():
         e = np.load(run / "exact.npz")
         pick = e["index"][np.random.default_rng(0).choice(len(e["index"]), N_DRAWS, p=e["weights"])]
     else:
-        if w is None:
-            _, w = samples(run)
+        _, w = samples(run)
         pick = np.random.default_rng(0).choice(len(w), N_DRAWS, p=w)
     return {k: s[k][pick] for k in PARAMS}
 

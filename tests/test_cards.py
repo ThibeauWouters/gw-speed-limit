@@ -47,6 +47,24 @@ def test_the_jensen_shannon_divergence_is_small_for_the_same_distribution_and_on
     assert jsd(rng.normal(size=5000), 100 + rng.normal(size=5000)) > 0.99
 
 
+def test_the_density_estimates_of_the_jensen_shannon_divergence_are_those_of_scipy():
+    from scipy.stats import gaussian_kde
+
+    def scipy_jsd(a, b, n_grid=300):
+        grid = np.linspace(min(a.min(), b.min()), max(a.max(), b.max()), n_grid)
+        p, q = gaussian_kde(a)(grid), gaussian_kde(b)(grid)
+        p, q = p / p.sum(), q / q.sum()
+        m = (p + q) / 2
+        kl = lambda u, v: np.sum(u[u > 0] * np.log2(u[u > 0] / v[u > 0]))
+        return 0.5 * kl(p, m) + 0.5 * kl(q, m)
+
+    rng = np.random.default_rng(4)
+    narrow = lambda: np.concatenate([rng.normal(-3, 0.01, 2500), rng.normal(3, 0.01, 2500)])   # two narrow modes
+    for a, b in [(rng.normal(size=5000), rng.normal(0.1, 1.1, size=5000)), (rng.exponential(size=5000),
+                 rng.exponential(1.2, size=5000)), (narrow(), narrow()), (rng.uniform(size=5000), rng.normal(size=5000))]:
+        assert abs(jsd(a, b) - scipy_jsd(a, b)) < 1e-5        # bits: a hundredth of a millibit
+
+
 def test_publishing_adds_new_runs_to_those_on_the_hub_and_remakes_their_cards(tmp_path, monkeypatch):
     import shutil
 
