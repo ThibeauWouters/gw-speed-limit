@@ -45,7 +45,12 @@ LINESTYLES = ["-", "--", ":", "-."]   # one per kind of hardware; each run has i
 N_DRAWS = 200          # posterior draws for the waveform reconstruction
 N_CALIBRATION = 200    # posterior draws for the calibration of the detectors (IMRPhenomXPHM-SpinTaylor)
 N_JSD = 5000           # equal-weight samples per run for the Jensen-Shannon divergences
+KDE_REFINE = 16        # the fine grid of the density estimates of the JSDs: at least this many nodes per interval
+KDE_STEP = 1 / 40      # and a spacing of at most this fraction of the bandwidth
 JSD_UNIT = ("mbit", 1e3)               # the unit the card quotes the Jensen-Shannon divergences in, per bit
+CARD_DPI = 110         # the resolution of card.png
+CALIBRATION_CHUNK = 25                 # the posterior draws whose calibration is worked out together
+THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")   # set to 1 in the processes
 
 
 def find_runs(root):
@@ -75,18 +80,14 @@ def parameters(waveform):
 
 def load_samples(run, keys=PARAMETERS):
     """The samples of the physical parameters of a run (``t_c`` in ms), and their normalised weights: those of the
-    exact likelihood where the run has been reweighted to it (``exact.npz``). For a precessing waveform every sampled
+    exact likelihood where the run has been reweighted to it (``exact.npz``), from ``card.npz`` where the run has one
+    (``gwsl.posterior``). For a precessing waveform every sampled
     parameter is kept (the reconstruction needs them), with chi_eff and chi_p."""
+    from .posterior import read
     from .rungs import PRECESSING_PARAMETERS
 
     precessing = "chi_eff" in keys
-    with np.load(run["dir"] / "samples.npz") as z:
-        x = {k: np.asarray(z[k], dtype=float) for k in (PRECESSING_PARAMETERS if precessing else keys)}
-        w = np.asarray(z["weights"], dtype=float)
-    if (run["dir"] / "exact.npz").exists():
-        with np.load(run["dir"] / "exact.npz") as e:
-            x = {k: v[e["index"]] for k, v in x.items()}
-            w = np.asarray(e["weights"], dtype=float)
+    x, w, _ = read(run["dir"], PRECESSING_PARAMETERS if precessing else keys)
     if precessing:
         x["chi_eff"], x["chi_p"] = effective_spins(x)
     if "t_c" in x:
@@ -123,14 +124,12 @@ def equal_weight(x, w, n, rng):
 
 def jsd(a, b, n_grid=300):
     """The Jensen-Shannon divergence between the distributions of two sets of samples [bits], from Gaussian kernel
-    density estimates."""
-    from scipy.stats import gaussian_kde
-
+    density estimates (those of scipy's ``gaussian_kde``, with Scott's bandwidth) on ``n_grid`` points spanning both
+    sets (``kde_on_grid``)."""
     lo, hi = min(a.min(), b.min()), max(a.max(), b.max())
     if hi <= lo:
         return 0.0
-    grid = np.linspace(lo, hi, n_grid)
-    p, q = gaussian_kde(a)(grid), gaussian_kde(b)(grid)
+    p, q = kde_on_grid(a, lo, hi, n_grid), kde_on_grid(b, lo, hi, n_grid)
     p, q = p / p.sum(), q / q.sum()
     m = (p + q) / 2
 
@@ -140,6 +139,36 @@ def jsd(a, b, n_grid=300):
 
     return 0.5 * kl(p, m) + 0.5 * kl(q, m)
 
+
+def kde_on_grid(x, lo, hi, n_grid=300):
+    """The Gaussian kernel density estimate of the samples x (scipy's ``gaussian_kde``: Scott's bandwidth, the
+    standard deviation with one degree of freedom less) at ``np.linspace(lo, hi, n_grid)``, for samples within
+    [lo, hi]. Rather than a sum over every sample at every point, the samples are shared linearly between the nodes
+    of a finer grid, whose every ``refine``-th node is a point of the coarse grid (``refine`` at least ``KDE_REFINE``,
+    and such that the spacing is at most ``KDE_STEP`` of the bandwidth), and the counts are convolved with the kernel;
+    the error is of order (spacing / bandwidth)^2 / 8 of the density, below 1e-4. For a set without spread it falls
+    back to scipy, which then fails as before."""
+    from scipy.signal import oaconvolve
+
+    x = np.asarray(x, float)
+    n = len(x)
+    sigma = np.std(x, ddof=1) * n ** -0.2
+    if not sigma > 0:
+        from scipy.stats import gaussian_kde
+
+        return gaussian_kde(x)(np.linspace(lo, hi, n_grid))
+    refine = max(KDE_REFINE, int(np.ceil((hi - lo) / (n_grid - 1) / (KDE_STEP * sigma))))
+    m = (n_grid - 1) * refine + 1
+    step = (hi - lo) / (m - 1)
+    u = np.clip((x - lo) / step, 0, m - 1)
+    j = np.minimum(np.floor(u).astype(int), m - 2)
+    t = u - j
+    counts = np.bincount(j, 1 - t, m) + np.bincount(j + 1, t, m)
+    half = min(m - 1, int(np.ceil(10 * sigma / step)))
+    offsets = step * np.arange(-half, half + 1)
+    kernel = np.exp(-0.5 * (offsets / sigma) ** 2) / (np.sqrt(2 * np.pi) * sigma * n)
+    density = oaconvolve(counts, kernel, mode="full")[half:half + m]
+    return np.maximum(density[::refine], 0.0)
 
 
 def reconstruction(run, draws, rng):
@@ -314,6 +343,7 @@ def calibration_draws(run, n, rng):
     from .calibration import SHIFT_MAX, calibrated, draw_nodes, event_calibration, spline_basis, variances
     from .data import frequency_domain, recorded_window_power
     from .likelihood import N_PHASE
+    from .posterior import read
     from .run import finite_detectors, get_event
     from .rungs import PRECESSING_PARAMETERS
 
@@ -326,14 +356,9 @@ def calibration_draws(run, n, rng):
     if prior is None:
         return None
     fd = frequency_domain(event, rule=recorded_window_power(info, "none"))
-    z = np.load(Path(run["dir"]) / "samples.npz")
-    if (Path(run["dir"]) / "exact.npz").exists():
-        e = np.load(Path(run["dir"]) / "exact.npz")
-        pick = e["index"][rng.choice(len(e["index"]), n, p=e["weights"])]
-    else:
-        w = np.asarray(z["weights"], float)
-        pick = rng.choice(len(w), n, p=w / w.sum())
-    r = kernel_responses(info, event, fd, {k: np.asarray(z[k], float)[pick] for k in PRECESSING_PARAMETERS})
+    x, w, exact = read(run["dir"], PRECESSING_PARAMETERS)
+    pick = rng.choice(len(w), n, p=w if exact else w / w.sum())
+    r = kernel_responses(info, event, fd, {k: v[pick] for k, v in x.items()})
     fc = calibrated(fd, prior)
     phases = 2 * np.pi * np.arange(N_PHASE) / N_PHASE
     e = np.exp(1j * np.arange(1, 5)[:, None] * phases[None, :])                        # (4, phases)
@@ -345,42 +370,61 @@ def calibration_draws(run, n, rng):
         host[name] = (np.conj(np.asarray(fc.data[name])) * weight, weight, basis, np.asarray(variances(prior, [name])),
                       pairs)
     out = {name: np.empty((n, 2, len(prior[name]["f"]))) for name in event.detectors}
-    for i in range(n):
+    for first in range(0, n, CALIBRATION_CHUNK):
+        part = slice(first, min(first + CALIBRATION_CHUNK, n))
         log_l, conditional = 0.0, {}
         for d, name in enumerate(event.detectors):
             data, weight, basis, s2, pairs = host[name]
-            x = r[i, d]                                                                 # (4, n_freq)
+            x = r[part, d]                                                              # (draws, 4, n_freq)
             nodes = basis.shape[1]
-            g0 = (np.conj(x) * weight) @ x.T
-            log_l = log_l + np.real((x @ data) @ e) - 0.5 * np.real(np.einsum("an,ab,bn->n", np.conj(e), g0, e))
-            y = (x * data) @ basis
-            gram = (np.conj(x).T[:, :, None] * x.T[:, None, :] * weight[:, None, None]).reshape(len(weight), 16)
-            zz = e.T @ y
-            t = (basis.T @ gram).reshape(nodes, 4, 4)                                   # (nodes, a, b)
-            q = (pairs.T @ gram).reshape(nodes, nodes, 4, 4).transpose(2, 3, 0, 1)      # (a, b, nodes, nodes)
-            ww = np.conj(e)[:, None, :] * e[None, :, :]
-            hh = np.real(np.einsum("abn,jab->nj", ww, t))
-            hq = np.real(np.einsum("abn,abjk->njk", ww, q))
-            term, ok, means, covs = 0.0, True, [], []
+            c = len(x)
+            # the products over frequency as real matrix products, with the draws stacked into the matrices
+            gram = (np.conj(x)[:, :, None] * x[:, None, :] * weight).reshape(c * 16, -1)  # (draws x (a, b), n_freq)
+            g0 = gram.sum(axis=-1).reshape(c, 4, 4)
+            log_l = log_l + np.real((x @ data) @ e) - 0.5 * np.real(np.einsum("ap,nab,bp->np", np.conj(e), g0, e))
+            y = ((x * data).reshape(c * 4, -1) @ basis).reshape(c, 4, nodes)
+            zz = np.einsum("ap,naj->npj", e, y)
+            ww = (np.conj(e)[:, None, :] * e[None, :, :]).reshape(16, -1)                # ((a, b), phases)
+
+            gram_re, gram_im = np.ascontiguousarray(gram.real), np.ascontiguousarray(gram.imag)
+            table = np.concatenate([basis, pairs], axis=1)                              # (n_freq, nodes + nodes^2)
+            re = (gram_re @ table).reshape(c, 16, -1).transpose(1, 0, 2).reshape(16, -1)
+            im = (gram_im @ table).reshape(c, 16, -1).transpose(1, 0, 2).reshape(16, -1)
+            # Re sum_ab ww[ab, p] (gram @ table)[n, ab, :], as (draws, phases, columns of the table)
+            both = (ww.real.T @ re - ww.imag.T @ im).reshape(-1, c, nodes + nodes ** 2).transpose(1, 0, 2)
+            hh = both[..., :nodes]                                                      # (draws, phases, nodes)
+            hq = both[..., nodes:].reshape(c, -1, nodes, nodes)                         # (draws, phases, nodes, nodes)
+            term, ok, means, ms = 0.0, True, [], []
             for g, v in ((np.real(zz) - hh, s2[:nodes]), (-np.imag(zz), s2[nodes:])):
-                m = hq + np.diag(1 / v)[None]
-                cov = np.linalg.inv(m)
-                cov = (cov + np.swapaxes(cov, 1, 2)) / 2
-                mean = np.einsum("pjk,pk->pj", cov, g)
+                m = hq + np.diag(1 / v)
+                mean = np.linalg.solve(m, g[..., None])[..., 0]
                 logdet = np.linalg.slogdet(m)[1]
-                term = term + 0.5 * np.einsum("pj,pj->p", g, mean) - 0.5 * logdet - 0.5 * np.sum(np.log(v))
-                good = np.max(np.abs(mean) / np.sqrt(v)[None], axis=1) < SHIFT_MAX
+                term = term + 0.5 * np.einsum("npj,npj->np", g, mean) - 0.5 * logdet - 0.5 * np.sum(np.log(v))
+                good = np.max(np.abs(mean) / np.sqrt(v), axis=-1) < SHIFT_MAX
                 ok = ok & good
-                means.append(np.where(good[:, None], mean, np.nan))
-                covs.append(cov)
+                means.append(np.where(good[..., None], mean, np.nan))
+                ms.append(m)
             log_l = log_l + np.where(ok & np.isfinite(term), term, 0.0)
-            conditional[name] = (np.concatenate(means, axis=1), np.stack(covs, axis=1))
-        if not np.all(np.isfinite(log_l)):
-            log_l = np.zeros(N_PHASE)
-        draw, _ = draw_nodes(log_l, conditional, prior, rng)
-        for name in event.detectors:
-            out[name][i] = draw[name]
+            conditional[name] = (np.concatenate(means, axis=-1), np.stack(ms, axis=2))
+        for i in range(part.stop - part.start):
+            row = log_l[i] if np.all(np.isfinite(log_l[i])) else np.zeros(N_PHASE)
+            draw, _ = draw_nodes(row, {name: (mean[i], _Covariances(m[i])) for name, (mean, m) in conditional.items()},
+                                 prior, rng)
+            for name in event.detectors:
+                out[name][part.start + i] = draw[name]
     return prior, out
+
+
+class _Covariances:
+    """The covariances of the calibration at the nodes at each phase, worked out only at the phase that is drawn:
+    indexing gives the inverses of the two precision matrices at that phase (``draw_nodes`` reads one phase)."""
+
+    def __init__(self, precision):
+        self.precision = precision                                                      # (phases, 2, nodes, nodes)
+
+    def __getitem__(self, j):
+        cov = np.linalg.inv(self.precision[j])
+        return (cov + np.swapaxes(cov, -1, -2)) / 2
 
 
 def _whiten(x, i0, norm, n):
@@ -694,8 +738,24 @@ def card(runs, folder, reference=None, rng=None, warnings=(), chosen=None):
              color=C["reference"], va="bottom", linespacing=1.5)
     folder.mkdir(parents=True, exist_ok=True)
     fig.savefig(folder / "card.pdf", bbox_inches=None)
-    fig.savefig(folder / "card.png", dpi=110, bbox_inches=None)
+    if not png_from_pdf(folder / "card.pdf", folder / "card.png", CARD_DPI):
+        fig.savefig(folder / "card.png", dpi=CARD_DPI, bbox_inches=None)
     plt.close(fig)
+
+
+def png_from_pdf(pdf, png, dpi):
+    """Render the page of a PDF as a PNG with poppler's ``pdftoppm``, if it is installed: a card's text is set with
+    LaTeX, and drawing it again for the PNG takes longer than rendering the PDF. Returns whether the PNG was made."""
+    import shutil
+    import subprocess
+
+    exe = shutil.which("pdftoppm")
+    if exe is None:
+        return False
+    png = Path(png)
+    done = subprocess.run([exe, "-png", "-r", str(dpi), "-singlefile", str(pdf), str(png.with_suffix(""))],
+                          check=False, capture_output=True)
+    return done.returncode == 0 and png.exists()
 
 
 def _calibration_panels(fig, box, cal, x0, y0, width, tex, name, C):
@@ -974,12 +1034,22 @@ def build(root, repo_id=None, only=None, log=print, reference="rung", jobs=1, an
         setups.append({"event": key[0], "waveform": key[1], "rung": key[2], "runs": mine, "folder": folder,
                        "hardware": _by_hardware(mine)})
     if jobs > 1:
+        import os
         from multiprocessing import get_context
 
-        with get_context("spawn").Pool(jobs) as pool:
-            for key, n in pool.imap_unordered(_setup_card, todo):
-                if log:
-                    log(f"{'/'.join(key)}: {_count(n, 'run')}")
+        # one thread of linear algebra in each process (unless set otherwise): a card is faster on one thread than on
+        # several, and the processes already use the cores
+        threads = {k: os.environ.get(k) for k in THREAD_VARIABLES}
+        os.environ.update({k: v or "1" for k, v in threads.items()})
+        try:
+            with get_context("spawn").Pool(jobs) as pool:
+                for key, n in pool.imap_unordered(_setup_card, todo):
+                    if log:
+                        log(f"{'/'.join(key)}: {_count(n, 'run')}")
+        finally:
+            for k, v in threads.items():
+                if v is None:
+                    os.environ.pop(k, None)
     else:
         for item in todo:
             if log:
@@ -1013,7 +1083,7 @@ def publish(root, repo_id, private=True, message=None, log=print):
     """Add the runs in a local folder to a dataset on Hugging Face, and remake the cards of their setups.
 
     The local folder only needs to hold the new runs. The other runs of the same setups are downloaded from the
-    dataset, the cards of those setups are remade from all of them, and the new runs and the cards are committed
+    dataset (their ``card.npz`` where they have one, see ``gwsl.posterior``, else their ``samples.npz``), the cards of those setups are remade from all of them, and the new runs and the cards are committed
     together. The commit is made on top of the revision that was downloaded, so if someone else publishes to the
     dataset in the meantime it fails, and running it again remakes the cards with their runs included. A run that is
     already in the dataset at the same path is replaced. The dataset is created (private) if it does not exist.
@@ -1024,6 +1094,9 @@ def publish(root, repo_id, private=True, message=None, log=print):
     import tempfile
 
     from huggingface_hub import CommitOperationAdd, HfApi, snapshot_download
+
+    from .posterior import CARD_DATA, has_posterior
+    from .posterior import write as write_card_data
 
     local = find_runs(root)
     injections = injection_files(root)
@@ -1036,16 +1109,25 @@ def publish(root, repo_id, private=True, message=None, log=print):
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
         previous = {(e, w, f"rung{int(r.removeprefix('rung')) - 1}") for e, w, r in touched}
-        patterns = ["*/*/*/*/seed*/result.json", *(f"{'/'.join(k)}/*/seed*/samples.npz" for k in touched | previous)]
+        setups = ["/".join(k) for k in touched | previous]
+        patterns = ["*/*/*/*/seed*/result.json", *(f"{k}/*/seed*/{n}" for k in setups for n in ("exact.npz", CARD_DATA))]
         snapshot_download(repo_id, repo_type="dataset", revision=head, local_dir=stage, allow_patterns=patterns)
+        # samples.npz only for the runs of those setups without card.npz (see gwsl.posterior)
+        lacking = sorted({r["dir"].relative_to(stage).as_posix() for r in find_runs(stage)
+                          if "/".join(setup_of(r)) in setups and not has_posterior(r["dir"])})
+        if lacking:
+            snapshot_download(repo_id, repo_type="dataset", revision=head, local_dir=stage,
+                              allow_patterns=[f"{p}/samples.npz" for p in lacking])
         files = []
         for r in local:
             path = r["dir"].relative_to(root)
             (stage / path).mkdir(parents=True, exist_ok=True)
-            for name in ("result.json", "samples.npz", "exact.npz"):
+            for name in ("result.json", "samples.npz", "exact.npz", CARD_DATA):
                 if (r["dir"] / name).exists():
                     shutil.copyfile(r["dir"] / name, stage / path / name)
                     files.append(path / name)
+            if not (stage / path / CARD_DATA).exists() and write_card_data(stage / path) is not None:
+                files.append(path / CARD_DATA)
         if local:
             build(stage, repo_id, only=touched, log=log)
             files += [Path(*k) / name for k in sorted(touched) for name in ("card.pdf", "card.png", "README.md")]

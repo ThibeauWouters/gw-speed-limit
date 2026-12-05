@@ -73,7 +73,7 @@ This adds every run of the catalogue that is done and reweighted to the dataset,
 datasets (`gwsl.cards`):
 
 ```
-<event>/<waveform>/<rung>/<hardware>/seed<N>[-<variant>]/{result.json,samples.npz,exact.npz}
+<event>/<waveform>/<rung>/<hardware>/seed<N>[-<variant>]/{result.json,samples.npz,exact.npz,card.npz}
 <event>/<waveform>/<rung>/{card.pdf,card.png,README.md}
 <event>/README.md
 README.md, runs.csv, hardware.csv
@@ -94,8 +94,12 @@ other rerun, e.g. `high-precision/seed1`. `--root` is the folder the catalogue w
   hardware (or with the chosen run where there is none): ln Z under the exact likelihood and its difference, the total
   time and the speed-up, and the largest JSD between the two posteriors. The README sums it up per hardware.
 
-Only what is needed is downloaded: every `result.json` and `exact.npz` of the dataset, its tables, and the samples of
-the runs on the cards being remade or being compared across hardware. They go to the cache of `huggingface_hub`, so a
+Only what is needed is downloaded: every `result.json` and `exact.npz` of the dataset, its tables, and the posteriors
+of the runs on the cards being remade or being compared across hardware. A run's posterior is its `card.npz`
+(`gwsl.posterior`: the rows of `samples.npz` that the exact reweighting keeps, in the physical parameters, about 0.5 MB
+rather than about 20 MB), which each run gets when it is published, or its `samples.npz` where it has none
+(`scripts/backfill_card_data.py` adds `card.npz` to the runs published before it existed). A card is the same from
+either. They go to the cache of `huggingface_hub`, so a
 second publish only downloads what changed. Everything is committed together on top of the revision that was
 downloaded, so if someone else publishes in the meantime the commit fails, and running it again includes their runs.
 

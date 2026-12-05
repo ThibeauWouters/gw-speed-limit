@@ -7,7 +7,7 @@ The folder of a catalogue (``gwsl.workflow``) holds folders of runs, each with `
 ``escalated/seed<N>`` (or several batches under ``escalated/``) and any other rerun in ``<variant>/seed<N>`` (e.g.
 ``high-precision/seed1``). Each run that is done and reweighted goes in the dataset at
 
-    <event>/<waveform>/<rung>/<hardware>/seed<N>[-<variant>]/{result.json,samples.npz,exact.npz}
+    <event>/<waveform>/<rung>/<hardware>/seed<N>[-<variant>]/{result.json,samples.npz,exact.npz,card.npz}
 
 under the hardware it ran on (``hardware.label`` of its ``result.json``), with ``-<variant>`` from the first folder
 under the root of the catalogue (none for ``seed<N>``).
@@ -40,9 +40,11 @@ import numpy as np
 
 from . import cards
 from .cards import _count, _rel, _total, evidence, find_runs, setup_of, variant
+from .posterior import CARD_DATA, has_posterior
+from .posterior import write as write_card_data
 
 TEXT = Path(__file__).parent / "catalogue_release"
-DATA = ("result.json", "samples.npz", "exact.npz")
+DATA = ("result.json", "samples.npz", "exact.npz", "card.npz")
 MEANING = {"ess<0.9": "the ESS fraction of the reweighting to the exact likelihood is below 0.9",
            "detector_left_out": "a detector of the LVK analysis has no usable data here",
            "mc_rail": "over 1% of the posterior lies in the outer 1% of the chirp-mass prior (the LVK's range)"}
@@ -300,8 +302,9 @@ def publish(folder, repo_id=None, root=".", out=None, jobs=1, message=None, refe
     a new run on the reference hardware, the READMEs, ``runs.csv`` and ``hardware.csv``.
 
     Only what the cards and tables need is downloaded: every ``result.json`` and ``exact.npz`` of the dataset, its
-    ``runs.csv`` and ``hardware.csv``, and the samples of the runs on the cards to be remade and of the runs to be
-    compared across hardware. Everything is committed together on top of the revision that was downloaded, so if
+    ``runs.csv`` and ``hardware.csv``, and the posteriors of the runs on the cards to be remade and of the runs to be
+    compared across hardware (``card.npz``, see ``gwsl.posterior``, or ``samples.npz`` where a run has none). Each new
+    run gets its ``card.npz``, which is committed with it. Everything is committed together on top of the revision that was downloaded, so if
     someone else publishes in the meantime the commit fails, and running it again includes their runs.
 
     Args:
@@ -352,6 +355,8 @@ def publish(folder, repo_id=None, root=".", out=None, jobs=1, message=None, refe
             for name in DATA:
                 if (Path(r["dir"]) / name).exists():
                     _link(Path(r["dir"]) / name, target / name)
+            if not (target / CARD_DATA).exists():
+                write_card_data(target)
         mine = {r["path"] for r in local}
         runs = find_runs(stage)
         pairs = _pairs(runs, hw)
@@ -360,14 +365,21 @@ def publish(folder, repo_id=None, root=".", out=None, jobs=1, message=None, refe
                 or _rel(a["dir"], stage) not in {row["path"] for row in previous_hw}]
         need = {_rel(r["dir"], stage) for r in runs if setup_of(r) in remade and r["info"]["hardware"]["label"] == hw}
         need |= {_rel(r["dir"], stage) for pair in todo for r in pair if r is not None}
-        missing = sorted(p for p in need if not (stage / p / "samples.npz").exists())
+        missing = sorted(p for p in need if not has_posterior(stage / p))
         if missing:
             if head is None:
-                raise FileNotFoundError(f"samples.npz missing from {len(missing)} runs, e.g. {missing[0]}")
-            log(f"downloading the samples of {_count(len(missing), 'run')}")
-            snapshot = _download(repo_id, head, [f"{p}/samples.npz" for p in missing])
-            for p in missing:
-                _link(snapshot / p / "samples.npz", stage / p / "samples.npz")
+                raise FileNotFoundError(f"the posterior (card.npz or samples.npz) is missing from "
+                                        f"{_count(len(missing), 'run')}, e.g. {missing[0]}")
+            # card.npz where the dataset has it (a few hundred kB), else samples.npz (about 20 MB)
+            for name in (CARD_DATA, "samples.npz"):
+                todo_ = [p for p in missing if not has_posterior(stage / p)]
+                if not todo_:
+                    break
+                log(f"downloading {name} of {_count(len(todo_), 'run')}")
+                snapshot = _download(repo_id, head, [f"{p}/{name}" for p in todo_])
+                for p in todo_:
+                    if (snapshot / p / name).exists():
+                        _link(snapshot / p / name, stage / p / name)
         annotations = annotate(stage, local, previous, remade, text)
         rows = hardware_rows(stage, pairs, mine, previous_hw, hw)
         notes = hardware_section(rows, hw) + ("\n" + text["notes"] if rows and text["notes"] else text["notes"])
@@ -375,7 +387,7 @@ def publish(folder, repo_id=None, root=".", out=None, jobs=1, message=None, refe
                              annotations=annotations, hardware=hw, title=text["title"], about=text["about"],
                              notes=notes, window_note=False)
         cards.write_runs(stage, find_runs(stage), annotations)
-        files = [Path(r["path"]) / name for r in local for name in DATA if (Path(r["dir"]) / name).exists()]
+        files = [Path(r["path"]) / name for r in local for name in DATA if (stage / r["path"] / name).exists()]
         files += [Path(*k) / name for k in sorted(remade) for name in ("card.pdf", "card.png", "README.md")]
         others = {}
         for run, _ in pairs:
