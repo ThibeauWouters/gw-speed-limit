@@ -1,18 +1,17 @@
 # Running on other hardware
 
 This page is for collaborators who run the ladder and the catalogue on their own GPUs (an A100, an H100, ...) and add
-the results to our datasets on Hugging Face, so that every device is measured in the same way. It is written for one
-round of runs from a fixed version of the code, the tag `collaborators-2026-12.1`, and will be replaced once the code
-is released more generally.
+the results to our datasets on Hugging Face, so that every device is measured in the same way. It uses the code on
+`main`; every run records the commit it was made with.
 
-The tag `collaborators-2026-12.1` replaces `collaborators-2026-12`, under which the catalogue ran at rung 7 rather than
-rung 12 and stopped on the settings of the sampler. Runs of the ladder made from the first tag are fine and need not
-be repeated; for the catalogue, update the clone (`git fetch --tags && git checkout collaborators-2026-12.1`) and
-reinstall as below.
+The first round of runs was made from the tags `collaborators-2026-12` and `collaborators-2026-12.1`. Runs of the ladder
+from either are fine and need not be repeated, and so are runs of the catalogue from the second; to move an existing
+clone to `main`, update it (`git fetch && git checkout main && git pull`) and reinstall as below. (Under the first tag
+the catalogue ran at rung 7 rather than rung 12 and stopped on the settings of the sampler.)
 
 In short:
 
-1. install the code from the tag, which compiles the kernels for your GPU;
+1. install the code, which compiles the kernels for your GPU;
 2. make a Hugging Face token that can read the data and write the results;
 3. run the ladder and publish it;
 4. run the catalogue and publish it.
@@ -26,10 +25,10 @@ toolkit, i.e. `nvcc` together with its headers (on a cluster usually `module loa
 environment only works while that environment is active). The repository is private for now, so you also need access
 to it on GitHub.
 
-Install from a clone of the tag, in editable mode, so that every run records the commit of the code it was made with:
+Install from a clone, in editable mode, so that every run records the commit of the code it was made with:
 
 ```bash
-git clone --branch collaborators-2026-12.1 https://github.com/speed-limits/gw-speed-limit.git
+git clone https://github.com/speed-limits/gw-speed-limit.git
 cd gw-speed-limit
 python3.11 -m venv .venv && source .venv/bin/activate
 export CUDACXX=$CUDA_HOME/bin/nvcc           # the nvcc of the CUDA 12 toolkit
