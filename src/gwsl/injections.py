@@ -10,6 +10,7 @@ the parameters of the draw and with a phase drawn uniformly, which the likelihoo
 aligned-spin models (``gwsl.waveforms.WAVEFORMS``) the phase multiplies the whole waveform, and for
 IMRPhenomXPHM-SpinTaylor (``gwsl.xphm_st``) each mode by exp(i m' phase), as in the likelihood. It is built on the frequencies of the
 segment from half a hertz below the band, where it is switched on with a half-cosine, up to the Nyquist frequency.
+Each detector's signal is multiplied by an independent draw from its calibration prior before adding noise.
 The noise has independent real and imaginary parts in each frequency bin, with variance S / (4 df) each, wherever the
 design curve is defined (aLIGO for the LIGO detectors, AdV for Virgo). Both are transformed to a time series of the length, sampling rate and start of the segment.
 
@@ -25,6 +26,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .calibration import event_calibration, factor, spline_basis
 from .data import frequency_domain
 from .detectors import OMEGA_EARTH, detector, project, response, sidereal_time
 from .search import matched_filter, template_bank
@@ -88,6 +90,43 @@ class Simulator:
         elif waveform not in WAVEFORMS:
             raise NotImplementedError(f"injections of {waveform} are not simulated")
         self._signal = jax.jit(self._signal_fn)
+        self._calibration_prior = None
+        self._calibration_bases = {}
+
+    def draw_calibration(self, seed, i):
+        """Draw independent amplitude and phase nodes per detector in fractional units and radians.
+
+        Stream 2 leaves the source, phase and noise streams unchanged. Store absolute node values,
+        including prior means, in JSON-compatible form.
+        """
+        if self._calibration_prior is None:
+            self._calibration_prior = event_calibration(self.event)
+        rng = np.random.default_rng([seed, 2, i])
+        nodes = {}
+        for det in self.event.detectors:
+            p = self._calibration_prior[det]
+            nodes[det] = {"f": p["f"].tolist(),
+                          "amplitude": rng.normal(p["mu_A"], p["sigma_A"]).tolist(),
+                          "phase": rng.normal(p["mu_phi"], p["sigma_phi"]).tolist()}
+        return nodes
+
+    def apply_calibration(self, h, calibration):
+        """Return K(f) h(f), holding K constant outside the node range as in the likelihood."""
+        if set(calibration) != set(self.event.detectors):
+            raise ValueError("calibration and event detectors differ")
+        out = {}
+        for det in self.event.detectors:
+            nodes = calibration[det]
+            f, amp, phase = (np.asarray(nodes[k], float) for k in ("f", "amplitude", "phase"))
+            if (f.ndim != 1 or f.size < 4 or amp.shape != f.shape or phase.shape != f.shape
+                    or not np.isfinite([f, amp, phase]).all() or f[0] <= 0 or not (np.diff(f) > 0).all()):
+                raise ValueError(f"invalid calibration nodes for {det}")
+            key = tuple(f)
+            if key not in self._calibration_bases:
+                self._calibration_bases[key] = spline_basis(self.f[self.on], f)
+            out[det] = h[det].copy()
+            out[det][self.on] *= factor(self._calibration_bases[key], amp, phase)
+        return out
 
     def _polarisations(self, f, p, phase):
         """h_+ and h_x at the frequencies f, for the reference phase ``phase``, and whether the waveform could be
@@ -137,26 +176,40 @@ class Simulator:
             out[det] = sigma * (rng.standard_normal(len(self.f)) + 1j * rng.standard_normal(len(self.f)))
         return out
 
-    def event_with(self, parameters, phase, rng):
+    def event_with(self, parameters, phase, rng, calibration=None):
         """A copy of the event with the strain of a signal in noise, and the design PSD.
 
         Args:
             parameters: the physical parameters of the signal (as for the likelihood).
             phase: the phase of the signal [rad].
             rng: the random number generator of the noise.
+            calibration: absolute calibration nodes per detector, or None for a nominal response.
         """
-        h, n = self.signal(parameters, phase), self.noise(rng)
+        h = self.signal(parameters, phase)
+        if calibration is not None:
+            h = self.apply_calibration(h, calibration)
+        return self._event_from_signal(h, rng)
+
+    def _event_from_signal(self, h, rng):
+        """Add independent noise after calibration, before the analysis windows the time-domain data."""
+        n = self.noise(rng)
         strain = {det: (np.fft.irfft((h[det] + n[det]) * self.rate, self.n), self.t_start, self.rate)
                   for det in self.event.detectors}
         psd = {det: (self.f, np.where(self.psd[det] > 0, self.psd[det], np.inf)) for det in self.event.detectors}
         return replace(self.event, strain=strain, psd=psd, info={**self.event.info, "simulated": True})
 
 
-def optimal_snr(simulator, parameters):
+def optimal_snr(simulator, parameters, phase=0.0, calibration=None):
     """The optimal network signal-to-noise ratio of a signal in the band of the analysis, without the window, where the
     design curve is defined (not at the Nyquist frequency)."""
+    h = simulator.signal(parameters, phase)
+    if calibration is not None:
+        h = simulator.apply_calibration(h, calibration)
+    return _network_snr(simulator, h)
+
+
+def _network_snr(simulator, h):
     s = simulator.event.settings
-    h = simulator.signal(parameters, 0.0)
     rho2 = 0.0
     for det in simulator.event.detectors:
         band = (simulator.f >= s["f_min"][det]) & (simulator.f <= s["f_max"][det]) & (simulator.psd[det] > 0)
@@ -171,7 +224,7 @@ def draw_set(event, n, snr_min=SNR_MIN, seed=SEED, log=print, waveform="IMRPheno
     number of the draw), and the first ``n`` whose search signal-to-noise ratio is at least ``snr_min`` are kept.
 
     Returns:
-        The kept injections, and a record of every draw: its number, physical parameters, phase, optimal and search
+        The kept injections, and a record of every draw: its number, physical parameters, phase, calibration, optimal and search
         signal-to-noise ratios, and whether it was kept. An injection is rebuilt from its record with ``rebuild``.
 
     The draws come in batches of 256, each seeded by its first draw, so that a long set can be drawn in pieces: with
@@ -210,12 +263,15 @@ def draw_set(event, n, snr_min=SNR_MIN, seed=SEED, log=print, waveform="IMRPheno
 def _draw(simulator, bank, search, parameters, seed, i, snr_min):
     rng = np.random.default_rng([seed, 1, i])
     phase = 2 * np.pi * rng.random()
-    event = simulator.event_with(parameters, phase, rng)
+    calibration = simulator.draw_calibration(seed, i)
+    h = simulator.apply_calibration(simulator.signal(parameters, phase), calibration)
+    event = simulator._event_from_signal(h, rng)
     s = event.settings
     fd = frequency_domain(event)
     rho2, _ = matched_filter(fd, event.detectors, s["trigger_time"] - fd.t_start, s["f_ref"], **search)(*bank)
     snr = float(np.sqrt(np.max(np.asarray(rho2).sum(axis=1))))
-    return {"draw": i, "parameters": parameters, "phase": phase, "snr_optimal": optimal_snr(simulator, parameters),
+    return {"draw": i, "parameters": parameters, "phase": phase, "calibration": calibration,
+            "snr_optimal": _network_snr(simulator, h),
             "snr_search": snr, "kept": snr >= snr_min}
 
 
@@ -231,4 +287,4 @@ def rebuild(event, record, seed=SEED, waveform="IMRPhenomD", simulator=None):
         simulator = _SIMULATOR[0]
     rng = np.random.default_rng([seed, 1, record["draw"]])
     rng.random()
-    return simulator.event_with(record["parameters"], record["phase"], rng)
+    return simulator.event_with(record["parameters"], record["phase"], rng, record["calibration"])
