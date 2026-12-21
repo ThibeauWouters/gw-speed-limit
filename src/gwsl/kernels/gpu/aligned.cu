@@ -6,13 +6,16 @@
 
 namespace gwsl {
 
+// W: the waveform (tables.h), NRTidalWaveform or NSBHWaveform
+template <class W>
 __global__ void likelihood_kernel(Tables t, const float* params, int n, float* memory, float* out, float* out_shift) {
     const int lane = threadIdx.x % 32;
     const int j = blockIdx.x * WARPS + threadIdx.x / 32;
     if (j >= n) return;                                   // the whole warp leaves together
     const float* p = params + N_PARAMETERS * j;
     Workspace ws = workspace(t, memory + (size_t)j * workspace_size(t));
-    Waveform w = setup_waveform(t, p);
+    W w;
+    setup_waveform(t, p, w);
     float sum = 0.0f;
     for (int e = lane; e < t.n_edges; e += 32) sum += edge(t, w, e, ws.edges + 2 * e);
     float s = linear_free_shift(t, warp_sum(sum));
@@ -41,7 +44,8 @@ static ffi::Error likelihood_cuda(cudaStream_t stream, ffi::ScratchAllocator scr
     if (n == 0) return ffi::Error::Success();
     auto memory = scratch.Allocate(sizeof(float) * (size_t)n * workspace_size(t), sizeof(float));
     if (!memory.has_value()) return ffi::Error::Internal("could not allocate the workspace");
-    likelihood_kernel<<<(n + WARPS - 1) / WARPS, 32 * WARPS, 0, stream>>>(
+    auto kernel = t.waveform == IMRPHENOMNSBH ? likelihood_kernel<NSBHWaveform> : likelihood_kernel<NRTidalWaveform>;
+    kernel<<<(n + WARPS - 1) / WARPS, 32 * WARPS, 0, stream>>>(
         t, params.typed_data(), n, static_cast<float*>(*memory), log_likelihood->typed_data(), shift->typed_data());
     cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));

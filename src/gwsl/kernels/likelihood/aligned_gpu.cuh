@@ -413,17 +413,24 @@ __device__ __forceinline__ void scalar_stage(const Chart& c, const Tables& t, G&
     float p[N_PARAMETERS];
     chart_intrinsic(c, u, p);
     if (warp == 0) {
-        Waveform w = setup_waveform<PHASE_PART>(t, p);
-        if (w.kind == IMRPHENOMNSBH) {
-            g.phase[lane].nsbh = w.nsbh.phase;
+        if (t.waveform == IMRPHENOMNSBH) {
+            NSBHWaveform w;
+            setup_waveform<PHASE_PART>(t, p, w);
+            g.phase[lane].nsbh = w.model.phase;
         } else {
+            NRTidalWaveform w;
+            setup_waveform<PHASE_PART>(t, p, w);
             g.phase[lane].model = w.model;
             g.powers[lane] = mass_powers(w.model.bbh);
         }
+    } else if (t.waveform == IMRPHENOMNSBH) {
+        NSBHWaveform w;
+        setup_waveform<AMPLITUDE_PART>(t, p, w);
+        g.amplitude[lane].nsbh = w.model.amplitude;
     } else {
-        Waveform w = setup_waveform<AMPLITUDE_PART>(t, p);
-        if (w.kind == IMRPHENOMNSBH) g.amplitude[lane].nsbh = w.nsbh.amplitude;
-        else g.amplitude[lane].model = w.model;
+        NRTidalWaveform w;
+        setup_waveform<AMPLITUDE_PART>(t, p, w);
+        g.amplitude[lane].model = w.model;
     }
 }
 
@@ -550,6 +557,59 @@ __device__ __forceinline__ void window_gather(const StageTables& s, int d, const
     __syncwarp();
 }
 
+// The waveform of a slot at the powers p of an edge, with the set-up in registers: the stores to the scratch in
+// slot_edges do not then make the compiler read it again
+struct SlotNRTidal {
+    const NRTidal &wp, &wa;
+    const PhenomD bp, ba;
+    const MassPowers m;
+    const bool tidal, merger_ringdown;
+    __device__ __forceinline__ SlotNRTidal(const Tables& t, const StageTables& s, const NRTidal& phase,
+                                           const NRTidal& amplitude, const MassPowers& powers)
+        : wp(phase), wa(amplitude), bp(phase.bbh), ba(amplitude.bbh), m(powers), tidal(t.waveform == IMRPHENOMD_NRTIDALV2),
+          merger_ringdown(!(s.f_max < bp.f2 && s.f_max < ba.f4)) {}
+    __device__ __forceinline__ void operator()(const float* p, float* amplitude, float* phase) const {
+        if (tidal) nrtidal_fast(wp, wa, m, p, amplitude, phase, merger_ringdown);
+        else phenomd_fast(bp, ba, m, p, amplitude, phase, merger_ringdown);
+    }
+};
+struct SlotNSBH {
+    const NSBHPhase wp;
+    const NSBHAmplitude wa;
+    const int regions;
+    __device__ __forceinline__ SlotNSBH(const StageTables& s, const NSBHPhase& phase, const NSBHAmplitude& amplitude)
+        : wp(phase), wa(amplitude),
+          regions(s.f_max < wp.f1 ? NSBH_INSPIRAL : (s.f_max < wp.f2 ? NSBH_INTERMEDIATE : NSBH_ALL)) {}
+    __device__ __forceinline__ void operator()(const float* p, float* amplitude, float* phase) const {
+        nsbh_at(wp, wa, p, amplitude, phase, regions);
+    }
+};
+
+// The ratio and phase difference to the fiducial at the thread's edges, in kept (EPL > 0) or in the slot's scratch
+// (values); returns the sum of their terms of the linear-free shift
+template <int EPL, class Model>
+__device__ __forceinline__ float slot_edges(const Tables& t, const StageTables& s, const Model& model, float2* kept,
+                                            float2* values, int lane) {
+    const float4* edge_a = s.edges;
+    const float4* edge_b = s.edges + s.places;
+    const float4* edge_c = s.edges + 2 * s.places;
+    const int epl = EPL > 0 ? EPL : s.epl;
+    float sum = 0.0f;
+    for (int j = 0; j < epl; j++) {
+        const int place = 32 * j + lane;
+        const float4 a = edge_a[place], b = edge_b[place], e = edge_c[place];
+        float amplitude, phase;
+        const float p[N_POWERS] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        model(p, &amplitude, &phase);
+        const float dphi = phase - e.y;
+        const float2 value = make_float2(amplitude * t.inv_scale * e.x, dphi);
+        if (EPL > 0) kept[j] = value;
+        else values[place] = value;
+        sum += e.w * dphi;
+    }
+    return sum;
+}
+
 // Edge stage: a warp is a slot
 // WINDOW_FORM: the local basis's sums in the window form (s.window), a separate kernel so that the other form does not
 // carry the window's registers. EPL > 0: the edges of a thread are EPL (s.epl), few enough that their values stay in
@@ -563,36 +623,14 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         if (lane == 0) g.sums[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
-    // the set-up in registers: the stores to the scratch below do not then make the compiler read it again
-    const PhasePart& wp = g.phase[slot];
-    const AmplitudePart& wa = g.amplitude[slot];
-    const int kind = t.waveform;
-    const PhenomD bp = wp.model.bbh, ba = wa.model.bbh;      // not read for IMRPhenomNSBH
-    const MassPowers m = g.powers[slot];
-    const bool merger_ringdown = !(s.f_max < bp.f2 && s.f_max < ba.f4);
-    const int regions = s.f_max < wp.nsbh.f1 ? NSBH_INSPIRAL : (s.f_max < wp.nsbh.f2 ? NSBH_INTERMEDIATE : NSBH_ALL);
     float2* values = reinterpret_cast<float2*>(scratch);               // (places): the ratio and phase difference
     float4* bins = reinterpret_cast<float4*>(values + s.places);       // (at_once, places): the bins, in their order
-    const float4* edge_a = s.edges;
-    const float4* edge_b = s.edges + s.places;
-    const float4* edge_c = s.edges + 2 * s.places;
     const int epl = EPL > 0 ? EPL : s.epl;
     float2 kept[EPL > 0 ? EPL : 1];                          // EPL > 0: the values of the thread's edges
-    float sum = 0.0f;
-    for (int j = 0; j < epl; j++) {
-        const int place = 32 * j + lane;
-        const float4 a = edge_a[place], b = edge_b[place], e = edge_c[place];
-        float amplitude, phase;
-        const float p[N_POWERS] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-        if (kind == IMRPHENOMNSBH) nsbh_at(wp.nsbh, wa.nsbh, p, &amplitude, &phase, regions);
-        else if (kind == IMRPHENOMD_NRTIDALV2) nrtidal_fast(wp.model, wa.model, m, p, &amplitude, &phase, merger_ringdown);
-        else phenomd_fast(bp, ba, m, p, &amplitude, &phase, merger_ringdown);
-        const float dphi = phase - e.y;
-        const float2 value = make_float2(amplitude * t.inv_scale * e.x, dphi);
-        if (EPL > 0) kept[j] = value;
-        else values[place] = value;
-        sum += e.w * dphi;
-    }
+    const float sum = t.waveform == IMRPHENOMNSBH
+        ? slot_edges<EPL>(t, s, SlotNSBH(s, g.phase[slot].nsbh, g.amplitude[slot].nsbh), kept, values, lane)
+        : slot_edges<EPL>(t, s, SlotNRTidal(t, s, g.phase[slot].model, g.amplitude[slot].model, g.powers[slot]), kept,
+                          values, lane);
     const float shift = linear_free_shift(t, warp_total(sum));
     if (!time_inside(c, x, shift)) {
         if (lane == 0) g.sums[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -834,13 +872,15 @@ static __device__ float warp_marginalise(const Tables& t, const float* moments, 
 // The density of a point on the 32 threads of a warp: every thread computes the chart and the set-up of the
 // waveform, the threads share the edges, the bins and the moments, and the first thread marginalises. All threads
 // return the same value.
+template <class W>
 static __device__ float warp_density(const Chart& c, const Tables& t, const float* u, const Workspace& ws, int lane) {
     for (int i = 0; i < c.n_dimensions; i++)
         if (!(u[i] > 0.0f && u[i] < 1.0f)) return -INFINITY;
     ChartPoint x = chart_point(c, t, u);
     if (!x.inside) return -INFINITY;
-    Waveform w = setup_waveform(t, x.p);
-    const MassPowers m = mass_powers(w.model.bbh);
+    W w;
+    setup_waveform(t, x.p, w);
+    const MassPowers m = waveform_powers(w);
     float sum = 0.0f;
     for (int e = lane; e < t.n_active; e += 32) {
         float amplitude, phase;
@@ -863,6 +903,11 @@ static __device__ float warp_density(const Chart& c, const Tables& t, const floa
     __syncwarp();
     float out = warp_marginalise(t, ws.moments, lane) + x.log_prior + c.log_volume;
     return out == out ? out : -INFINITY;
+}
+
+static __device__ float warp_density(const Chart& c, const Tables& t, const float* u, const Workspace& ws, int lane) {
+    return t.waveform == IMRPHENOMNSBH ? warp_density<NSBHWaveform>(c, t, u, ws, lane)
+                                       : warp_density<NRTidalWaveform>(c, t, u, ws, lane);
 }
 
 }  // namespace gwsl

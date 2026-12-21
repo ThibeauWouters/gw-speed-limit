@@ -86,26 +86,55 @@ GWSL_HD Workspace workspace(const Tables& t, float* base) {
     return w;
 }
 
-// The waveform of a point: IMRPhenomD (model.bbh), IMRPhenomD_NRTidalv2 on top of it (model), or IMRPhenomNSBH (nsbh)
-struct Waveform {
+// The waveform of a point: IMRPhenomD (model.bbh) or IMRPhenomD_NRTidalv2 on top of it (model)
+struct NRTidalWaveform {
     NRTidal model;
-    NSBH nsbh;
-    int kind;
+    bool tidal;
+};
+
+// or IMRPhenomNSBH. The two are types, and what runs on the GPU is compiled for each: a thread there keeps its set-up in
+// registers, which has no place for that of another waveform.
+struct NSBHWaveform {
+    NSBH model;
 };
 
 // PARTS: the parts of the set-up to compute (phenomd.h)
 template <int PARTS = BOTH_PARTS>
-GWSL_HD Waveform setup_waveform(const Tables& t, const float* p) {
-    Waveform w;
-    w.kind = t.waveform;
-    if (w.kind == IMRPHENOMNSBH)
-        w.nsbh = nsbh_setup<PARTS>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_2], t.f_ref, t.qnm);
-    else if (w.kind == IMRPHENOMD_NRTIDALV2)
+GWSL_HD void setup_waveform(const Tables& t, const float* p, NRTidalWaveform& w) {
+    w.tidal = t.waveform == IMRPHENOMD_NRTIDALV2;
+    if (w.tidal)
         w.model = nrtidal_setup<PARTS>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_1], p[LAMBDA_2], t.f_ref, t.df, t.qnm);
     else
         w.model.bbh = phenomd_setup<PARTS>(p[M_C], p[Q], p[CHI_1], p[CHI_2], t.f_ref, t.df, t.qnm);
-    return w;
 }
+
+template <int PARTS = BOTH_PARTS>
+GWSL_HD void setup_waveform(const Tables& t, const float* p, NSBHWaveform& w) {
+    w.model = nsbh_setup<PARTS>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_2], t.f_ref, t.qnm);
+}
+
+// The amplitude and phase at the frequency f
+GWSL_HD void waveform_at(const NRTidalWaveform& w, float f, float* amplitude, float* phase) {
+    if (w.tidal) nrtidal_amplitude_phase(w.model, f, amplitude, phase);
+    else phenomd_amplitude_phase(w.model.bbh, f, amplitude, phase);
+}
+
+GWSL_HD void waveform_at(const NSBHWaveform& w, float f, float* amplitude, float* phase) {
+    nsbh_amplitude_phase(w.model, f, amplitude, phase);
+}
+
+// The fast form, at the powers p of a frequency
+GWSL_HD void waveform_fast(const NRTidalWaveform& w, const MassPowers& m, const float* p, float* amplitude, float* phase) {
+    if (w.tidal) nrtidal_fast(w.model, m, p, amplitude, phase);
+    else phenomd_fast(w.model.bbh, m, p, amplitude, phase);
+}
+
+GWSL_HD void waveform_fast(const NSBHWaveform& w, const MassPowers&, const float* p, float* amplitude, float* phase) {
+    nsbh_at(w.model.phase, w.model.amplitude, p, amplitude, phase);
+}
+
+GWSL_HD MassPowers waveform_powers(const NRTidalWaveform& w) { return mass_powers(w.model.bbh); }
+GWSL_HD MassPowers waveform_powers(const NSBHWaveform&) { return MassPowers{}; }
 
 // A model of numbers only (PhenomDT, NRTidalT, NSBHT) rounded from double to single precision
 template <template <class> class Model>
@@ -115,6 +144,13 @@ inline void round_to_single(const Model<double>& from, Model<float>& to) {
     float* b = reinterpret_cast<float*>(&to);
     for (size_t i = 0; i < sizeof(Model<float>) / sizeof(float); i++) b[i] = (float)a[i];
 }
+
+// The waveform of a point on the CPU: model or nsbh, by its kind
+struct Waveform {
+    NRTidal model;
+    NSBH nsbh;
+    int kind;
+};
 
 // The set-up of the CPU: in double precision from parameters in double precision (chart_intrinsic), then rounded to
 // single precision for the edges
@@ -135,19 +171,6 @@ inline Waveform setup_waveform_double(const Tables& t, const double* p) {
                                                       (double)t.df, t.qnm);
     round_to_single(model, w.model);
     return w;
-}
-
-// The amplitude and phase of a waveform at the frequency f, and at the powers p of a frequency in the fast form
-GWSL_HD void waveform_at(const Waveform& w, float f, float* amplitude, float* phase) {
-    if (w.kind == IMRPHENOMNSBH) nsbh_amplitude_phase(w.nsbh, f, amplitude, phase);
-    else if (w.kind == IMRPHENOMD_NRTIDALV2) nrtidal_amplitude_phase(w.model, f, amplitude, phase);
-    else phenomd_amplitude_phase(w.model.bbh, f, amplitude, phase);
-}
-
-GWSL_HD void waveform_fast(const Waveform& w, const MassPowers& m, const float* p, float* amplitude, float* phase) {
-    if (w.kind == IMRPHENOMNSBH) nsbh_at(w.nsbh.phase, w.nsbh.amplitude, p, amplitude, phase);
-    else if (w.kind == IMRPHENOMD_NRTIDALV2) nrtidal_fast(w.model, m, p, amplitude, phase);
-    else phenomd_fast(w.model.bbh, m, p, amplitude, phase);
 }
 
 template <class R>

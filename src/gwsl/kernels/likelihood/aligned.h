@@ -22,7 +22,8 @@ namespace gwsl {
 
 // The amplitude ratio and phase difference to the fiducial at edge e; returns the edge's term of the linear-free
 // shift (times 2 pi).
-GWSL_HD float edge(const Tables& t, const Waveform& w, int e, float* out) {
+template <class W>
+GWSL_HD float edge(const Tables& t, const W& w, int e, float* out) {
     const float* x = t.edges + 4 * e;
     float amplitude, phase;
     waveform_at(w, x[0], &amplitude, &phase);
