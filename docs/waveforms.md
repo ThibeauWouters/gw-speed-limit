@@ -45,6 +45,25 @@ h_plus, h_cross = phenomd_nrtidalv2(fd.f, M_c=1.1975, q=0.8, chi_1=0.02, chi_2=-
                                     d_L=40.0, iota=0.7, f_ref=23.0)
 ```
 
+## A black hole and a neutron star
+
+For a black hole and a neutron star there is IMRPhenomNSBH ([Thompson et al. 2020](https://arxiv.org/abs/2002.08383)).
+Its phase is that of IMRPhenomD, with the ringdown of the remnant of such a binary and the tidal phase of NRTidalv2 for
+the neutron star alone, and its amplitude is that of IMRPhenomC, corrected for the disruption of the star by the black
+hole. Body 1 is the black hole, and the only deformability is that of the star, $\Lambda_2$:
+
+```python
+from gwsl.waveforms import phenom_nsbh
+
+h_plus, h_cross = phenom_nsbh(fd.f, M_c=2.58, q=0.25, chi_1=-0.1, chi_2=0.01, lambda_2=600.0, d_L=300.0, iota=0.7,
+                              f_ref=20.0)
+```
+
+The implementation is that of ripple 0.5.1, copied into `gwsl.ripple_nsbh`, since the version of ripple that we use does
+not have it yet. LALSimulation allows neutron stars up to 3 solar masses, mass ratios down to 1/100 and deformabilities up
+to 5000. The time of the signal follows LALSimulation called with `f_max=0`; for any other `f_max`, LALSimulation shifts
+the signal in time by an amount that depends on it.
+
 The likelihood and relative binning take the model by name, through `gwsl.waveforms.WAVEFORMS`, which holds each model
 as a function of the frequencies, a dictionary of parameters and the reference frequency, and
 `gwsl.waveforms.INTRINSIC`, which lists the parameters that set the shape of its waveform. The model of an event is
@@ -66,3 +85,9 @@ A single evaluation on these 3505 frequencies takes about 0.6 ms on a CPU.
 For IMRPhenomD_NRTidalv2, the tests compare with LALSimulation at five frequencies between 23 and 1500 Hz for one set of
 parameters, where the two agree to $10^{-5}$ in both polarisations; the difference is a constant phase of
 $10^{-5}$ rad, which has no effect on the likelihood, since the phase is marginalised.
+
+For IMRPhenomNSBH, the tests compare with LALSimulation at five frequencies between 23 and 1500 Hz for two sets of
+parameters. For 400 random sources, with mass ratios between 0.02 and 1, black-hole spins up to 0.99 and deformabilities
+between 0 and 5000, the relative difference on the frequencies from 23 to 2048 Hz has a median of $10^{-12}$ and a
+maximum of $2 \times 10^{-5}$, for a black hole of spin 0.99. LALSimulation called with `f_max=0` stops at
+$M f = 0.2$, above which our model continues; the comparison is below it.
