@@ -10,7 +10,7 @@ call, so that the run is still a single compiled program.
 ## The kernel
 
 The kernel (`gwsl.kernels`) computes, for a batch of points, what the likelihood of the seventh rung computes: the
-waveform (IMRPhenomD or IMRPhenomD_NRTidalv2) at the edges of the bins, its amplitude ratio and phase difference to the
+waveform (IMRPhenomD, IMRPhenomD_NRTidalv2 or IMRPhenomNSBH) at the edges of the bins, its amplitude ratio and phase difference to the
 fiducial, the contributions of each bin to $\langle d | h \rangle$ and $\langle h | h \rangle$ in each detector, and the
 marginalisation over the phase and the calibration. The waveforms follow ripple term by term (`phenomd.h`, `nrtidal.h`),
 with the derivatives that ripple takes by automatic differentiation at the transition frequencies written out, and agree
@@ -25,9 +25,14 @@ the steps in turn. On the GPU (`gpu/aligned.cu`), each point has a warp of 32 th
 step. Both run the steps of `likelihood/aligned.h`, such that the CPU and the GPU compute the same thing. (The
 density of the samplers of the twelfth rung has a form of its own on each device, see rung 12.)
 
+The kernel of IMRPhenomNSBH (`nsbh.h`) folds everything that does not depend on the frequency into the set-up of a point,
+so that it costs no more than IMRPhenomD. With the same bins and points, its time is 0.83 to 0.92 of that of IMRPhenomD on
+8 cores of an AMD EPYC 7502P, and on a Quadro GV100 0.88 (296 bins) to 0.95 (61 bins) for the likelihood and 0.98 for the
+density of the samplers.
+
 ## Check
 
-On simulated data with a signal like GW150914, and with one like GW170817 from 40 Hz, at 1000 points around the
+On simulated data with a signal like GW150914, and with ones like GW170817 and GW200115 from 40 Hz, at 1000 points around the
 signal, the kernel differs from the likelihood in double precision by no more than the single-precision likelihood of
 the third rung does. Within 20 of the largest $\ln \mathcal{L}$:
 
@@ -35,6 +40,7 @@ the third rung does. Within 20 of the largest $\ln \mathcal{L}$:
 |---|---|---|
 | IMRPhenomD | 0.015 (largest 0.057) | 0.014 (largest 0.048) |
 | IMRPhenomD_NRTidalv2 | 0.024 (largest 0.079) | 0.012 (largest 0.063) |
+| IMRPhenomNSBH | 0.006 (largest 0.020) | 0.004 (largest 0.014) |
 
 (the standard deviation of the difference, and its largest absolute value). Marginalised over the calibration, the
 kernel agrees with the single-precision likelihood to the same level, and its linear-free shift is that of the
