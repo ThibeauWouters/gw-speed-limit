@@ -479,7 +479,7 @@ extern "C" int gwsl_exact_log_likelihood(int n_frequencies, int n_detectors, int
                                          const double* data, const double* weight, const double* basis,
                                          const double* detectors, const double* variances, double df, double f_ref,
                                          double t_trigger, double gmst, double shift_max, const float* f_ringdown,
-                                         const float* f_damping, int n_qnm, int tidal, int n, int n_parameters,
+                                         const float* f_damping, int n_qnm, int waveform, int n, int n_parameters,
                                          const double* candidates, double* out) {
     if (n_nodes != gwsl::EXACT_NODES || n_detectors > gwsl::MAX_DETECTORS) return 1;
     gwsl::ExactTables t;
@@ -496,7 +496,7 @@ extern "C" int gwsl_exact_log_likelihood(int n_frequencies, int n_detectors, int
     t.t_trigger = t_trigger;
     t.gmst = gmst;
     t.qnm = gwsl::QNMTables{f_ringdown, f_damping, n_qnm};
-    t.tidal = tidal;
+    t.waveform = waveform;
     t.calibration_shift_max = shift_max;
     gwsl::finish_exact_tables(t, variances);
     gwsl::exact_log_likelihoods(t, n, n_parameters, candidates, out);

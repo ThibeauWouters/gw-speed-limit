@@ -311,6 +311,18 @@ inline void stage_pointers(StageTablesHost& h, const float4* base) {
 }
 
 // ------------------------------------------------------------------------------------------- the state of a group
+// The two parts of a slot's set-up, in the same shared memory for every waveform
+union PhasePart {
+    NRTidal model;
+    NSBHPhase nsbh;
+};
+union AmplitudePart {
+    NRTidal model;
+    NSBHAmplitude nsbh;
+};
+static_assert(sizeof(PhasePart) == sizeof(NRTidal) && sizeof(AmplitudePart) == sizeof(NRTidal),
+              "the shared memory of a slot is that of IMRPhenomD_NRTidalv2");
+
 // NW walkers with CANDIDATES slots each, a warp a slot in the edge stage, and a service warp after them
 template <int NW, int CANDIDATES>
 struct Group {
@@ -319,7 +331,8 @@ struct Group {
     static_assert(SLOTS <= 32, "a thread of the scalar stage is a slot");
     // the scalar stage's results, by slot: the parts of the set-up, the chart, and the responses at the time before
     // the linear-free shift with their derivatives in the sidereal time
-    Waveform phase[SLOTS], amplitude[SLOTS];
+    PhasePart phase[SLOTS];
+    AmplitudePart amplitude[SLOTS];
     MassPowers powers[SLOTS];
     ChartPoint point[SLOTS];
     Response response[SLOTS][MAX_DETECTORS][2];
@@ -401,10 +414,16 @@ __device__ __forceinline__ void scalar_stage(const Chart& c, const Tables& t, G&
     chart_intrinsic(c, u, p);
     if (warp == 0) {
         Waveform w = setup_waveform<PHASE_PART>(t, p);
-        g.phase[lane] = w;
-        g.powers[lane] = mass_powers(w.model.bbh);
+        if (w.kind == IMRPHENOMNSBH) {
+            g.phase[lane].nsbh = w.nsbh.phase;
+        } else {
+            g.phase[lane].model = w.model;
+            g.powers[lane] = mass_powers(w.model.bbh);
+        }
     } else {
-        g.amplitude[lane] = setup_waveform<AMPLITUDE_PART>(t, p);
+        Waveform w = setup_waveform<AMPLITUDE_PART>(t, p);
+        if (w.kind == IMRPHENOMNSBH) g.amplitude[lane].nsbh = w.nsbh.amplitude;
+        else g.amplitude[lane].model = w.model;
     }
 }
 
@@ -545,11 +564,13 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         return;
     }
     // the set-up in registers: the stores to the scratch below do not then make the compiler read it again
-    const Waveform& wp = g.phase[slot];
-    const Waveform& wa = g.amplitude[slot];
-    const PhenomD bp = wp.model.bbh, ba = wa.model.bbh;
+    const PhasePart& wp = g.phase[slot];
+    const AmplitudePart& wa = g.amplitude[slot];
+    const int kind = t.waveform;
+    const PhenomD bp = wp.model.bbh, ba = wa.model.bbh;      // not read for IMRPhenomNSBH
     const MassPowers m = g.powers[slot];
     const bool merger_ringdown = !(s.f_max < bp.f2 && s.f_max < ba.f4);
+    const int regions = s.f_max < wp.nsbh.f1 ? NSBH_INSPIRAL : (s.f_max < wp.nsbh.f2 ? NSBH_INTERMEDIATE : NSBH_ALL);
     float2* values = reinterpret_cast<float2*>(scratch);               // (places): the ratio and phase difference
     float4* bins = reinterpret_cast<float4*>(values + s.places);       // (at_once, places): the bins, in their order
     const float4* edge_a = s.edges;
@@ -563,7 +584,8 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
         const float4 a = edge_a[place], b = edge_b[place], e = edge_c[place];
         float amplitude, phase;
         const float p[N_POWERS] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-        if (wp.tidal) nrtidal_fast(wp.model, wa.model, m, p, &amplitude, &phase, merger_ringdown);
+        if (kind == IMRPHENOMNSBH) nsbh_at(wp.nsbh, wa.nsbh, p, &amplitude, &phase, regions);
+        else if (kind == IMRPHENOMD_NRTIDALV2) nrtidal_fast(wp.model, wa.model, m, p, &amplitude, &phase, merger_ringdown);
         else phenomd_fast(bp, ba, m, p, &amplitude, &phase, merger_ringdown);
         const float dphi = phase - e.y;
         const float2 value = make_float2(amplitude * t.inv_scale * e.x, dphi);
@@ -822,8 +844,7 @@ static __device__ float warp_density(const Chart& c, const Tables& t, const floa
     float sum = 0.0f;
     for (int e = lane; e < t.n_active; e += 32) {
         float amplitude, phase;
-        if (w.tidal) nrtidal_fast(w.model, m, t.powers + N_POWERS * e, &amplitude, &phase);
-        else phenomd_fast(w.model.bbh, m, t.powers + N_POWERS * e, &amplitude, &phase);
+        waveform_fast(w, m, t.powers + N_POWERS * e, &amplitude, &phase);
         ws.edges[2 * e] = amplitude * t.inv_scale * t.edges[4 * e + 1];
         ws.edges[2 * e + 1] = phase - t.edges[4 * e + 2];
         sum += t.edges[4 * e + 3] * ws.edges[2 * e + 1];

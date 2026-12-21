@@ -47,7 +47,7 @@ inline Tables tables(const Floats& edges, const Floats& widths, const Floats& bi
 inline ffi::Error check(const Tables& t, const Floats& params) {
     if (params.dimensions().size() != 2 || params.dimensions()[1] != N_PARAMETERS)
         return ffi::Error::InvalidArgument("the parameters must be of shape (n, 12)");
-    if (t.waveform != IMRPHENOMD && t.waveform != IMRPHENOMD_NRTIDALV2)
+    if (t.waveform < 0 || t.waveform >= N_WAVEFORMS)
         return ffi::Error::InvalidArgument("unknown waveform");
     if (t.n_detectors > MAX_DETECTORS) return ffi::Error::InvalidArgument("too many detectors");
     if (t.n_nodes > MAX_NODES) return ffi::Error::InvalidArgument("too many calibration nodes");

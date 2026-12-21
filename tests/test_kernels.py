@@ -19,18 +19,24 @@ BNS = {"M_c": 1.1975, "q": 0.9, "chi_1": 0.01, "chi_2": -0.02, "lambda_1": 400.0
        "iota": 2.6, "ra": 3.45, "dec": -0.41, "psi": 1.0, "t_c": 0.01}
 
 
-def bns_data():
-    """Simulated data with the signal of BNS in two detectors."""
+# a black hole and a neutron star like GW200115
+NSBH = {**BNS, "M_c": 2.58, "q": 0.25, "chi_1": -0.1, "d_L": 300.0}
+del NSBH["lambda_1"]
+
+
+def bns_data(source=BNS, waveform="IMRPhenomD_NRTidalv2"):
+    """Simulated data with the signal of a source with a neutron star (BNS or NSBH) in two detectors."""
     rng = np.random.default_rng(1)
     df, f = 1 / 32, np.arange(40 * 32, 1024 * 32) / 32
     psd = 1e-47 * (1 + (50 / f) ** 4 + (f / 300) ** 2)
-    h_plus, h_cross = WAVEFORMS["IMRPhenomD_NRTidalv2"](jnp.asarray(f), BNS, 40.0)
+    h_plus, h_cross = WAVEFORMS[waveform](jnp.asarray(f), source, 40.0)
     data, t_start = {}, TRIGGER - 28.0
     for det in ("H1", "L1"):
         noise = np.sqrt(psd / (4 * df)) * (rng.normal(size=len(f)) + 1j * rng.normal(size=len(f)))
-        f_plus, f_cross, delay = response(detector(det), BNS["ra"], BNS["dec"], BNS["psi"], sidereal_time(TRIGGER))
+        f_plus, f_cross, delay = response(detector(det), source["ra"], source["dec"], source["psi"],
+                                          sidereal_time(TRIGGER))
         data[det] = noise + np.asarray(project(jnp.asarray(f), h_plus, h_cross, f_plus, f_cross,
-                                               TRIGGER - t_start + BNS["t_c"] + delay))
+                                               TRIGGER - t_start + source["t_c"] + delay))
     return FrequencyData(f, df, data, {"H1": psd, "L1": psd}, t_start)
 
 
@@ -39,8 +45,8 @@ def points(n, about=P, seed=0):
     rng = np.random.default_rng(seed)
     scale = {"M_c": 0.3, "q": 0.1, "chi_1": 0.1, "chi_2": 0.1, "lambda_1": 100.0, "lambda_2": 100.0, "d_L": 50.0,
              "iota": 0.2, "ra": 0.05, "dec": 0.05, "psi": 0.2, "t_c": 2e-4}
-    if about is BNS:
-        scale.update({"M_c": 2e-4, "q": 0.03, "chi_1": 0.01, "chi_2": 0.01, "d_L": 5.0})
+    if about in (BNS, NSBH):
+        scale.update({"M_c": 2e-4 if about is BNS else 1e-3, "q": 0.03, "chi_1": 0.01, "chi_2": 0.01, "d_L": 5.0})
         scale = {k: 0.3 * v for k, v in scale.items()}
     out = {k: about[k] + scale[k] * rng.normal(size=n) for k in about}
     out["q"] = np.clip(out["q"], 0.1, 1.0)
@@ -61,7 +67,8 @@ def test_the_kernel_is_as_close_to_the_double_precision_likelihood_as_the_single
     if waveform == "IMRPhenomD":
         fd, about, f_ref, relbin = with_signal(), P, 20.0, {}
     else:
-        fd, about, f_ref, relbin = bns_data(), BNS, 40.0, {"epsilon": 0.3, "df_max": 4.0}
+        about = NSBH if waveform == "IMRPhenomNSBH" else BNS
+        fd, f_ref, relbin = bns_data(about, waveform), 40.0, {"epsilon": 0.3, "df_max": 4.0}
     fiducial = {k: about[k] for k in ("M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2") if k in about}
     args = (fd, ["H1", "L1"], TRIGGER, f_ref, fiducial, arrival_times(about, fd))
     p = points(1000, about)

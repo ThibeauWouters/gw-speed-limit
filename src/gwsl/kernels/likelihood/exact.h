@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "likelihood/marginal.h"
-#include "waveforms/nrtidal.h"
+#include "likelihood/tables.h"
 #include "waveforms/xphm/xphm_st.h"
 
 namespace gwsl {
@@ -24,7 +24,7 @@ struct ExactTables {
     const double* detectors;      // (n_detectors, 12): the response tensor and the vertex [m]
     double df, f_ref, t_trigger, gmst;
     QNMTables qnm;
-    int tidal;
+    int waveform;                 // the waveform model (tables.h)
     // the prior of the calibration (as Tables has it, for marginalise_nodes)
     double inverse_variances[2 * MAX_DETECTORS * MAX_NODES], inverse_sigmas[2 * MAX_DETECTORS * MAX_NODES];
     double log_variance_sum, calibration_shift_max;
@@ -40,16 +40,22 @@ inline void finish_exact_tables(ExactTables& t, const double* variances) {
     t.log_variance_sum = s;
 }
 
-// The parameters of a candidate, in this order (without the tidal deformabilities for IMRPhenomD)
+// The parameters of a candidate, in this order (without the tidal deformabilities for IMRPhenomD, and with that of the
+// neutron star alone, in the place of the first, for IMRPhenomNSBH)
 enum { EX_M_C, EX_Q, EX_CHI_1, EX_CHI_2, EX_LAMBDA_1, EX_LAMBDA_2 };
 
-// The log likelihood of one candidate p: M_c, q, chi_1, chi_2, (lambda_1, lambda_2,) d_L, iota, ra, dec, psi, t_c
+// The log likelihood of one candidate p: M_c, q, chi_1, chi_2, (the deformabilities,) d_L, iota, ra, dec, psi, t_c
 inline double exact_log_likelihood(const ExactTables& t, const double* p) {
     constexpr int N = EXACT_NODES, P = N * (N + 1) / 2, PER = 3 * N + P;
-    const double* x = p + (t.tidal ? 6 : 4);
+    const bool tidal = t.waveform == IMRPHENOMD_NRTIDALV2, nsbh = t.waveform == IMRPHENOMNSBH;
+    const double* x = p + (tidal ? 6 : nsbh ? 5 : 4);
     const double d_L = x[0], iota = x[1], ra = x[2], dec = x[3], psi = x[4], t_c = x[5];
     NRTidalT<double> w;
-    if (t.tidal)
+    NSBHT<double> w_nsbh;
+    if (nsbh)
+        w_nsbh = nsbh_setup<BOTH_PARTS, double>(p[EX_M_C], p[EX_Q], p[EX_CHI_1], p[EX_CHI_2], p[EX_LAMBDA_1], t.f_ref,
+                                                t.qnm);
+    else if (tidal)
         w = nrtidal_setup<BOTH_PARTS, double>(p[EX_M_C], p[EX_Q], p[EX_CHI_1], p[EX_CHI_2], p[EX_LAMBDA_1],
                                               p[EX_LAMBDA_2], t.f_ref, t.df, t.qnm);
     else
@@ -67,7 +73,8 @@ inline double exact_log_likelihood(const ExactTables& t, const double* p) {
         for (int k = 0; k < t.n_frequencies; k++) {
             const double f = t.f[k];
             double amplitude, phase;
-            if (t.tidal) nrtidal_amplitude_phase(w, f, &amplitude, &phase);
+            if (nsbh) nsbh_amplitude_phase(w_nsbh, f, &amplitude, &phase);
+            else if (tidal) nrtidal_amplitude_phase(w, f, &amplitude, &phase);
             else phenomd_amplitude_phase(w.bbh, f, &amplitude, &phase);
             const double angle = phase - 2.0 * PI_DOUBLE * f * time;
             const double h0_re = amplitude * cos(angle), h0_im = amplitude * sin(angle);

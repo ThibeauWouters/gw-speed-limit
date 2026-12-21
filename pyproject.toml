@@ -45,4 +45,4 @@ markers = ["network: needs to download data from Hugging Face"]
 
 [tool.ruff]
 line-length = 120
-extend-exclude = ["src/gwsl/ripple_st"]   # vendored, kept as it is upstream
+extend-exclude = ["src/gwsl/ripple_st", "src/gwsl/ripple_nsbh"]   # vendored, kept as they are upstream

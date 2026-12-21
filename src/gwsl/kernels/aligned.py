@@ -1,5 +1,5 @@
-"""The binned likelihood of the aligned-spin waveforms (IMRPhenomD and IMRPhenomD_NRTidalv2) as a compiled kernel
-(``likelihood/aligned.h``)."""
+"""The binned likelihood of the aligned-spin waveforms (IMRPhenomD, IMRPhenomD_NRTidalv2 and IMRPhenomNSBH) as a
+compiled kernel (``likelihood/aligned.h``)."""
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -9,7 +9,7 @@ from ..coordinates import SHIFT_MAX
 from ..relbin import EPSILON, single_precision_tables
 from .library import register
 
-WAVEFORMS = {"IMRPhenomD": 0, "IMRPhenomD_NRTidalv2": 1}    # the waveform attribute of the kernel
+WAVEFORMS = {"IMRPhenomD": 0, "IMRPhenomD_NRTidalv2": 1, "IMRPhenomNSBH": 2}   # the waveform attribute of the kernel
 PARAMETERS = ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "ra", "dec", "psi", "t_c"]
 TARGET = "gwsl_likelihood"
 SCALARS = ["inv_scale", "f_ref", "df", "gmst"]   # the attributes that the density and the stages take as an array

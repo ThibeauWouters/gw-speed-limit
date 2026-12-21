@@ -46,7 +46,7 @@ def exact_likelihood(fd, detectors, trigger_time, f_ref, calibration, waveform="
              ctypes.c_double(fd.df), ctypes.c_double(f_ref), ctypes.c_double(trigger_time - fd.t_start),
              ctypes.c_double(sidereal_time(trigger_time)), ctypes.c_double(CALIBRATION_SHIFT_MAX),
              pointer(qnm[0]), pointer(qnm[1]), ctypes.c_int(len(qnm[0])),
-             ctypes.c_int(waveform == "IMRPhenomD_NRTidalv2"))
+             ctypes.c_int(WAVEFORMS[waveform]))
 
     def log_likelihood(p):
         candidates = np.ascontiguousarray(np.stack([np.asarray(p[k], float) for k in keys], axis=-1))
@@ -63,7 +63,8 @@ def exact_likelihood(fd, detectors, trigger_time, f_ref, calibration, waveform="
 EXACT_NODES = 10
 EXACT_KEYS = {"IMRPhenomD": ["M_c", "q", "chi_1", "chi_2", "d_L", "iota", "ra", "dec", "psi", "t_c"],
               "IMRPhenomD_NRTidalv2": ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "ra",
-                                       "dec", "psi", "t_c"]}
+                                       "dec", "psi", "t_c"],
+              "IMRPhenomNSBH": ["M_c", "q", "chi_1", "chi_2", "lambda_2", "d_L", "iota", "ra", "dec", "psi", "t_c"]}
 
 
 @partial(jax.jit, static_argnames="f_ref")

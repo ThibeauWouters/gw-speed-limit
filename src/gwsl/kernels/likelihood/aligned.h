@@ -25,8 +25,7 @@ namespace gwsl {
 GWSL_HD float edge(const Tables& t, const Waveform& w, int e, float* out) {
     const float* x = t.edges + 4 * e;
     float amplitude, phase;
-    if (w.tidal) nrtidal_amplitude_phase(w.model, x[0], &amplitude, &phase);
-    else phenomd_amplitude_phase(w.model.bbh, x[0], &amplitude, &phase);
+    waveform_at(w, x[0], &amplitude, &phase);
     out[0] = amplitude * t.inv_scale * x[1];
     out[1] = phase - x[2];
     return x[3] * out[1];

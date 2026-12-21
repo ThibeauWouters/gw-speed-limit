@@ -1,10 +1,12 @@
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from test_calibrated import prior as calibration_prior
 from test_calibrated import with_signal
-from test_kernels import BNS, bns_data
+from test_kernels import BNS, NSBH, bns_data
 from test_prior import TRIGGER, prior
 from test_relbin import P, arrival_times
 
@@ -17,14 +19,18 @@ from gwsl.prior import PUBLISHED, TidalPrior
 pytestmark = pytest.mark.skipif(not kernels.available("cpu"), reason="the CPU kernel is not built")
 
 
-def setup(tidal):
+def setup(tidal, waveform="IMRPhenomD_NRTidalv2"):
     """The compiled likelihood, the sampling coordinates and their box for a simulated signal."""
     gmst = sidereal_time(TRIGGER)
     if tidal:
-        fd, about, f_ref, relbin, waveform = bns_data(), BNS, 40.0, {"epsilon": 0.3, "df_max": 4.0}, "IMRPhenomD_NRTidalv2"
+        about = NSBH if waveform == "IMRPhenomNSBH" else BNS
+        fd, f_ref, relbin = bns_data(about, waveform), 40.0, {"epsilon": 0.3, "df_max": 4.0}
         p = PUBLISHED["GW170817"]
         base = TidalPrior(p["bounds"], p["lambda_max"], about["ra"], about["dec"])
-        fiducial = {k: about[k] for k in ("M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2")}
+        if about is NSBH:         # the tidal prior about this source; lambda_1 is a coordinate that the model ignores
+            base = TidalPrior(replace(p["bounds"], M_c=(2.56, 2.60), a_max=0.5, d_L=(1.0, 500.0)),
+                              p["lambda_max"], about["ra"], about["dec"])
+        fiducial = {k: about[k] for k in ("M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2") if k in about}
     else:
         fd, about, f_ref, relbin, waveform = with_signal(), P, 20.0, {}, "IMRPhenomD"
         base = prior()
@@ -48,9 +54,10 @@ def jax_density(likelihood, coordinates, box):
     return jax.jit(jax.vmap(body)), chart
 
 
-@pytest.mark.parametrize("tidal", [False, True])
-def test_the_compiled_density_is_that_of_the_sampling_coordinates(tidal):
-    likelihood, coordinates, box, _ = setup(tidal)
+@pytest.mark.parametrize("waveform", list(kernels.WAVEFORMS))
+def test_the_compiled_density_is_that_of_the_sampling_coordinates(waveform):
+    tidal = waveform != "IMRPhenomD"
+    likelihood, coordinates, box, _ = setup(tidal, waveform)
     reference, _ = jax_density(likelihood, coordinates, box)
     compiled = kernels.density(likelihood, coordinates, box)
     rng = np.random.default_rng(0)
@@ -83,12 +90,13 @@ def test_a_compiled_stage_gives_the_evidence_of_the_jax_sampler(sampler):
     assert abs(run.log_evidence - reference.log_evidence) < 4 * error
 
 
-@pytest.mark.parametrize("tidal", [False, True])
-def test_the_exact_likelihood_of_the_refits_is_that_of_jax_in_double_precision(tidal):
+@pytest.mark.parametrize("waveform", list(kernels.WAVEFORMS))
+def test_the_exact_likelihood_of_the_refits_is_that_of_jax_in_double_precision(waveform):
     from gwsl.likelihood import calibrated_likelihood
 
-    fd, about, f_ref, waveform = ((bns_data(), BNS, 40.0, "IMRPhenomD_NRTidalv2") if tidal
-                                  else (with_signal(), P, 20.0, "IMRPhenomD"))
+    tidal = waveform != "IMRPhenomD"
+    about = {"IMRPhenomD": P, "IMRPhenomD_NRTidalv2": BNS, "IMRPhenomNSBH": NSBH}[waveform]
+    fd, f_ref = (bns_data(about, waveform), 40.0) if tidal else (with_signal(), 20.0)
     calibration = calibration_prior(0.05, mu=0.01)
     compiled = kernels.exact_likelihood(fd, ["H1", "L1"], TRIGGER, f_ref, calibration, waveform)
     reference = calibrated_likelihood(fd, ["H1", "L1"], TRIGGER, f_ref, calibration, waveform)

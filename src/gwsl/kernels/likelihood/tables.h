@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include "waveforms/nrtidal.h"
+#include "waveforms/nsbh.h"
 
 namespace gwsl {
 
@@ -18,11 +18,11 @@ constexpr float OMEGA_EARTH = 7.292115855e-5f;  // [rad / s]
 constexpr float SPEED_OF_LIGHT = 299792458.0f;  // [m / s]
 
 // The parameters of a point, in the order of the rows of the input (the tidal deformabilities are ignored for
-// IMRPhenomD)
+// IMRPhenomD, and that of body 1, the black hole, for IMRPhenomNSBH)
 enum { M_C, Q, CHI_1, CHI_2, LAMBDA_1, LAMBDA_2, D_L, IOTA, RA, DEC, PSI, T_C, N_PARAMETERS };
 
 // The waveform models
-enum { IMRPHENOMD, IMRPHENOMD_NRTIDALV2 };
+enum { IMRPHENOMD, IMRPHENOMD_NRTIDALV2, IMRPHENOMNSBH, N_WAVEFORMS };
 
 // The data of the binned likelihood for a fiducial (built in gwsl.kernels from gwsl.relbin's summary data)
 struct Tables {
@@ -34,7 +34,7 @@ struct Tables {
     const float* basis;       // (n_detectors, n_bins, n_nodes): the calibration spline at the centres of the bins
     const float* variances;   // (n_detectors, 2, n_nodes): the prior variances of the amplitude and phase at the nodes
     QNMTables qnm;
-    int waveform;                               // IMRPHENOMD or IMRPHENOMD_NRTIDALV2
+    int waveform;                               // the waveform model (above)
     int n_edges, n_bins, n_detectors, n_nodes;  // n_nodes = 0: no calibration
     float f_ref, df, gmst, inv_scale;           // inv_scale: 1 / the largest amplitude of the fiducial
     float shift_max;                            // the bound of the linear-free time shift [s]; 0: no shift
@@ -86,25 +86,28 @@ GWSL_HD Workspace workspace(const Tables& t, float* base) {
     return w;
 }
 
-// The waveform of a point: IMRPhenomD, or IMRPhenomD_NRTidalv2 on top of it
+// The waveform of a point: IMRPhenomD (model.bbh), IMRPhenomD_NRTidalv2 on top of it (model), or IMRPhenomNSBH (nsbh)
 struct Waveform {
     NRTidal model;
-    bool tidal;
+    NSBH nsbh;
+    int kind;
 };
 
 // PARTS: the parts of the set-up to compute (phenomd.h)
 template <int PARTS = BOTH_PARTS>
 GWSL_HD Waveform setup_waveform(const Tables& t, const float* p) {
     Waveform w;
-    w.tidal = t.waveform == IMRPHENOMD_NRTIDALV2;
-    if (w.tidal)
+    w.kind = t.waveform;
+    if (w.kind == IMRPHENOMNSBH)
+        w.nsbh = nsbh_setup<PARTS>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_2], t.f_ref, t.qnm);
+    else if (w.kind == IMRPHENOMD_NRTIDALV2)
         w.model = nrtidal_setup<PARTS>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_1], p[LAMBDA_2], t.f_ref, t.df, t.qnm);
     else
         w.model.bbh = phenomd_setup<PARTS>(p[M_C], p[Q], p[CHI_1], p[CHI_2], t.f_ref, t.df, t.qnm);
     return w;
 }
 
-// A model of numbers only (PhenomDT, NRTidalT) rounded from double to single precision
+// A model of numbers only (PhenomDT, NRTidalT, NSBHT) rounded from double to single precision
 template <template <class> class Model>
 inline void round_to_single(const Model<double>& from, Model<float>& to) {
     static_assert(sizeof(Model<double>) == 2 * sizeof(Model<float>), "a model of numbers only");
@@ -117,9 +120,14 @@ inline void round_to_single(const Model<double>& from, Model<float>& to) {
 // single precision for the edges
 inline Waveform setup_waveform_double(const Tables& t, const double* p) {
     Waveform w;
-    w.tidal = t.waveform == IMRPHENOMD_NRTIDALV2;
+    w.kind = t.waveform;
+    if (w.kind == IMRPHENOMNSBH) {
+        round_to_single(nsbh_setup<BOTH_PARTS, double>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_2], (double)t.f_ref,
+                                                       t.qnm), w.nsbh);
+        return w;
+    }
     NRTidalT<double> model = {};
-    if (w.tidal)
+    if (w.kind == IMRPHENOMD_NRTIDALV2)
         model = nrtidal_setup<BOTH_PARTS, double>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_1], p[LAMBDA_2],
                                                   (double)t.f_ref, (double)t.df, t.qnm);
     else
@@ -127,6 +135,19 @@ inline Waveform setup_waveform_double(const Tables& t, const double* p) {
                                                       (double)t.df, t.qnm);
     round_to_single(model, w.model);
     return w;
+}
+
+// The amplitude and phase of a waveform at the frequency f, and at the powers p of a frequency in the fast form
+GWSL_HD void waveform_at(const Waveform& w, float f, float* amplitude, float* phase) {
+    if (w.kind == IMRPHENOMNSBH) nsbh_amplitude_phase(w.nsbh, f, amplitude, phase);
+    else if (w.kind == IMRPHENOMD_NRTIDALV2) nrtidal_amplitude_phase(w.model, f, amplitude, phase);
+    else phenomd_amplitude_phase(w.model.bbh, f, amplitude, phase);
+}
+
+GWSL_HD void waveform_fast(const Waveform& w, const MassPowers& m, const float* p, float* amplitude, float* phase) {
+    if (w.kind == IMRPHENOMNSBH) nsbh_at(w.nsbh.phase, w.nsbh.amplitude, p, amplitude, phase);
+    else if (w.kind == IMRPHENOMD_NRTIDALV2) nrtidal_fast(w.model, m, p, amplitude, phase);
+    else phenomd_fast(w.model.bbh, m, p, amplitude, phase);
 }
 
 template <class R>

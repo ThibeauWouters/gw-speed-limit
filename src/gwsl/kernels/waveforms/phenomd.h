@@ -266,10 +266,13 @@ enum { PHASE_PART = 1, AMPLITUDE_PART = 2, BOTH_PARTS = 3 };
 
 // Set up the waveform for its parameters. df is the spacing of the first two frequencies at which the waveform is
 // evaluated, which sets where the amplitude is cut, as in ripple. dq_1 and dq_2 are the quadrupole parameters of the
-// two bodies minus one (zero for black holes; see nrtidal.h). PARTS: the parts of the set-up to compute.
+// two bodies minus one (zero for black holes; see nrtidal.h). final_spin: the spin of the remnant, if it is not that of
+// two black holes, and Mf_align: the frequency (in M f) whose phase derivative sets the time, if not the peak (both for
+// nsbh.h). PARTS: the parts of the set-up to compute.
 template <int PARTS = BOTH_PARTS, class R = float>
 GWSL_HD PhenomDT<R> phenomd_setup(R M_c, R q, R chi_1, R chi_2, R f_ref, R df, const QNMTables& qnm,
-                              R dq_1 = R(0.0), R dq_2 = R(0.0)) {
+                              R dq_1 = R(0.0), R dq_2 = R(0.0),
+                              const R* final_spin = nullptr, R Mf_align = R(0.0)) {
     constexpr bool PHASE = PARTS & PHASE_PART, AMPLITUDE = PARTS & AMPLITUDE_PART;
     PhenomDT<R> w;
     R m_1, m_2;
@@ -363,6 +366,7 @@ GWSL_HD PhenomDT<R> phenomd_setup(R M_c, R q, R chi_1, R chi_2, R f_ref, R df, c
                               + (R(0.1014665242971878) - R(2.0967746996832157) * eta) * S
                               + (-R(1.3546806617824356) + R(4.108962025369336) * eta) * S2
                               + (-R(0.8676969352555539) + R(2.064046835273906) * eta) * S3));
+    if (final_spin) a_f = *final_spin;
     R mm1 = R(0.5) * (R(1.0) + seta), mm2 = R(0.5) * (R(1.0) - seta);
     R s = (mm1 * mm1 * chi_1 + mm2 * mm2 * chi_2) / (mm1 * mm1 + mm2 * mm2);
     R e_rad = ((R(0.055974469826360077) * eta + R(0.5809510763115132) * eta2 - R(0.9606726679372312) * eta3
@@ -396,7 +400,7 @@ GWSL_HD PhenomDT<R> phenomd_setup(R M_c, R q, R chi_1, R chi_2, R f_ref, R df, c
         w.alpha_0 = phi_int + w.beta_0 - w.alpha_1 * Mf2 - phi_rd;
 
         // the time (the derivative of the raw ringdown phase at f4) and phase at the reference frequency
-        ringdown_phase(w, w.f4 * M_s, &w.t_0);
+        ringdown_phase(w, Mf_align > R(0.0) ? Mf_align : w.f4 * M_s, &w.t_0);
         w.Mf_ref = f_ref * M_s;
         w.psi_ref = raw_phase(w, f_ref);
     }

@@ -6,12 +6,35 @@
 
 namespace gwsl {
 
+// The edges first .. last - 1 of IMRPhenomNSBH, all of them in the regions of nsbh_at (see edges_fast)
+template <int REGIONS>
+inline float edges_nsbh(const Tables& t, const NSBH& waveform, int first, int last, float* out) {
+    const NSBH w = waveform;                        // a copy, which the results do not alias
+    float sum = 0.0f;
+#pragma omp simd reduction(+ : sum)
+    for (int e = first; e < last; e++) {
+        float amplitude, phase;
+        nsbh_at(w.phase, w.amplitude, t.powers + N_POWERS * e, &amplitude, &phase, REGIONS);
+        out[2 * e] = amplitude * t.inv_scale * t.edges[4 * e + 1];
+        out[2 * e + 1] = phase - t.edges[4 * e + 2];
+        sum += t.edges[4 * e + 3] * out[2 * e + 1];
+    }
+    return sum;
+}
+
 // Step 1 in the form for one thread: the active edges in a loop that vectorises; the edges above the fiducial's
 // cutoff have no weight in the bins or in the linear-free shift. Returns the sum of the edges' terms of the shift.
 inline float edges_fast(const Tables& t, const Waveform& w, float* out) {
+    if (w.kind == IMRPHENOMNSBH) {                  // the frequencies increase: the regions are ranges of edges
+        int n = 0, k;
+        while (n < t.n_active && t.edges[4 * n] < w.nsbh.phase.f1) n++;
+        for (k = n; k < t.n_active && t.edges[4 * k] < w.nsbh.phase.f2;) k++;
+        return edges_nsbh<NSBH_INSPIRAL>(t, w.nsbh, 0, n, out) + edges_nsbh<NSBH_INTERMEDIATE>(t, w.nsbh, n, k, out)
+             + edges_nsbh<NSBH_ALL>(t, w.nsbh, k, t.n_active, out);
+    }
     const MassPowers m = mass_powers(w.model.bbh);
     float sum = 0.0f;
-    if (w.tidal) {
+    if (w.kind == IMRPHENOMD_NRTIDALV2) {
 #pragma omp simd reduction(+ : sum)
         for (int e = 0; e < t.n_active; e++) {
             float amplitude, phase;
