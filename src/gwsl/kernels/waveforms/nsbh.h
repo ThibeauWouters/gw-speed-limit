@@ -316,15 +316,14 @@ GWSL_HD NSBHAmplitudeT<R> nsbh_amplitude_setup(R M_c, R q, R chi_1, R chi_2, R l
     w.e_1 = math::exp(half);
     w.e_2 = R(1.0) / w.e_1;
 
-    // the prefactors: the PN amplitude A_N v^2 sqrt(pi / (1.5 v dx/dt)) is a_n x^(-7/6) times its polynomials
-    R a_n = R(8.0) * eta * math::sqrt(pi / R(5.0)) * math::sqrt(pi / (R(1.5 * 64.0 / 5.0) * eta)) * R(0.2630218421750395);
-    w.pm = (star ? R(1.25) : R(1.0) + R(0.5) * lambda - R(0.25) * lambda2) * gamma_1 / a_n;
-    w.rd = ringdown * delta_1 * sigma * sigma / a_n;
+    // the prefactors: the PN amplitude A_N v^2 sqrt(pi / (1.5 v dx/dt)) is a_n x^(-7/6) times its polynomials, with
+    // a_n proportional to sqrt(eta); in amp_0, with the power of the total mass, eta cancels: M_c^(5/6)
+    const R inv_a_n = R(1.0 / 0.6746772380209151) / root_eta;
+    w.pm = (star ? R(1.25) : R(1.0) + R(0.5) * lambda - R(0.25) * lambda2) * gamma_1 * inv_a_n;
+    w.rd = ringdown * delta_1 * sigma * sigma * inv_a_n;
     w.x_rd = f_rd;
     w.width = R(0.25) * sigma * sigma;
-    R M = M_c / math::pow(eta, R(0.6)), M_s = M * R(4.925490947641267e-6);       // and M_s^(-7/6) of x^(-7/6)
-    w.amp_0 = a_n * R(2.0) * math::sqrt(R(5.0) / (R(64.0) * pi)) * (M * R(1.476625038050124729627979840144936351e3 / 3.085677581491367e22))
-            / math::sqrt(math::cbrt(M_s));
+    w.amp_0 = R(7.806521525937891e-20) * M_c / math::sqrt(math::cbrt(M_c));
     return w;
 }
 
