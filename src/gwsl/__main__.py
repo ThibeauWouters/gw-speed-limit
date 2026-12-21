@@ -23,7 +23,7 @@ from .data import REVISION, WINDOW_POWERS, command_window_power, set_window_powe
 from .run import Stream, analyse, save
 from .rungs import RUNGS, TOP
 
-WAVEFORMS = ["IMRPhenomD", "IMRPhenomD_NRTidalv2", "IMRPhenomXPHM", "IMRPhenomXPHM-SpinTaylor"]
+WAVEFORMS = ["IMRPhenomD", "IMRPhenomD_NRTidalv2", "IMRPhenomNSBH", "IMRPhenomXPHM", "IMRPhenomXPHM-SpinTaylor"]
 HIGH_PRECISION = ("IMRPhenomXPHM-SpinTaylor: the end of the inspiral angles from LAL's own integration of the end "
                   "of the inspiral, past the root of its energy test, rather than from the last time sample before "
                   "that root, as the reference code has it (spintaylor_end 'lal'; up to ten times slower for heavy "
@@ -90,8 +90,7 @@ def main(argv=None):
                            help="the class of the events (default BBH)")
     catalogue.add_argument("--events", nargs="+", help="only these events of the class")
     catalogue.add_argument("--rung", choices=[k.removeprefix("rung") for k in RUNGS], default=TOP.removeprefix("rung"))
-    catalogue.add_argument("--waveform", choices=["IMRPhenomD", "IMRPhenomD_NRTidalv2", "IMRPhenomXPHM",
-                                                  "IMRPhenomXPHM-SpinTaylor"],
+    catalogue.add_argument("--waveform", choices=WAVEFORMS,
                            help="the waveform model (default: that of the class of each event)")
     catalogue.add_argument("--seed", type=int, default=1, help="the random seed of every run (default 1)")
     catalogue.add_argument("--preset", choices=["default", "escalated"],

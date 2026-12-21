@@ -1,5 +1,3 @@
-from dataclasses import replace
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -7,7 +5,7 @@ import pytest
 from test_calibrated import prior as calibration_prior
 from test_calibrated import with_signal
 from test_kernels import BNS, NSBH, bns_data
-from test_prior import TRIGGER, prior
+from test_prior import TRIGGER, nsbh_prior, prior
 from test_relbin import P, arrival_times
 
 from gwsl import kernels
@@ -27,9 +25,8 @@ def setup(tidal, waveform="IMRPhenomD_NRTidalv2"):
         fd, f_ref, relbin = bns_data(about, waveform), 40.0, {"epsilon": 0.3, "df_max": 4.0}
         p = PUBLISHED["GW170817"]
         base = TidalPrior(p["bounds"], p["lambda_max"], about["ra"], about["dec"])
-        if about is NSBH:         # the tidal prior about this source; lambda_1 is a coordinate that the model ignores
-            base = TidalPrior(replace(p["bounds"], M_c=(2.56, 2.60), a_max=0.5, d_L=(1.0, 500.0)),
-                              p["lambda_max"], about["ra"], about["dec"])
+        if about is NSBH:         # the prior of GW200115 about this source, with a sampled sky
+            base = nsbh_prior(M_c=(2.56, 2.60), d_L=(1.0, 500.0))
         fiducial = {k: about[k] for k in ("M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2") if k in about}
     else:
         fd, about, f_ref, relbin, waveform = with_signal(), P, 20.0, {}, "IMRPhenomD"
@@ -77,9 +74,10 @@ def test_the_compiled_density_is_that_of_the_sampling_coordinates(waveform):
     assert np.all(np.abs(a - b)[finite] < tolerance)
 
 
+@pytest.mark.parametrize("waveform", ["IMRPhenomD", "IMRPhenomNSBH"])
 @pytest.mark.parametrize("sampler", ["de", "latent"])
-def test_a_compiled_stage_gives_the_evidence_of_the_jax_sampler(sampler):
-    likelihood, coordinates, box, _ = setup(False)
+def test_a_compiled_stage_gives_the_evidence_of_the_jax_sampler(sampler, waveform):
+    likelihood, coordinates, box, _ = setup(waveform != "IMRPhenomD", waveform)
     settings = {"n_live": 512, "n_delete": 256, "seed": 3, "log": None}
     reference = de_nested_sampling(likelihood, coordinates, box, n_steps=40, dtype=jnp.float32, **settings)
     if sampler == "de":

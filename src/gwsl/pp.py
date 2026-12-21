@@ -29,6 +29,7 @@ PARAMETERS = ["M_c", "q", "chi_1", "chi_2", "d_L", "iota", "ra", "dec", "psi", "
 # which is fixed at its host galaxy
 SCORED = {"IMRPhenomD": PARAMETERS,
           "IMRPhenomD_NRTidalv2": ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "psi", "t_c"],
+          "IMRPhenomNSBH": ["M_c", "q", "chi_1", "chi_2", "lambda_2", "d_L", "iota", "ra", "dec", "psi", "t_c"],
           "IMRPhenomXPHM": ["M_c", "q", "a_1", "a_2", "tilt_1", "tilt_2", "phi_12", "phi_jl", "theta_jn", "d_L", "ra",
                             "dec", "psi", "t_c"]}
 SCORED["IMRPhenomXPHM-SpinTaylor"] = SCORED["IMRPhenomXPHM"]

@@ -64,6 +64,10 @@ SETTINGS = {
                              "bank": {"step": 1e-4, "q": (0.9,), "chi": (0.0,)}, "filter": {"f_max": 1024.0, "batch": 32},
                              "fiducial": {"lambda_1": 300.0, "lambda_2": 300.0}, "relbin": {"epsilon": 0.3, "df_max": 4.0},
                              "refit": 8},
+    "IMRPhenomNSBH": {"n_stages": 2, "sampler": {"n_live": 1000, "n_delete": 100},
+                      "bank": {"step": 2e-4, "q": (0.5, 0.2), "chi": (-0.2, 0.0, 0.2)},
+                      "filter": {"f_max": 1024.0, "batch": 32}, "fiducial": {"lambda_2": 300.0},
+                      "relbin": {"epsilon": 0.3, "df_max": 4.0}, "refit": 8},
 }
 # The second rung of IMRPhenomXPHM: the fiducial of the first stage comes from the second rung of IMRPhenomD, with the
 # fiducial refitted after its last stage too (its sampler pinned at 1000 live points and 100 deleted per iteration),
@@ -77,6 +81,7 @@ PRECESSING["IMRPhenomXPHM-SpinTaylor"] = PRECESSING["IMRPhenomXPHM"]
 # IMRPhenomD that find the first fiducial of IMRPhenomXPHM use those of IMRPhenomD.
 DE = {"IMRPhenomD": {"n_live": 2048, "n_delete": 512, "n_steps": 112, "d_hat_max": 2000.0},
       "IMRPhenomD_NRTidalv2": {"n_live": 2048, "n_delete": 1024, "n_steps": 112, "d_hat_max": 4000.0},
+      "IMRPhenomNSBH": {"n_live": 2048, "n_delete": 1024, "n_steps": 112, "d_hat_max": 4000.0},
       "IMRPhenomXPHM": {"n_live": 4096, "n_delete": 1024, "n_steps": 224, "d_hat_max": 2000.0}}
 DE["IMRPhenomXPHM-SpinTaylor"] = DE["IMRPhenomXPHM"]
 # From the ninth rung on, the stages before the last, which only find the fiducial of the next, run with fewer live
@@ -96,6 +101,8 @@ LATENT = {"IMRPhenomD": {"sampler": "latent", "n_live": 2048, "n_delete": 1024, 
                          "d_hat_max": 2000.0},
           "IMRPhenomD_NRTidalv2": {"sampler": "latent", "n_live": 2048, "n_delete": 1024, "mode_keys": ["iota"],
                                    "d_hat_max": 4000.0},
+          "IMRPhenomNSBH": {"sampler": "latent", "n_live": 2048, "n_delete": 1024, "mode_keys": ["iota"],
+                            "d_hat_max": 4000.0},
           "IMRPhenomXPHM": {"sampler": "latent", "d_hat_max": 2000.0,
                             **{k: v for k, v in CATALOGUE.items() if k not in ("epsilon", "pilot")}}}
 LATENT["IMRPhenomXPHM-SpinTaylor"] = LATENT["IMRPhenomXPHM"]
@@ -163,6 +170,8 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
     ``latent`` (and ``de``), the stages use the sampler of ``gwsl.latent`` with the settings of ``LATENT``. With
     ``compiled_refit`` (and ``calibration``), the exact likelihood of the refits is the compiled kernel on the CPU
     (``gwsl.kernels.exact_likelihood``) where it is built."""
+    if mc_prior == "search" and waveform != "IMRPhenomD":
+        raise NotImplementedError(f"the chirp-mass prior from the search is not built for {waveform}")
     w = SETTINGS[waveform]
     defaults = LATENT[waveform] if latent else (DE[waveform] if de else w["sampler"])
     n_stages, settings = w["n_stages"], {**defaults, **settings}
@@ -269,7 +278,7 @@ def _aligned(event, log_likelihood, prior, waveform, seed, log, n_refit, setting
 
 def without_tides(fiducial):
     """The fiducial of relative binning for a point of the analysis: the point with no tides (lambda_1 = lambda_2 = 0)
-    for a binary neutron star, and the point itself otherwise.
+    for a waveform with matter, and the point itself otherwise.
 
     The tides end the waveform of IMRPhenomD_NRTidalv2 earlier the larger they are. With the tides of the point, the
     fiducial can end below the frequencies at which the waveforms of other points of the posterior, with smaller tides,

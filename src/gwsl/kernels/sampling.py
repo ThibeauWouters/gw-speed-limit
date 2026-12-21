@@ -8,17 +8,18 @@ import numpy as np
 
 from .library import register
 
-CHART_SIZE = 62
+CHART_SIZE = 68
 MAX_DIMENSIONS = 14
 
 
 def chart_array(coordinates, box):
     """The chart of the compiled density (``chart.h``): the box of the cube and the prior, as a flat array, for the
     sampling coordinates of a waveform (a ``gwsl.coordinates.SamplingCoordinates``)."""
-    from ..prior import PrecessingPrior, TidalPrior
+    from ..prior import NSBHPrior, PrecessingPrior, TidalPrior
 
     prior = coordinates.prior
     tidal, precessing = isinstance(prior, TidalPrior), isinstance(prior, PrecessingPrior)
+    nsbh = isinstance(prior, NSBHPrior)
     keys = list(coordinates.sampled)
     lo = np.zeros(MAX_DIMENSIONS)
     width = np.ones(MAX_DIMENSIONS)
@@ -38,11 +39,15 @@ def chart_array(coordinates, box):
             log_constant += -2 * np.log(2)
         t, t_c, basis, vertex = prior.box["t_det"], b.t_c, prior.basis, prior.first.vertex
         ra = dec = lambda_max = 0.0
+        if nsbh:
+            log_constant += -prior.log_norm_lambda
+            lambda_max = b.lambda_max
+    masses = [*b.m_1, *b.m_2] if nsbh else [0.0, 0.0, 0.0, 0.0]           # their bounds, not read otherwise
     weights = np.zeros(3)
     weights[: len(coordinates.weights)] = list(coordinates.weights.values())
-    out = np.concatenate([[float(tidal), float(precessing), len(keys)], lo, width,
-                          [np.sum(np.log(width[: len(keys)])), log_constant, b.a_max, *b.M_c, b.q_min, *b.d_L, *t, *t_c,
-                           lambda_max], np.asarray(basis).ravel(), [coordinates.gmst, ra, dec], vertex, weights])
+    out = np.concatenate([[float(tidal), float(nsbh), float(precessing), len(keys)], lo, width,
+                          [np.sum(np.log(width[: len(keys)])), log_constant, b.a_max, coordinates.a_max_2, *b.M_c, b.q_min, *b.d_L, *t, *t_c,
+                           lambda_max, *masses], np.asarray(basis).ravel(), [coordinates.gmst, ra, dec], vertex, weights])
     assert len(out) == CHART_SIZE
     return out.astype(np.float32)
 

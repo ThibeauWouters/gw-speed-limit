@@ -25,11 +25,22 @@ from . import __version__
 from .data import DATASET, REVISION, Event, event_folder, frequency_domain, read_event, waveform_f_min, window_info
 from .detectors import sidereal_time
 from .likelihood import phase_marginalised_likelihood
-from .prior import PUBLISHED, PrecessingPrior, Prior, TidalPrior, component_masses, lvk_bounds, lvk_prior
+from .prior import (
+    PUBLISHED,
+    NSBHPrior,
+    PrecessingPrior,
+    Prior,
+    TidalPrior,
+    component_masses,
+    lvk_bounds,
+    lvk_prior,
+    nsbh_bounds,
+)
 from .rungs import RUNGS, TOP
 
 WAVEFORM = "IMRPhenomD"
-WAVEFORMS = {"BBH": "IMRPhenomD", "BNS": "IMRPhenomD_NRTidalv2"}   # the model for each class of event
+# the model for each class of event
+WAVEFORMS = {"BBH": "IMRPhenomD", "BNS": "IMRPhenomD_NRTidalv2", "NSBH": "IMRPhenomNSBH"}
 PACKAGES = ["numpy", "scipy", "jax", "jaxlib", "jax-cuda12-plugin", "ripplegw", "blackjax", "huggingface_hub"]
 
 
@@ -111,6 +122,8 @@ def prior_of(event, waveform):
                                sidereal_time(s["trigger_time"]))
     if waveform == "IMRPhenomD":
         return Prior(lvk_bounds(event.priors, s["trigger_time"]), event.detectors, sidereal_time(s["trigger_time"]))
+    if waveform == "IMRPhenomNSBH":
+        return NSBHPrior(nsbh_bounds(event.priors, s["trigger_time"]), event.detectors, sidereal_time(s["trigger_time"]))
     if event.priors:
         raise NotImplementedError("the LVK priors of binary neutron stars are not read yet")
     return TidalPrior(**PUBLISHED[event.info.get("gwosc_name", event.name)])

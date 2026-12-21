@@ -210,7 +210,7 @@ class SamplingCoordinates:
     phase that is linear in frequency at a fraction of the cost of the precessing waveform.
 
     Args:
-        prior: the prior (a ``gwsl.prior.Prior``, ``gwsl.prior.TidalPrior`` or ``gwsl.prior.PrecessingPrior``).
+        prior: the prior (a ``gwsl.prior.Prior``, ``NSBHPrior``, ``TidalPrior`` or ``PrecessingPrior``).
         weights: the share of each detector in the network (see ``network_weights``).
         gmst: the Greenwich mean sidereal time at the trigger [rad].
         shift: the linear-free time shift, a function of the intrinsic parameters (see ``linear_free_shift``), or None
@@ -230,6 +230,7 @@ class SamplingCoordinates:
         self.precessing = isinstance(prior, PrecessingPrior)
         self.time = "t_c" if self.tidal else "t_det"
         self.a_max = prior.bounds.a_max
+        self.a_max_2 = getattr(prior.bounds, "a_max_2", self.a_max)
         if self.precessing:
             new = {"q": "lnq", "tilt_1": "cos_tilt_1", "tilt_2": "cos_tilt_2", "theta_jn": "cos_theta_jn",
                    "d_L": "d_hat", self.time: "tau"}
@@ -246,9 +247,11 @@ class SamplingCoordinates:
         return self.prior.sky(c["zenith"], c["azimuth"])
 
     def _spin_line(self, chi_eff, q):
-        """The range of chi_2 on the line chi_1 + q chi_2 = (1 + q) chi_eff inside the square |chi_1|, |chi_2| <= a_max."""
-        a = self.a_max
-        return jnp.maximum(-a, ((1 + q) * chi_eff - a) / q), jnp.minimum(a, ((1 + q) * chi_eff + a) / q)
+        """The range of chi_2 on the line chi_1 + q chi_2 = (1 + q) chi_eff inside the square |chi_1|, |chi_2| <= a_max
+        (for a neutron-star-black-hole binary the rectangle |chi_1| <= a_max, |chi_2| <= a_max_2, which some lines miss: the
+        range is then empty, its lower end above its upper one)."""
+        a, a_2 = self.a_max, self.a_max_2
+        return jnp.maximum(-a_2, ((1 + q) * chi_eff - a) / q), jnp.minimum(a_2, ((1 + q) * chi_eff + a) / q)
 
     def _shift(self, b):
         if self.shift is None:
@@ -316,7 +319,8 @@ class SamplingCoordinates:
             for k in ("cos_tilt_1", "cos_tilt_2", "cos_theta_jn"):
                 inside &= jnp.abs(c[k]) < 1
         else:
-            inside &= (c["cumchidiff"] > 0) & (c["cumchidiff"] < 1)
+            lo, hi = self._spin_line(c["chi_eff"], b["q"])
+            inside &= (c["cumchidiff"] > 0) & (c["cumchidiff"] < 1) & (hi > lo)
         return jnp.where(inside, self.prior.log_prior(b) + log_jacobian, -jnp.inf)
 
     def mirror(self, c, move, u):
@@ -358,7 +362,8 @@ class SamplingCoordinates:
             if k == "lnq":
                 out[k] = (float(np.log(self.prior.bounds.q_min)), 0.0)
             elif k == "chi_eff":
-                out[k] = (-self.a_max, self.a_max)
+                a = max(self.a_max, self.a_max_2)
+                out[k] = (-a, a)
             elif k == "cumchidiff":
                 out[k] = (0.0, 1.0)
             elif k.startswith("cos_"):
