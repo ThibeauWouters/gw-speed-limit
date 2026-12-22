@@ -20,7 +20,7 @@ calls them next to them:
 | | |
 |---|---|
 | `core/` | what every part shares: the qualifiers that compile a function for both devices, counter-based random numbers, eight-lane vectors for the CPU |
-| `waveforms/` | IMRPhenomD, IMRPhenomD_NRTidalv2 and IMRPhenomNSBH in single precision; IMRPhenomXPHM in double precision (`xphm/`: the modes, the MSA and SpinTaylor angles, the twist), and its mixed-precision edges for the GPU (`xphm/edge32.h`) |
+| `waveforms/` | IMRPhenomD, IMRPhenomD_NRTidalv2, IMRPhenomXAS_NRTidalv3 and IMRPhenomNSBH in single precision; IMRPhenomXPHM in double precision (`xphm/`: the modes, the MSA and SpinTaylor angles, the twist), and its mixed-precision edges for the GPU (`xphm/edge32.h`) |
 | `likelihood/` | the binned likelihood of each waveform and its calibration marginal: the step-by-step form (`aligned.h`, `precessing.h`), the forms of the CPU (`*_cpu.h`) and of the GPU (`*_gpu.cuh`), and the exact likelihood of the refits (`exact.h`) |
 | `density/` | the map from the unit cube to the physical parameters, the prior, and the density |
 | `samplers/` | the bookkeeping of a stage (`stage.h`, `latent.h`), the moves (`de.h`, `moves.h`) and the stages on the GPU (`de_gpu.cuh`, `latent_gpu.cuh`) |

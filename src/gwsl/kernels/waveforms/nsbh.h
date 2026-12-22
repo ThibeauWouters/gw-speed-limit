@@ -1,4 +1,4 @@
-// IMRPhenomNSBH (1905.07179) as ripple and LAL compute it: a black hole (body 1) and a neutron star (body 2).
+// IMRPhenomNSBH (2002.08383) as ripple and LAL compute it: a black hole (body 1) and a neutron star (body 2).
 //
 // The phase is that of IMRPhenomD (phenomd.h) with the final spin of the NSBH remnant (1903.11622), the quadrupole of
 // the neutron star, and the tidal phase of NRTidalv2 (nrtidal.h) for the star alone. Its time is aligned as in LAL, by

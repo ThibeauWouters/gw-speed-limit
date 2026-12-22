@@ -10,7 +10,7 @@ call, so that the run is still a single compiled program.
 ## The kernel
 
 The kernel (`gwsl.kernels`) computes, for a batch of points, what the likelihood of the seventh rung computes: the
-waveform (IMRPhenomD, IMRPhenomD_NRTidalv2 or IMRPhenomNSBH) at the edges of the bins, its amplitude ratio and phase difference to the
+waveform (IMRPhenomD, IMRPhenomD_NRTidalv2, IMRPhenomXAS_NRTidalv3 or IMRPhenomNSBH) at the edges of the bins, its amplitude ratio and phase difference to the
 fiducial, the contributions of each bin to $\langle d | h \rangle$ and $\langle h | h \rangle$ in each detector, and the
 marginalisation over the phase and the calibration. The waveforms follow ripple term by term (`phenomd.h`, `nrtidal.h`),
 with the derivatives that ripple takes by automatic differentiation at the transition frequencies written out, and agree

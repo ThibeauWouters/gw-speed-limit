@@ -45,6 +45,20 @@ h_plus, h_cross = phenomd_nrtidalv2(fd.f, M_c=1.1975, q=0.8, chi_1=0.02, chi_2=-
                                     d_L=40.0, iota=0.7, f_ref=23.0)
 ```
 
+A more recent model is IMRPhenomXAS_NRTidalv3 ([Pratten et al. 2020](https://arxiv.org/abs/2001.11412) for IMRPhenomXAS,
+[Abac et al. 2024](https://arxiv.org/abs/2311.07456) for NRTidalv3), with a newer model of the black-hole binary and a
+tidal phase whose Love numbers depend on the frequency. It takes the same parameters (`phenomxas_nrtidalv3`), and is
+chosen by name:
+
+```bash
+gwsl run GW170817 --waveform IMRPhenomXAS_NRTidalv3
+```
+
+It is ripple's model, apart from what makes the phase at one frequency depend on the other frequencies of the array, which
+a likelihood on the edges of bins cannot have. The time is always aligned at the merger frequency (LALSimulation and ripple
+take the last frequency if that is lower, which only shifts the time), and the tidal phase above the merger, where the
+amplitude is tapered, is neither frozen after its minimum nor replaced by its post-Newtonian form.
+
 ## A black hole and a neutron star
 
 For a black hole and a neutron star there is IMRPhenomNSBH ([Thompson et al. 2020](https://arxiv.org/abs/2002.08383)).
@@ -85,6 +99,14 @@ A single evaluation on these 3505 frequencies takes about 0.6 ms on a CPU.
 For IMRPhenomD_NRTidalv2, the tests compare with LALSimulation at five frequencies between 23 and 1500 Hz for one set of
 parameters, where the two agree to $10^{-5}$ in both polarisations; the difference is a constant phase of
 $10^{-5}$ rad, which has no effect on the likelihood, since the phase is marginalised.
+
+For IMRPhenomXAS_NRTidalv3, the tests compare the model with ripple's, and the kernel with the model. Against LALSimulation,
+at 1500 draws from the prior of GW170817, the mismatch (20 to 2048 Hz, design sensitivity, maximised over the time and the
+phase) has a median of $10^{-15}$ and a maximum of $10^{-4}$, the latter from the tidal phase above the merger for pairs of
+deformabilities that no equation of state gives. This is with the relation between the quadrupole and the deformability of a
+star that LALSimulation 6.2 uses. ripple has an older fit of it, 0.2% different (and different below $\Lambda = 0.5$, where
+LALSimulation takes a black hole), for this model and for IMRPhenomD_NRTidalv2 alike: with it, the median mismatch for spins
+up to 0.4 is $2 \times 10^{-8}$.
 
 For IMRPhenomNSBH, the tests compare with LALSimulation at five frequencies between 23 and 1500 Hz for two sets of
 parameters. For 400 random sources, with mass ratios between 0.02 and 1, black-hole spins up to 0.99 and deformabilities
