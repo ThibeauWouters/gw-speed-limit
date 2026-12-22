@@ -22,6 +22,21 @@ inline float edges_nsbh(const Tables& t, const NSBH& waveform, int first, int la
     return sum;
 }
 
+// The same for IMRPhenomXAS_NRTidalv3, in the regions of xas_phase_at and xas_amplitude_at
+template <int REGIONS>
+inline float edges_xas(const Tables& t, const XasNRTidal& waveform, int first, int last, float* out) {
+    const XasNRTidal w = waveform;
+    float sum = 0.0f;
+#pragma omp simd reduction(+ : sum)
+    for (int e = first; e < last; e++) {
+        const float* p = t.powers + N_POWERS * e;
+        out[2 * e] = xas_amplitude_at(w.amplitude, p, REGIONS) * t.inv_scale * t.edges[4 * e + 1];
+        out[2 * e + 1] = xas_phase_at(w.phase, p, REGIONS) - t.edges[4 * e + 2];
+        sum += t.edges[4 * e + 3] * out[2 * e + 1];
+    }
+    return sum;
+}
+
 // Step 1 in the form for one thread: the active edges in a loop that vectorises; the edges above the fiducial's
 // cutoff have no weight in the bins or in the linear-free shift. Returns the sum of the edges' terms of the shift.
 inline float edges_fast(const Tables& t, const Waveform& w, float* out) {
@@ -31,6 +46,14 @@ inline float edges_fast(const Tables& t, const Waveform& w, float* out) {
         for (k = n; k < t.n_active && t.edges[4 * k] < w.nsbh.phase.f2;) k++;
         return edges_nsbh<NSBH_INSPIRAL>(t, w.nsbh, 0, n, out) + edges_nsbh<NSBH_INTERMEDIATE>(t, w.nsbh, n, k, out)
              + edges_nsbh<NSBH_ALL>(t, w.nsbh, k, t.n_active, out);
+    }
+    if (w.kind == IMRPHENOMXAS_NRTIDALV3) {
+        const float simple = xas_simple(w.xas.phase, w.xas.amplitude), ringdown = fminf(w.xas.phase.f2, w.xas.amplitude.f2);
+        int n = 0, k;
+        while (n < t.n_active && t.edges[4 * n] < simple) n++;
+        for (k = n; k < t.n_active && t.edges[4 * k] < ringdown;) k++;
+        return edges_xas<XAS_INSPIRAL>(t, w.xas, 0, n, out) + edges_xas<XAS_INTERMEDIATE>(t, w.xas, n, k, out)
+             + edges_xas<XAS_ALL>(t, w.xas, k, t.n_active, out);
     }
     const MassPowers m = mass_powers(w.model.bbh);
     float sum = 0.0f;

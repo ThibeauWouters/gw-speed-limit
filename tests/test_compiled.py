@@ -93,7 +93,7 @@ def test_the_exact_likelihood_of_the_refits_is_that_of_jax_in_double_precision(w
     from gwsl.likelihood import calibrated_likelihood
 
     tidal = waveform != "IMRPhenomD"
-    about = {"IMRPhenomD": P, "IMRPhenomD_NRTidalv2": BNS, "IMRPhenomNSBH": NSBH}[waveform]
+    about = {"IMRPhenomD": P, "IMRPhenomNSBH": NSBH}.get(waveform, BNS)
     fd, f_ref = (bns_data(about, waveform), 40.0) if tidal else (with_signal(), 20.0)
     calibration = calibration_prior(0.05, mu=0.01)
     compiled = kernels.exact_likelihood(fd, ["H1", "L1"], TRIGGER, f_ref, calibration, waveform)

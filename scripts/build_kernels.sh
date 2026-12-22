@@ -18,12 +18,23 @@ cxx=${CXX:-g++}
 nvcc=${NVCC:-nvcc}
 arch=${CUDA_ARCH:-sm_89}
 
+# The compilers run side by side, and the script fails if one of them does
+jobs=()
 "$cxx" -O3 -march=native -fopenmp -fno-math-errno -fno-trapping-math -w -shared -fPIC -I"$jaxlib" -I"$kernels" \
     "$kernels/cpu.cc" -o "$out/libgwsl_cpu.so" &
+cpu=$!
 if command -v "$nvcc" > /dev/null; then
-    "$nvcc" -O3 -arch="$arch" -use_fast_math -std=c++17 -diag-suppress 940,2473 -shared -Xcompiler -fPIC,-w,-fopenmp \
-        -lgomp -I"$jaxlib" -I"$kernels" "$kernels"/gpu/{aligned,precessing,samplers}.cu -o "$out/libgwsl_cuda.so" &
+    objects=$(mktemp -d "$out/objects.XXXXXX")
+    for unit in aligned precessing samplers; do
+        "$nvcc" -c -O3 -arch="$arch" -use_fast_math -std=c++17 -diag-suppress 940,2473 -Xcompiler -fPIC,-w,-fopenmp \
+            -I"$jaxlib" -I"$kernels" "$kernels/gpu/$unit.cu" -o "$objects/$unit.o" &
+        jobs+=($!)
+    done
+    for job in "${jobs[@]}"; do wait "$job"; done
+    "$nvcc" -arch="$arch" -shared -Xcompiler -fPIC,-fopenmp -lgomp "$objects"/{aligned,precessing,samplers}.o \
+        -o "$out/libgwsl_cuda.so"
+    rm -r "$objects"
 else
     echo "nvcc not found: the GPU library is not built" >&2
 fi
-wait
+wait "$cpu"

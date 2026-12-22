@@ -1,5 +1,5 @@
-"""The binned likelihood of the aligned-spin waveforms (IMRPhenomD, IMRPhenomD_NRTidalv2 and IMRPhenomNSBH) as a
-compiled kernel (``likelihood/aligned.h``)."""
+"""The binned likelihood of the aligned-spin waveforms (IMRPhenomD, IMRPhenomD_NRTidalv2, IMRPhenomNSBH and
+IMRPhenomXAS_NRTidalv3) as a compiled kernel (``likelihood/aligned.h``)."""
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -9,9 +9,11 @@ from ..coordinates import SHIFT_MAX
 from ..relbin import EPSILON, single_precision_tables
 from .library import register
 
-WAVEFORMS = {"IMRPhenomD": 0, "IMRPhenomD_NRTidalv2": 1, "IMRPhenomNSBH": 2}   # the waveform attribute of the kernel
+WAVEFORMS = {"IMRPhenomD": 0, "IMRPhenomD_NRTidalv2": 1, "IMRPhenomNSBH": 2,
+             "IMRPhenomXAS_NRTidalv3": 3}                       # the waveform attribute of the kernel
 PARAMETERS = ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "ra", "dec", "psi", "t_c"]
 TARGET = "gwsl_likelihood"
+FAST = "gwsl_fast_likelihood"       # the same likelihood on the GPU in the fast form (the CPU has only that form)
 SCALARS = ["inv_scale", "f_ref", "df", "gmst"]   # the attributes that the density and the stages take as an array
 
 
@@ -28,6 +30,14 @@ def _edge_weights(linear_free):
     out[:-1] += 0.5 * per_bin
     out[1:] += 0.5 * per_bin
     return out
+
+
+def _powers(f, widths, waveform):
+    """The powers of the frequencies of the edges that the fast forms use (``fill_powers`` in ``tables.h``)."""
+    f = np.asarray(f, float)
+    fourth = f ** (5.78 / 3) if waveform == "IMRPhenomXAS_NRTidalv3" else f ** 0.75
+    return np.stack([f, np.log(f), np.cbrt(f), 1 / np.cbrt(f), fourth, f ** (-7 / 6), 1 / f,
+                     np.append(1 / np.asarray(widths, float), 0.0)], axis=1).astype(np.float32)
 
 
 class CompiledLikelihood:
@@ -50,13 +60,22 @@ class CompiledLikelihood:
         self.stage_arrays = [jnp.asarray(a) for a in arrays] + [jnp.asarray(np.array(scalars, np.float32))]
         self.stage_attributes = {**{k: v for k, v in attributes.items() if k not in SCALARS},
                                  "shift_max": np.float32(SHIFT_MAX)}
+        self.fast = None                # the arrays and attributes of the fast form
+        if jax.default_backend() == "gpu":
+            edges, widths, variances = (np.asarray(arrays[i]) for i in (0, 1, 5))
+            waveform = {i: name for name, i in WAVEFORMS.items()}[int(attributes["waveform"])]
+            seen = np.flatnonzero(edges[:, 1] > 0)
+            n_active = int(seen[-1]) + 1 if len(seen) and seen[-1] > 0 else len(edges)
+            self.fast = ([*arrays, _powers(edges[:, 0], widths, waveform)],
+                         {**attributes, "n_active": np.int32(n_active), "variance_values": variances.ravel()})
         self._plain = self._point(0.0)
         self._shifted = self._point(SHIFT_MAX)
 
     def _call(self, points, shift_max):
         out = jax.ShapeDtypeStruct((points.shape[0],), jnp.float32)
-        call = jax.ffi.ffi_call(TARGET, (out, out), vmap_method="sequential")
-        return call(points, *self.arrays, **self.attributes, shift_max=np.float32(shift_max))
+        target, arrays, attributes = (TARGET, self.arrays, self.attributes) if self.fast is None else (FAST, *self.fast)
+        call = jax.ffi.ffi_call(target, (out, out), vmap_method="sequential")
+        return call(points, *arrays, **attributes, shift_max=np.float32(shift_max))
 
     def _point(self, shift_max):
         """The likelihood of one point as a function of its parameters (12,), such that ``jax.vmap`` makes it one

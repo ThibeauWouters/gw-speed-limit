@@ -69,6 +69,7 @@ SETTINGS = {
                       "filter": {"f_max": 1024.0, "batch": 32}, "fiducial": {"lambda_2": 300.0},
                       "relbin": {"epsilon": 0.3, "df_max": 4.0}, "refit": 8},
 }
+SETTINGS["IMRPhenomXAS_NRTidalv3"] = SETTINGS["IMRPhenomD_NRTidalv2"]
 # The second rung of IMRPhenomXPHM: the fiducial of the first stage comes from the second rung of IMRPhenomD, with the
 # fiducial refitted after its last stage too (its sampler pinned at 1000 live points and 100 deleted per iteration),
 # and the bins are those of a phase tolerance of 0.2 rad scaled by 2 for the higher modes.
@@ -84,6 +85,7 @@ DE = {"IMRPhenomD": {"n_live": 2048, "n_delete": 512, "n_steps": 112, "d_hat_max
       "IMRPhenomNSBH": {"n_live": 2048, "n_delete": 1024, "n_steps": 112, "d_hat_max": 4000.0},
       "IMRPhenomXPHM": {"n_live": 4096, "n_delete": 1024, "n_steps": 224, "d_hat_max": 2000.0}}
 DE["IMRPhenomXPHM-SpinTaylor"] = DE["IMRPhenomXPHM"]
+DE["IMRPhenomXAS_NRTidalv3"] = DE["IMRPhenomD_NRTidalv2"]
 # From the ninth rung on, the stages before the last, which only find the fiducial of the next, run with fewer live
 # points and moves (pilot stages), and the next fiducial is the best of the N_REFIT_TOP points of largest binned
 # likelihood
@@ -106,6 +108,7 @@ LATENT = {"IMRPhenomD": {"sampler": "latent", "n_live": 2048, "n_delete": 1024, 
           "IMRPhenomXPHM": {"sampler": "latent", "d_hat_max": 2000.0,
                             **{k: v for k, v in CATALOGUE.items() if k not in ("epsilon", "pilot")}}}
 LATENT["IMRPhenomXPHM-SpinTaylor"] = LATENT["IMRPhenomXPHM"]
+LATENT["IMRPhenomXAS_NRTidalv3"] = LATENT["IMRPhenomD_NRTidalv2"]
 LATENT_PILOT = {"n_live": 1024, "n_delete": 512}
 # The eleventh rung adapts the number of blocks of moves of each iteration (see ``gwsl.latent.latent_nested_sampling``)
 ADAPT = {"initial_blocks": 4, "min_blocks": 1, "target": 1.0, "smooth": 0.2, "factor": 1.25}

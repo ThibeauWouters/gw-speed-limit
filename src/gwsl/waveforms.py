@@ -14,6 +14,7 @@ For the likelihood in single precision, ``AMPLITUDE_PHASE`` gives the (2, 2) mod
 phase, h = A exp(i Psi), at a distance of 1 Mpc and face on, from which the polarisations follow as
 h_+ = h (1 + cos^2 iota) / 2 and h_x = -i h cos iota.
 """
+import jax
 import jax.numpy as jnp
 from ripplegw.conversions import Mc_eta_to_ms
 from ripplegw.waveforms.cbc.IMRPhenom_NRTidal import IMRPhenomD_NRTidalv2 as nrtidal
@@ -21,6 +22,12 @@ from ripplegw.waveforms.cbc.IMRPhenom_NRTidal.IMRPhenomD_NRTidalv2 import gen_IM
 from ripplegw.waveforms.cbc.IMRPhenomD import IMRPhenomD as phenomd_
 from ripplegw.waveforms.cbc.IMRPhenomD.IMRPhenomD import gen_IMRPhenomD_hphc
 from ripplegw.waveforms.cbc.IMRPhenomD.IMRPhenomD_utils import get_coeffs
+
+from ripplegw.constants import MTSUN, PI
+from ripplegw.waveforms.cbc.IMRPhenom_NRTidal import IMRPhenomXAS_NRTidalv3 as xas_nrtidal
+from ripplegw.waveforms.cbc.IMRPhenom_NRTidal import NRTidalv3_utils as nrtidalv3
+from ripplegw.waveforms.cbc.IMRPhenomX.IMRPhenomX_utils import PhenomX_phase_coeff_table
+from ripplegw.waveforms.cbc.IMRPhenomX.IMRPhenomXAS import Phase, PhaseDerivative
 
 from .ripple_nsbh import IMRPhenomNSBH as nsbh_
 
@@ -71,11 +78,22 @@ def phenom_nsbh(f, M_c, q, chi_1, chi_2, lambda_2, d_L, iota, f_ref):
     return nsbh_.gen_IMRPhenomNSBH_hphc(f, theta, f_ref)
 
 
+def phenomxas_nrtidalv3(f, M_c, q, chi_1, chi_2, lambda_1, lambda_2, d_L, iota, f_ref):
+    """The polarisations of IMRPhenomXAS_NRTidalv3 at the frequencies f. The arguments are those of
+    ``phenomd_nrtidalv2``."""
+    amplitude, phase = phenomxas_nrtidalv3_amplitude_phase(f, M_c, q, chi_1, chi_2, lambda_1, lambda_2, f_ref)
+    h = amplitude / d_L * jnp.exp(1j * phase)
+    return 0.5 * h * (1 + jnp.cos(iota) ** 2), -1j * h * jnp.cos(iota)
+
+
 WAVEFORMS = {
     "IMRPhenomD": lambda f, p, f_ref: phenomd(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"], p["d_L"], p["iota"], f_ref),
     "IMRPhenomD_NRTidalv2": lambda f, p, f_ref: phenomd_nrtidalv2(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"],
                                                                   p["lambda_1"], p["lambda_2"], p["d_L"], p["iota"],
                                                                   f_ref),
+    "IMRPhenomXAS_NRTidalv3": lambda f, p, f_ref: phenomxas_nrtidalv3(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"],
+                                                                      p["lambda_1"], p["lambda_2"], p["d_L"],
+                                                                      p["iota"], f_ref),
     "IMRPhenomNSBH": lambda f, p, f_ref: phenom_nsbh(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"], p["lambda_2"],
                                                      p["d_L"], p["iota"], f_ref),
 }
@@ -109,13 +127,40 @@ def phenom_nsbh_amplitude_phase(f, M_c, q, chi_1, chi_2, lambda_2, f_ref):
     return amplitude.astype(dtype), phase.astype(dtype)
 
 
+def phenomxas_nrtidalv3_amplitude_phase(f, M_c, q, chi_1, chi_2, lambda_1, lambda_2, f_ref):
+    """The amplitude and phase of the (2, 2) mode of IMRPhenomXAS_NRTidalv3 at 1 Mpc, in the precision of the
+    parameters.
+
+    The model is that of ripple and LAL, with what makes the phase at a frequency depend on the other frequencies left
+    out (see ``kernels/waveforms/xasnrtidal.h``): the time is aligned at the merger frequency, also where that is above
+    the last frequency, and the tidal phase above the merger is neither frozen after its minimum nor replaced by its
+    post-Newtonian form, where the amplitude is tapered. The overall sign of ripple's polarisations is left out.
+    """
+    m_1, m_2 = Mc_eta_to_ms(jnp.stack([M_c, symmetric_mass_ratio(q)]))
+    theta = jnp.stack([m_1, m_2, chi_1, chi_2, lambda_1, lambda_2])
+    M_s = (m_1 + m_2) * MTSUN
+    amplitude, psi = xas_nrtidal._bbh_amp_psi(f, theta, jnp.array([1.0, 0.0, 0.0], theta.dtype))
+
+    def tides(f):
+        return nrtidalv3.fullTidalPhaseCorrection(f * M_s, theta, 0.0)
+
+    f_merger = nrtidalv3._get_merger_frequency(theta)
+    slope = PhaseDerivative(f_merger, theta[:4], PhenomX_phase_coeff_table) - jax.grad(tides)(f_merger)
+    psi_ref = Phase(f_ref, theta[:4], PhenomX_phase_coeff_table) - tides(f_ref)
+    phase = psi - tides(f) - psi_ref - slope * (f - f_ref) + PI / 4
+    return (xas_nrtidal._amplitude_of(f, theta, jnp.array([1.0, 0.0, 0.0], theta.dtype), amplitude), phase)
+
+
 AMPLITUDE_PHASE = {
     "IMRPhenomD": lambda f, p, f_ref: phenomd_amplitude_phase(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"], f_ref),
     "IMRPhenomD_NRTidalv2": lambda f, p, f_ref: phenomd_nrtidalv2_amplitude_phase(
+        f, p["M_c"], p["q"], p["chi_1"], p["chi_2"], p["lambda_1"], p["lambda_2"], f_ref),
+    "IMRPhenomXAS_NRTidalv3": lambda f, p, f_ref: phenomxas_nrtidalv3_amplitude_phase(
         f, p["M_c"], p["q"], p["chi_1"], p["chi_2"], p["lambda_1"], p["lambda_2"], f_ref),
     "IMRPhenomNSBH": lambda f, p, f_ref: phenom_nsbh_amplitude_phase(f, p["M_c"], p["q"], p["chi_1"], p["chi_2"],
                                                                      p["lambda_2"], f_ref),
 }
 INTRINSIC = {"IMRPhenomD": ["M_c", "q", "chi_1", "chi_2"],
              "IMRPhenomD_NRTidalv2": ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2"],
+             "IMRPhenomXAS_NRTidalv3": ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2"],
              "IMRPhenomNSBH": ["M_c", "q", "chi_1", "chi_2", "lambda_2"]}

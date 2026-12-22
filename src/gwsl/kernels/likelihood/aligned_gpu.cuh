@@ -315,10 +315,12 @@ inline void stage_pointers(StageTablesHost& h, const float4* base) {
 union PhasePart {
     NRTidal model;
     NSBHPhase nsbh;
+    XasPhase xas;
 };
 union AmplitudePart {
     NRTidal model;
     NSBHAmplitude nsbh;
+    XasAmplitude xas;
 };
 static_assert(sizeof(PhasePart) == sizeof(NRTidal) && sizeof(AmplitudePart) == sizeof(NRTidal),
               "the shared memory of a slot is that of IMRPhenomD_NRTidalv2");
@@ -417,6 +419,9 @@ __device__ __forceinline__ void scalar_stage(const Chart& c, const Tables& t, G&
             NSBHWaveform w;
             setup_waveform<PHASE_PART>(t, p, w);
             g.phase[lane].nsbh = w.model.phase;
+        } else if (t.waveform == IMRPHENOMXAS_NRTIDALV3) {
+            xas_setup<PHASE_PART, float>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_1], p[LAMBDA_2], t.f_ref, &g.phase[lane].xas,
+                                         nullptr);
         } else {
             NRTidalWaveform w;
             setup_waveform<PHASE_PART>(t, p, w);
@@ -427,6 +432,9 @@ __device__ __forceinline__ void scalar_stage(const Chart& c, const Tables& t, G&
         NSBHWaveform w;
         setup_waveform<AMPLITUDE_PART>(t, p, w);
         g.amplitude[lane].nsbh = w.model.amplitude;
+    } else if (t.waveform == IMRPHENOMXAS_NRTIDALV3) {
+        xas_setup<AMPLITUDE_PART, float>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_1], p[LAMBDA_2], t.f_ref, nullptr,
+                                         &g.amplitude[lane].xas);
     } else {
         NRTidalWaveform w;
         setup_waveform<AMPLITUDE_PART>(t, p, w);
@@ -585,6 +593,20 @@ struct SlotNSBH {
     }
 };
 
+struct SlotXas {
+    const XasPhase wp;
+    const XasAmplitude wa;
+    const int regions;
+    __device__ __forceinline__ SlotXas(const StageTables& s, const XasPhase& phase, const XasAmplitude& amplitude)
+        : wp(phase), wa(amplitude),
+          regions(s.f_max < xas_simple(wp, wa) ? XAS_INSPIRAL
+                                               : (s.f_max < wp.f2 && s.f_max < wa.f2 ? XAS_INTERMEDIATE : XAS_ALL)) {}
+    __device__ __forceinline__ void operator()(const float* p, float* amplitude, float* phase) const {
+        *amplitude = xas_amplitude_at(wa, p, regions);
+        *phase = xas_phase_at(wp, p, regions);
+    }
+};
+
 // The ratio and phase difference to the fiducial at the thread's edges, in kept (EPL > 0) or in the slot's scratch
 // (values); returns the sum of their terms of the linear-free shift
 template <int EPL, class Model>
@@ -629,6 +651,8 @@ __device__ __forceinline__ void edge_stage(const Chart& c, const Tables& t, cons
     float2 kept[EPL > 0 ? EPL : 1];                          // EPL > 0: the values of the thread's edges
     const float sum = t.waveform == IMRPHENOMNSBH
         ? slot_edges<EPL>(t, s, SlotNSBH(s, g.phase[slot].nsbh, g.amplitude[slot].nsbh), kept, values, lane)
+        : t.waveform == IMRPHENOMXAS_NRTIDALV3
+        ? slot_edges<EPL>(t, s, SlotXas(s, g.phase[slot].xas, g.amplitude[slot].xas), kept, values, lane)
         : slot_edges<EPL>(t, s, SlotNRTidal(t, s, g.phase[slot].model, g.amplitude[slot].model, g.powers[slot]), kept,
                           values, lane);
     const float shift = linear_free_shift(t, warp_total(sum));
@@ -907,6 +931,7 @@ static __device__ float warp_density(const Chart& c, const Tables& t, const floa
 
 static __device__ float warp_density(const Chart& c, const Tables& t, const float* u, const Workspace& ws, int lane) {
     return t.waveform == IMRPHENOMNSBH ? warp_density<NSBHWaveform>(c, t, u, ws, lane)
+         : t.waveform == IMRPHENOMXAS_NRTIDALV3 ? warp_density<XasWaveform>(c, t, u, ws, lane)
                                        : warp_density<NRTidalWaveform>(c, t, u, ws, lane);
 }
 

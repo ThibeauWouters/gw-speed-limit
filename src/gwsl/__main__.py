@@ -23,7 +23,8 @@ from .data import REVISION, WINDOW_POWERS, command_window_power, set_window_powe
 from .run import Stream, analyse, save
 from .rungs import RUNGS, TOP
 
-WAVEFORMS = ["IMRPhenomD", "IMRPhenomD_NRTidalv2", "IMRPhenomNSBH", "IMRPhenomXPHM", "IMRPhenomXPHM-SpinTaylor"]
+WAVEFORMS = ["IMRPhenomD", "IMRPhenomD_NRTidalv2", "IMRPhenomXAS_NRTidalv3", "IMRPhenomNSBH",
+             "IMRPhenomXPHM", "IMRPhenomXPHM-SpinTaylor"]
 HIGH_PRECISION = ("IMRPhenomXPHM-SpinTaylor: the end of the inspiral angles from LAL's own integration of the end "
                   "of the inspiral, past the root of its energy test, rather than from the last time sample before "
                   "that root, as the reference code has it (spintaylor_end 'lal'; up to ten times slower for heavy "

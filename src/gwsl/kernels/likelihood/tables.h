@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include "waveforms/nsbh.h"
+#include "waveforms/xasnrtidal.h"
 
 namespace gwsl {
 
@@ -22,7 +22,7 @@ constexpr float SPEED_OF_LIGHT = 299792458.0f;  // [m / s]
 enum { M_C, Q, CHI_1, CHI_2, LAMBDA_1, LAMBDA_2, D_L, IOTA, RA, DEC, PSI, T_C, N_PARAMETERS };
 
 // The waveform models
-enum { IMRPHENOMD, IMRPHENOMD_NRTIDALV2, IMRPHENOMNSBH, N_WAVEFORMS };
+enum { IMRPHENOMD, IMRPHENOMD_NRTIDALV2, IMRPHENOMNSBH, IMRPHENOMXAS_NRTIDALV3, N_WAVEFORMS };
 
 // The data of the binned likelihood for a fiducial (built in gwsl.kernels from gwsl.relbin's summary data)
 struct Tables {
@@ -46,6 +46,17 @@ struct Tables {
     int n_active;                               // the edges below the fiducial's cutoff (set by finish_tables)
 };
 
+// What the calibration marginal needs from the prior variances (on the host)
+inline void finish_variances(Tables& t, const float* variances) {
+    double s = 0.0;
+    for (int i = 0; i < 2 * t.n_detectors * t.n_nodes; i++) {
+        s += log((double)variances[i]);
+        t.inverse_variances[i] = (float)(1.0 / (double)variances[i]);
+        t.inverse_sigmas[i] = (float)(1.0 / sqrt((double)variances[i]));
+    }
+    t.log_variance_sum = (float)s;
+}
+
 // The values of the tables that are computed from the others once
 inline void finish_tables(Tables& t) {
     t.n_active = 0;                             // the edges up to the last at which the fiducial does not vanish
@@ -53,13 +64,7 @@ inline void finish_tables(Tables& t) {
         if (t.edges[4 * e + 1] > 0.0f) t.n_active = e + 1;
     if (t.n_active < 2) t.n_active = t.n_edges;
     t.powers = nullptr;
-    double s = 0.0;
-    for (int i = 0; i < 2 * t.n_detectors * t.n_nodes; i++) {
-        s += log((double)t.variances[i]);
-        t.inverse_variances[i] = (float)(1.0 / (double)t.variances[i]);
-        t.inverse_sigmas[i] = (float)(1.0 / sqrt((double)t.variances[i]));
-    }
-    t.log_variance_sum = (float)s;
+    finish_variances(t, t.variances);
 }
 
 // The layout of the workspace of one point
@@ -92,10 +97,13 @@ struct NRTidalWaveform {
     bool tidal;
 };
 
-// or IMRPhenomNSBH. The two are types, and what runs on the GPU is compiled for each: a thread there keeps its set-up in
+// or IMRPhenomNSBH, or IMRPhenomXAS_NRTidalv3. They are types, and what runs on the GPU is compiled for each: a thread there keeps its set-up in
 // registers, which has no place for that of another waveform.
 struct NSBHWaveform {
     NSBH model;
+};
+struct XasWaveform {
+    XasNRTidal model;
 };
 
 // PARTS: the parts of the set-up to compute (phenomd.h)
@@ -113,6 +121,12 @@ GWSL_HD void setup_waveform(const Tables& t, const float* p, NSBHWaveform& w) {
     w.model = nsbh_setup<PARTS>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_2], t.f_ref, t.qnm);
 }
 
+template <int PARTS = BOTH_PARTS>
+GWSL_HD void setup_waveform(const Tables& t, const float* p, XasWaveform& w) {
+    xas_setup<PARTS, float>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_1], p[LAMBDA_2], t.f_ref, &w.model.phase,
+                            &w.model.amplitude);
+}
+
 // The amplitude and phase at the frequency f
 GWSL_HD void waveform_at(const NRTidalWaveform& w, float f, float* amplitude, float* phase) {
     if (w.tidal) nrtidal_amplitude_phase(w.model, f, amplitude, phase);
@@ -121,6 +135,10 @@ GWSL_HD void waveform_at(const NRTidalWaveform& w, float f, float* amplitude, fl
 
 GWSL_HD void waveform_at(const NSBHWaveform& w, float f, float* amplitude, float* phase) {
     nsbh_amplitude_phase(w.model, f, amplitude, phase);
+}
+
+GWSL_HD void waveform_at(const XasWaveform& w, float f, float* amplitude, float* phase) {
+    xas_amplitude_phase(w.model, f, amplitude, phase);
 }
 
 // The fast form, at the powers p of a frequency
@@ -133,8 +151,14 @@ GWSL_HD void waveform_fast(const NSBHWaveform& w, const MassPowers&, const float
     nsbh_at(w.model.phase, w.model.amplitude, p, amplitude, phase);
 }
 
+GWSL_HD void waveform_fast(const XasWaveform& w, const MassPowers&, const float* p, float* amplitude, float* phase) {
+    *amplitude = xas_amplitude_at(w.model.amplitude, p);
+    *phase = xas_phase_at(w.model.phase, p);
+}
+
 GWSL_HD MassPowers waveform_powers(const NRTidalWaveform& w) { return mass_powers(w.model.bbh); }
 GWSL_HD MassPowers waveform_powers(const NSBHWaveform&) { return MassPowers{}; }
+GWSL_HD MassPowers waveform_powers(const XasWaveform&) { return MassPowers{}; }
 
 // A model of numbers only (PhenomDT, NRTidalT, NSBHT) rounded from double to single precision
 template <template <class> class Model>
@@ -145,10 +169,11 @@ inline void round_to_single(const Model<double>& from, Model<float>& to) {
     for (size_t i = 0; i < sizeof(Model<float>) / sizeof(float); i++) b[i] = (float)a[i];
 }
 
-// The waveform of a point on the CPU: model or nsbh, by its kind
+// The waveform of a point on the CPU: model, nsbh or xas, by its kind
 struct Waveform {
     NRTidal model;
     NSBH nsbh;
+    XasNRTidal xas;
     int kind;
 };
 
@@ -160,6 +185,13 @@ inline Waveform setup_waveform_double(const Tables& t, const double* p) {
     if (w.kind == IMRPHENOMNSBH) {
         round_to_single(nsbh_setup<BOTH_PARTS, double>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_2], (double)t.f_ref,
                                                        t.qnm), w.nsbh);
+        return w;
+    }
+    if (w.kind == IMRPHENOMXAS_NRTIDALV3) {
+        XasNRTidalT<double> xas;
+        xas_setup<BOTH_PARTS, double>(p[M_C], p[Q], p[CHI_1], p[CHI_2], p[LAMBDA_1], p[LAMBDA_2], (double)t.f_ref, &xas.phase,
+                                      &xas.amplitude);
+        round_to_single(xas, w.xas);
         return w;
     }
     NRTidalT<double> model = {};
@@ -277,6 +309,8 @@ GWSL_HD Extrinsic extrinsic(const Tables& t, const float* p, float shift) {
 inline void fill_powers(Tables& t, float* out) {
     for (int e = 0; e < t.n_edges; e++) {
         edge_powers(t.edges[4 * e], out + N_POWERS * e);
+        if (t.waveform == IMRPHENOMXAS_NRTIDALV3)
+            out[N_POWERS * e + xas::POW_TIDES] = (float)pow((double)t.edges[4 * e], 5.78 / 3.0);
         out[N_POWERS * e + POW_INV_WIDTH] = e < t.n_bins ? 1.0f / t.widths[e] : 0.0f;
     }
     t.powers = out;
