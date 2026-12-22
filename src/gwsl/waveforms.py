@@ -16,16 +16,15 @@ h_+ = h (1 + cos^2 iota) / 2 and h_x = -i h cos iota.
 """
 import jax
 import jax.numpy as jnp
+from ripplegw.constants import MTSUN, PI
 from ripplegw.conversions import Mc_eta_to_ms
 from ripplegw.waveforms.cbc.IMRPhenom_NRTidal import IMRPhenomD_NRTidalv2 as nrtidal
+from ripplegw.waveforms.cbc.IMRPhenom_NRTidal import IMRPhenomXAS_NRTidalv3 as xas_nrtidal
+from ripplegw.waveforms.cbc.IMRPhenom_NRTidal import NRTidalv3_utils as nrtidalv3
 from ripplegw.waveforms.cbc.IMRPhenom_NRTidal.IMRPhenomD_NRTidalv2 import gen_IMRPhenomD_NRTidalv2_hphc
 from ripplegw.waveforms.cbc.IMRPhenomD import IMRPhenomD as phenomd_
 from ripplegw.waveforms.cbc.IMRPhenomD.IMRPhenomD import gen_IMRPhenomD_hphc
 from ripplegw.waveforms.cbc.IMRPhenomD.IMRPhenomD_utils import get_coeffs
-
-from ripplegw.constants import MTSUN, PI
-from ripplegw.waveforms.cbc.IMRPhenom_NRTidal import IMRPhenomXAS_NRTidalv3 as xas_nrtidal
-from ripplegw.waveforms.cbc.IMRPhenom_NRTidal import NRTidalv3_utils as nrtidalv3
 from ripplegw.waveforms.cbc.IMRPhenomX.IMRPhenomX_utils import PhenomX_phase_coeff_table
 from ripplegw.waveforms.cbc.IMRPhenomX.IMRPhenomXAS import Phase, PhaseDerivative
 

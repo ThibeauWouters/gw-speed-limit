@@ -12,7 +12,7 @@ import pytest
 
 from gwsl.waveforms import AMPLITUDE_PHASE, INTRINSIC, WAVEFORMS, phenom_nsbh
 
-HEADERS = Path(__file__).parents[2] / "src/gwsl/kernels"
+HEADERS = Path(__file__).parent.parent / "src/gwsl/kernels"
 F_REF = 20.0
 
 # h_+ and h_x of IMRPhenomNSBH from LALSimulation 6.2.0 (SimInspiralChooseFDWaveform, df = 0.25 Hz, f_min = 23 Hz,
