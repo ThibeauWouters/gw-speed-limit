@@ -42,6 +42,7 @@ target_include_directories(gwsl_cpu PRIVATE ${XLA_FFI_INCLUDE} ${KERNELS})
 target_compile_options(gwsl_cpu PRIVATE -O3 $<$<BOOL:${GWSL_NATIVE}>:-march=native> -fno-math-errno
                        -fno-trapping-math -w)
 target_link_libraries(gwsl_cpu PRIVATE OpenMP::OpenMP_CXX)
+set_target_properties(gwsl_cpu PROPERTIES SUFFIX .so)       # also on macOS, whose default is .dylib: gwsl.kernels looks for .so
 install(TARGETS gwsl_cpu LIBRARY DESTINATION ${GWSL_INSTALL_DIR})
 if(GWSL_NATIVE)
     message(STATUS "CPU library: libgwsl_cpu.so for the CPU of this machine (-march=native; GWSL_NATIVE=OFF to share it)")
