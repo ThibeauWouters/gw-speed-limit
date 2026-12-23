@@ -25,6 +25,7 @@ import numpy as np
 
 from .detectors import detector, response
 from .prior import PrecessingPrior, Prior, TidalPrior
+from .share import shareable
 from .waveforms import AMPLITUDE_PHASE
 
 SHIFT_MAX = 0.05       # the largest linear-free time shift [s]
@@ -210,7 +211,8 @@ class SamplingCoordinates:
     phase that is linear in frequency at a fraction of the cost of the precessing waveform.
 
     Args:
-        prior: the prior (a ``gwsl.prior.Prior``, ``NSBHPrior``, ``TidalPrior`` or ``PrecessingPrior``).
+        prior: the prior (a ``gwsl.prior.Prior``, ``NSBHPrior``, ``TidalPrior``, ``FixedSkyNSBHPrior`` or
+            ``PrecessingPrior``).
         weights: the share of each detector in the network (see ``network_weights``).
         gmst: the Greenwich mean sidereal time at the trigger [rad].
         shift: the linear-free time shift, a function of the intrinsic parameters (see ``linear_free_shift``), or None
@@ -259,7 +261,11 @@ class SamplingCoordinates:
         if self.precessing:
             return self.shift({"M_c": b["M_c"], "q": b["q"], "chi_1": b["a_1"] * jnp.cos(b["tilt_1"]),
                                "chi_2": b["a_2"] * jnp.cos(b["tilt_2"])})
-        return self.shift({k: b[k] for k in self.intrinsic})
+        return self.shift(self.shift_parameters(b))
+
+    def shift_parameters(self, b):
+        """The parameters of the waveform that the linear-free shift of an aligned-spin binary depends on."""
+        return {k: b[k] for k in self.intrinsic}
 
     def _scale(self, b):
         """M_c^(5/6) R, which maps d_hat to d_L."""
@@ -400,3 +406,5 @@ jax.tree_util.register_pytree_node(SamplingCoordinates, lambda c: ((c.prior, c.w
 @jax.jit
 def _from_prior_many(coordinates, b):
     return jax.vmap(coordinates.from_prior)(b)
+
+shareable(LinearFreeShift, static=("f_ref",))

@@ -23,6 +23,7 @@ from jax import lax, random
 from jax.scipy.special import logsumexp
 
 from .sampler import IterationLimit, Result
+from .share import compiled, shareable
 
 
 def _sampler(log_density, ndim, n_live, n_batch, n_steps, dtype, cr=0.9, jitter=1e-4, log2_gamma=(-3.0, 1.0),
@@ -86,7 +87,8 @@ def _sampler(log_density, ndim, n_live, n_batch, n_steps, dtype, cr=0.9, jitter=
 
 
 def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_steps=112, seed=1, dlogz=0.1,
-                       max_iter=1000, dtype=jnp.float64, double_density=False, batch_size=None, log=print):
+                       max_iter=1000, dtype=jnp.float64, double_density=False, batch_size=None, log=print,
+                       share=False):
     """Run nested sampling with differential-evolution moves for one event.
 
     Args:
@@ -111,6 +113,8 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
         batch_size: if given, the density of a batch of points is computed in chunks of this many points, which
             bounds the memory of a call without changing the result.
         log: a function to report progress, or None.
+        share: whether the compiled programs take the numbers of the likelihood and the prior as arguments, so that they
+            serve other data of the same shapes too (see ``gwsl.share``).
 
     Returns:
         A ``gwsl.sampler.Result``. The run is compiled ahead of time, and the compilation is not part of the time of
@@ -122,7 +126,7 @@ def de_nested_sampling(log_likelihood, prior, box, n_live=2048, n_delete=512, n_
                         batch_size=batch_size)
 
     return nested_run(make, log_likelihood, prior, box, n_live, n_delete, seed, dlogz, max_iter, dtype, double_density,
-                      log, {"sampler": "differential evolution", "n_steps": n_steps})
+                      log, {"sampler": "differential evolution", "n_steps": n_steps}, (batch_size,) if share else None)
 
 
 class Chart:
@@ -149,6 +153,8 @@ class Chart:
         return (x - jnp.asarray(self.lo, x.dtype)) / jnp.asarray(self.width, x.dtype)
 
 
+shareable(Chart)
+
 CHUNK = 8192           # the points mapped to the physical parameters at once (see ``physical_and_prior``)
 
 
@@ -162,13 +168,54 @@ def _log_prior(prior, c):
     return jax.vmap(prior.log_prior)(c)
 
 
-def physical_and_prior(prior, coordinates):
+@jax.jit
+def _without_shift(prior, c):
+    """The parameters that the linear-free shift depends on."""
+    return jax.vmap(lambda c: prior.shift_parameters(prior.to_prior(c, 0.0)[0]))(c)
+
+
+@jax.jit
+def _shifts(shift, p):
+    return jax.vmap(shift)(p)
+
+
+@jax.jit
+def _with_shift(prior, c, s):
+    return jax.vmap(prior.to_physical)(c, s), jax.vmap(prior.log_prior)(c, s)
+
+
+def _shifted_maps(prior, share=False):
+    """Both maps of coordinates with a linear-free shift, for a chunk of points. The shift has the waveform in it, which
+    takes seconds to trace and compile, so that it is a function of its own that all events share."""
+    if share:
+        def maps(c):
+            before = compiled("before the shift", lambda prior: lambda c: _without_shift.__wrapped__(prior, c), (prior,), (c,))
+            s = _shifts(prior.shift, before(c))
+            return compiled("after the shift", lambda prior: lambda c, s: _with_shift.__wrapped__(prior, c, s), (prior,), (c, s))(c, s)
+
+        return maps
+    if jax.tree_util.treedef_is_leaf(jax.tree_util.tree_structure(prior)):         # compiled for this prior
+        before = jax.jit(lambda c: _without_shift.__wrapped__(prior, c))
+        after = jax.jit(lambda c, s: _with_shift.__wrapped__(prior, c, s))
+    else:
+        before, after = (lambda c: _without_shift(prior, c)), (lambda c, s: _with_shift(prior, c, s))
+    return lambda c: after(c, _shifts(prior.shift, before(c)))
+
+
+def physical_and_prior(prior, coordinates, share=False):
     """The physical parameters and the log prior density of points in the coordinates of a prior (a dict of arrays),
     in double precision. A prior that is a pytree (those of ``gwsl.prior`` and ``gwsl.coordinates``) is an argument of
     the compiled maps, which take the points in chunks of ``CHUNK`` (the last one padded with copies of its last
     point), so that they are compiled once for all the runs of the same kind of prior, whatever their numbers of
-    points."""
-    if jax.tree_util.treedef_is_leaf(jax.tree_util.tree_structure(prior)):         # compiled for this prior
+    points. With ``share`` this also holds for the other priors (see ``gwsl.share``)."""
+    maps = None
+    if getattr(prior, "shift", None) is not None and not prior.precessing:
+        maps = _shifted_maps(prior, share)
+    elif share:
+        def maps(c):
+            both = lambda prior: lambda c: (jax.vmap(prior.to_physical)(c), jax.vmap(prior.log_prior)(c))
+            return compiled("physical", both, (prior,), (c,))(c)
+    elif jax.tree_util.treedef_is_leaf(jax.tree_util.tree_structure(prior)):         # compiled for this prior
         c = {k: jnp.asarray(v, jnp.float64) for k, v in coordinates.items()}
         return ({k: np.asarray(v) for k, v in jax.jit(jax.vmap(prior.to_physical))(c).items()},
                 np.asarray(jax.jit(jax.vmap(prior.log_prior))(c)))
@@ -178,8 +225,9 @@ def physical_and_prior(prior, coordinates):
         chunk = {k: np.asarray(v[start:start + CHUNK], float) for k, v in coordinates.items()}
         m = len(next(iter(chunk.values())))
         chunk = {k: jnp.asarray(np.pad(v, (0, CHUNK - m), mode="edge"), jnp.float64) for k, v in chunk.items()}
-        physical.append({k: np.asarray(v)[:m] for k, v in _to_physical(prior, chunk).items()})
-        log_prior.append(np.asarray(_log_prior(prior, chunk))[:m])
+        p, lp = maps(chunk) if maps is not None else (_to_physical(prior, chunk), _log_prior(prior, chunk))
+        physical.append({k: np.asarray(v)[:m] for k, v in p.items()})
+        log_prior.append(np.asarray(lp)[:m])
     return {k: np.concatenate([p[k] for p in physical]) for k in physical[0]}, np.concatenate(log_prior)
 
 
@@ -229,39 +277,53 @@ def _compile(f, *args):
 
 
 def nested_run(make_sampler, log_likelihood, prior, box, n_live, n_delete, seed, dlogz, max_iter, dtype,
-               double_density, log, settings):
+               double_density, log, settings, share=None):
     """The part of a run that does not depend on the moves of the sampler: the density on the unit cube, the
     compilation, the initial live points, and the result from the dead and live points. ``make_sampler(log_density,
     chart)`` returns the compiled loop of the sampler, a function of (key, live points, their densities, ln X_0) whose
     state ends with the iteration, the live points and their densities, and the dead points and their densities, and
     the batched density, each jitted or in the form that ``_compile`` takes; the other arguments are those of
-    ``de_nested_sampling``, and ``settings`` is recorded in the result."""
+    ``de_nested_sampling``, and ``settings`` is recorded in the result. ``share`` is None, or what else ``make_sampler``
+    depends on (hashable): then the programs are shared (see ``gwsl.share``)."""
     chart = Chart(prior.sampled, box)
     d, log_volume = chart.ndim, chart.log_volume
 
-    def body(u):
-        c = chart.to_coordinates(u)
-        if hasattr(log_likelihood, "with_shift"):           # a likelihood that also gives the linear-free shift
-            ll, shift = log_likelihood.with_shift(prior.to_physical(c, shift=0.0))
-            lp = prior.log_prior(c, shift)
-        else:
-            lp, ll = prior.log_prior(c), log_likelihood(prior.to_physical(c))
-        return jnp.where(jnp.isfinite(lp) & jnp.isfinite(ll), ll + lp + log_volume, -jnp.inf)
+    def density_of(log_likelihood, prior, chart):
+        def body(u):
+            c = chart.to_coordinates(u)
+            if hasattr(log_likelihood, "with_shift"):           # a likelihood that also gives the linear-free shift
+                ll, shift = log_likelihood.with_shift(prior.to_physical(c, shift=0.0))
+                lp = prior.log_prior(c, shift)
+            else:
+                lp, ll = prior.log_prior(c), log_likelihood(prior.to_physical(c))
+            return jnp.where(jnp.isfinite(lp) & jnp.isfinite(ll), ll + lp + chart.log_volume, -jnp.inf)
 
-    def log_density(u):
-        if double_density and dtype == jnp.float32:
-            with jax.enable_x64(True):
-                return body(u.astype(jnp.float64)).astype(jnp.float32)
-        return body(u).astype(u.dtype)
+        def log_density(u):
+            if double_density and dtype == jnp.float32:
+                with jax.enable_x64(True):
+                    return body(u.astype(jnp.float64)).astype(jnp.float32)
+            return body(u).astype(u.dtype)
+
+        return log_density
 
     single = dtype == jnp.float32
     with jax.enable_x64(not single):
-        run, density = make_sampler(log_density, chart)
         key_init, key_run = random.split(random.key(seed))
         t0 = time.perf_counter()
         u = jnp.zeros((4 * n_live, d), dtype)
-        density = _compile(density, u)
-        run = _compile(run, key_run, u[:n_live], jnp.zeros(n_live, dtype), jnp.zeros((), dtype))
+        start = key_run, u[:n_live], jnp.zeros(n_live, dtype), jnp.zeros((), dtype)
+        if share is None:
+            run, density = make_sampler(density_of(log_likelihood, prior, chart), chart)
+            density, run = _compile(density, u), _compile(run, *start)
+        else:
+            name = (n_live, n_delete, dlogz, max_iter, str(np.dtype(dtype)), double_density, tuple(settings.items()), share)
+
+            def part(i):
+                return lambda *objects: make_sampler(density_of(*objects), objects[2])[i].__wrapped__
+
+            objects = (log_likelihood, prior, chart)
+            density = compiled(("density", *name), part(1), objects, (u,))
+            run = compiled(("run", *name), part(0), objects, start)
         time_compile = time.perf_counter() - t0
 
     t0 = time.perf_counter()
@@ -303,7 +365,7 @@ def nested_run(make_sampler, log_likelihood, prior, box, n_live, n_delete, seed,
         log(f"{it} iterations, ln Z {log_z:.2f}, {time_sampling:.1f} s")
 
     coordinates = chart.to_coordinates_many(U)
-    physical, log_prior = physical_and_prior(prior, coordinates)
+    physical, log_prior = physical_and_prior(prior, coordinates, share is not None)
     # A point that a single-precision loop finds inside the prior can lie outside it by a rounding once mapped in
     # double precision (e.g. t_c 2e-8 s beyond its bound): it keeps its place in the evidence, but has no weight,
     # and its likelihood, which cannot be told apart from a prior density of zero, is recorded as -inf, not +inf

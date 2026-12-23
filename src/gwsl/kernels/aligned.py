@@ -7,6 +7,7 @@ import numpy as np
 from ..calibration import SHIFT_MAX as CALIBRATION_SHIFT_MAX
 from ..coordinates import SHIFT_MAX
 from ..relbin import EPSILON, single_precision_tables
+from ..share import shareable
 from .library import register
 
 WAVEFORMS = {"IMRPhenomD": 0, "IMRPhenomD_NRTidalv2": 1, "IMRPhenomNSBH": 2,
@@ -68,44 +69,51 @@ class CompiledLikelihood:
             n_active = int(seen[-1]) + 1 if len(seen) and seen[-1] > 0 else len(edges)
             self.fast = ([*arrays, _powers(edges[:, 0], widths, waveform)],
                          {**attributes, "n_active": np.int32(n_active), "variance_values": variances.ravel()})
-        self._plain = self._point(0.0)
-        self._shifted = self._point(SHIFT_MAX)
+        # The attributes of a call are part of its code. The two that change with the data are taken out of them, so that a
+        # program can take the data as arguments (``gwsl.share``): the scale of the fiducial goes into the inverse amplitudes
+        # at the edges, and the sidereal time into the right ascension, as the response only depends on their difference
+        self.target, call_arrays, call_attributes = (TARGET, arrays, attributes) if self.fast is None else (FAST, *self.fast)
+        edges = np.array(call_arrays[0], np.float32)
+        edges[:, 1] *= attributes["inv_scale"]
+        self.call_arrays = [edges, *call_arrays[1:]]
+        self.call_attributes = {**call_attributes, "inv_scale": np.float32(1), "gmst": np.float32(0)}
+        self.gmst = np.float32(attributes["gmst"])
 
-    def _call(self, points, shift_max):
+    def _call(self, points, arrays, shift_max):
         out = jax.ShapeDtypeStruct((points.shape[0],), jnp.float32)
-        target, arrays, attributes = (TARGET, self.arrays, self.attributes) if self.fast is None else (FAST, *self.fast)
-        call = jax.ffi.ffi_call(target, (out, out), vmap_method="sequential")
-        return call(points, *arrays, **attributes, shift_max=np.float32(shift_max))
+        call = jax.ffi.ffi_call(self.target, (out, out), vmap_method="sequential")
+        return call(points, *arrays, **self.call_attributes, shift_max=np.float32(shift_max))
 
     def _point(self, shift_max):
         """The likelihood of one point as a function of its parameters (12,), such that ``jax.vmap`` makes it one
         call of the kernel for the whole batch."""
 
         @jax.custom_batching.custom_vmap
-        def point(x):
-            log_l, shift = self._call(x[None], shift_max)
+        def point(x, arrays):
+            log_l, shift = self._call(x[None], arrays, shift_max)
             return log_l[0], shift[0]
 
         @point.def_vmap
-        def _(axis_size, in_batched, x):
+        def _(axis_size, in_batched, x, arrays):
             if not in_batched[0]:
                 x = jnp.broadcast_to(x, (axis_size,) + x.shape)
-            return self._call(x, shift_max), (True, True)
+            return self._call(x, arrays, shift_max), (True, True)
 
-        return point
+        return lambda x: point(x, [jnp.asarray(a) for a in self.call_arrays])
 
     def _vector(self, p):
         """The parameters of a point as the row of the kernel (the deformabilities are zero for black holes)."""
         dtype = jnp.result_type(*p.values())
+        p = {**p, "ra": jnp.asarray(p["ra"], jnp.float32) - self.gmst}
         return jnp.stack([jnp.asarray(p.get(k, 0.0), jnp.float32) for k in PARAMETERS]), dtype
 
     def __call__(self, p):
         x, dtype = self._vector(p)
-        return self._plain(x)[0].astype(dtype)
+        return self._point(0.0)(x)[0].astype(dtype)
 
     def with_shift(self, p):
         x, dtype = self._vector(p)
-        log_l, shift = self._shifted(x)
+        log_l, shift = self._point(SHIFT_MAX)(x)
         return log_l.astype(dtype), shift.astype(dtype)
 
 
@@ -138,3 +146,7 @@ def binned_likelihood(fd, detectors, trigger_time, f_ref, fiducial, t_detectors,
                   "inv_scale": np.float32(1 / t["scale"]), "calibration_shift_max": np.float32(CALIBRATION_SHIFT_MAX),
                   "waveform": np.int32(WAVEFORMS[waveform])}
     return CompiledLikelihood(arrays, attributes, n_bins, t["linear_free"])
+
+
+shareable(CompiledLikelihood, static=("call_attributes",),
+          unused=("arrays", "attributes", "fast", "linear_free", "stage_arrays", "stage_attributes"))
