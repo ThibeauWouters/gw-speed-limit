@@ -7,7 +7,17 @@ from scipy.integrate import quad
 from scipy.stats import ks_2samp
 
 from gwsl.detectors import sidereal_time
-from gwsl.prior import PUBLISHED, SAMPLED, NSBHPrior, Prior, TidalPrior, component_masses, lvk_bounds, nsbh_bounds
+from gwsl.prior import (
+    PUBLISHED,
+    SAMPLED,
+    FixedSkyNSBHPrior,
+    NSBHPrior,
+    Prior,
+    TidalPrior,
+    component_masses,
+    lvk_bounds,
+    nsbh_bounds,
+)
 
 TRIGGER = 1126259462.391
 # the LVK priors of GW150914 (lvk_metadata.json), as written by bilby
@@ -171,3 +181,31 @@ def test_the_draws_of_the_nsbh_prior_follow_its_density():
     assert abs(np.mean(draws["lambda_2"]) - 2500) < 50
     physical = p.to_physical({k: jnp.asarray(v[0]) for k, v in draws.items()})
     assert set(physical) == {"M_c", "q", "chi_1", "chi_2", "lambda_2", "d_L", "iota", "ra", "dec", "psi", "t_c"}
+
+
+def fixed_sky_nsbh_prior(ra=3.45, dec=-0.41, **changes):
+    return FixedSkyNSBHPrior(replace(nsbh_bounds(NSBH_PRIORS, TRIGGER), **changes), ra, dec)
+
+
+def test_the_nsbh_prior_at_a_fixed_sky_is_that_with_a_sampled_sky():
+    """The same density in the parameters that both have; normalised; no deformability of the black hole."""
+    p, other = fixed_sky_nsbh_prior(m_1=(5.0, 7.0)), nsbh_prior(m_1=(5.0, 7.0))       # a range that cuts the masses
+    assert "lambda_1" not in p.sampled and "lambda_1" not in p.box
+    n = 400_000
+    rng = np.random.default_rng(3)
+    u = {k: jnp.asarray(rng.uniform(*p.box[k], n)) for k in p.sampled}
+    log_p = np.asarray(jax.jit(jax.vmap(p.log_prior))(u))
+    w = np.where(np.isfinite(log_p), np.exp(log_p), 0.0) * np.prod([hi - lo for lo, hi in p.box.values()])
+    assert abs(w.mean() - 1) < 5 * w.std() / np.sqrt(n)
+    # with the time at the centre of the Earth well inside its range, the sampled sky adds the factor sin(zenith) / (4 pi)
+    middle = {**{k: v for k, v in u.items() if k != "t_c"}, "zenith": jnp.full(n, 1.0), "azimuth": jnp.full(n, 2.0),
+              "t_det": jnp.zeros(n)}
+    log_other = np.asarray(jax.jit(jax.vmap(other.log_prior))(middle)) - np.log(np.sin(1.0) / (4 * np.pi))
+    assert np.array_equal(np.isfinite(log_p), np.isfinite(log_other)) and np.isfinite(log_p).sum() > 1000
+    np.testing.assert_allclose(log_p[np.isfinite(log_p)], log_other[np.isfinite(log_p)], atol=1e-6)
+    draws = p.sample(np.random.default_rng(0), 10_000)
+    assert set(draws) == set(p.sampled) and all(len(v) == 10_000 for v in draws.values())
+    assert np.all(np.isfinite(np.asarray(jax.jit(jax.vmap(p.log_prior))({k: jnp.asarray(v) for k, v in draws.items()}))))
+    same = other.sample(np.random.default_rng(1), 10_000)
+    for k in ("M_c", "q", "chi_1", "chi_2", "lambda_2", "d_L", "iota"):
+        assert ks_2samp(draws[k], same[k]).pvalue > 1e-4, k

@@ -359,11 +359,25 @@ class TidalPrior:
         for k in ("chi_1", "chi_2"):
             c[k] = self.bounds.a_max * rng.random(n) * rng.uniform(-1, 1, n)
         for k in ("lambda_1", "lambda_2", "psi", "t_c"):
-            c[k] = rng.uniform(*self.box[k], n)
+            if k in self.box:
+                c[k] = rng.uniform(*self.box[k], n)
         lo, hi = self.bounds.d_L
         c["d_L"] = (lo ** 3 + rng.random(n) * (hi ** 3 - lo ** 3)) ** (1 / 3)
         c["iota"] = np.arccos(rng.uniform(-1, 1, n))
         return c
+
+
+def _log_mass_integral(bounds):
+    """The log of the integral of the prior on M_c and q (uniform in the components) within the ranges of the component
+    masses of a ``NSBHBounds``: over M_c at each q, then over q."""
+    q = np.linspace(bounds.q_min, 1.0, 200001)
+    m_1, m_2 = component_masses(1.0, q)
+    lo = np.maximum(bounds.M_c[0], np.maximum(bounds.m_1[0] / m_1, bounds.m_2[0] / m_2))
+    hi = np.minimum(bounds.M_c[1], np.minimum(bounds.m_1[1] / m_1, bounds.m_2[1] / m_2))
+    total = np.trapezoid((1 + q) ** 0.4 * q ** -1.2 * np.where(hi > lo, (hi ** 2 - lo ** 2) / 2, 0.0), q)
+    if not total > 0:
+        raise ValueError(f"no masses inside the prior: {bounds}")
+    return np.log(total)
 
 
 class NSBHPrior(Prior):
@@ -382,15 +396,7 @@ class NSBHPrior(Prior):
         self.box.update(chi_2=(-bounds.a_max_2, bounds.a_max_2), lambda_2=(0.0, bounds.lambda_max))
         self.sampled = ["M_c", "q", "chi_1", "chi_2", "lambda_2", "d_L", "iota", "zenith", "azimuth", "psi", "t_det"]
         self.log_norm_lambda = np.log(bounds.lambda_max)
-        # the integral of the mass prior within the ranges of the components: over M_c at each q, then over q
-        q = np.linspace(bounds.q_min, 1.0, 200001)
-        m_1, m_2 = component_masses(1.0, q)
-        lo = np.maximum(bounds.M_c[0], np.maximum(bounds.m_1[0] / m_1, bounds.m_2[0] / m_2))
-        hi = np.minimum(bounds.M_c[1], np.minimum(bounds.m_1[1] / m_1, bounds.m_2[1] / m_2))
-        total = np.trapezoid((1 + q) ** 0.4 * q ** -1.2 * np.where(hi > lo, (hi ** 2 - lo ** 2) / 2, 0.0), q)
-        if not total > 0:
-            raise ValueError(f"no masses inside the prior: {bounds}")
-        self.log_norm_q = np.log(total) - self.log_norm_M_c
+        self.log_norm_q = _log_mass_integral(bounds) - self.log_norm_M_c
 
     def to_physical(self, c):
         """Map the sampled coordinates to the physical parameters used by the likelihood."""
@@ -471,6 +477,50 @@ def lal_frame_spins(p, f_ref):
     s_1, s_2, n_hat = (_ry(-th_l, _rz(-ph_l, v)) for v in (s_1, s_2, n_hat))
     ph_n = jnp.arctan2(n_hat[1], n_hat[0])
     return iota, p["a_1"] * _rz(jnp.pi / 2 - ph_n, s_1), p["a_2"] * _rz(jnp.pi / 2 - ph_n, s_2)
+
+
+class FixedSkyNSBHPrior(TidalPrior):
+    """The prior of a neutron-star-black-hole binary (body 1 the black hole, body 2 the neutron star) at a known sky
+    position, sampled in the physical parameters as ``TidalPrior``. The deformability of the black hole is zero, so
+    ``lambda_1`` is not a parameter. The prior is normalised over the masses within the ranges of the components.
+
+    Args:
+        bounds: the ranges of the prior (a ``NSBHBounds``).
+        ra, dec: the sky position [rad].
+    """
+
+    def __init__(self, bounds, ra, dec):
+        super().__init__(bounds, bounds.lambda_max, ra, dec)
+        self.sampled = [k for k in self.sampled if k != "lambda_1"]
+        del self.box["lambda_1"]
+        self.box["chi_2"] = (-bounds.a_max_2, bounds.a_max_2)
+        self.log_norm = (_log_mass_integral(bounds) + np.log(bounds.lambda_max)
+                         + np.log((bounds.d_L[1] ** 3 - bounds.d_L[0] ** 3) / 3) + np.log(2.0) + np.log(np.pi)
+                         + np.log(bounds.t_c[1] - bounds.t_c[0]))
+
+    def log_prior(self, c):
+        """The log prior density (minus infinity outside the prior)."""
+        b = self.bounds
+        inside = jnp.all(jnp.array([(c[k] > lo) & (c[k] < hi) for k, (lo, hi) in self.box.items()]))
+        for m, (lo, hi) in zip(component_masses(c["M_c"], c["q"]), (b.m_1, b.m_2), strict=True):
+            inside &= (m > lo) & (m < hi)
+        tiny = jnp.finfo(jnp.result_type(c["chi_1"])).tiny
+        spin = lambda x, a: jnp.log(-jnp.log(jnp.maximum(jnp.abs(x), tiny) / a) / (2 * a))
+        log_p = (jnp.log(c["M_c"]) + 0.4 * jnp.log1p(c["q"]) - 1.2 * jnp.log(c["q"]) + spin(c["chi_1"], b.a_max)
+                 + spin(c["chi_2"], b.a_max_2) + 2 * jnp.log(c["d_L"]) + jnp.log(jnp.sin(c["iota"])) - self.log_norm)
+        return jnp.where(inside, log_p, -jnp.inf)
+
+    def sample(self, rng, n):
+        """Draw n points from the prior, in the sampled coordinates."""
+        b, parts, found = self.bounds, [], 0
+        while found < n:
+            c = super().sample(rng, n)
+            m_1, m_2 = component_masses(c["M_c"], c["q"])
+            keep = (m_1 > b.m_1[0]) & (m_1 < b.m_1[1]) & (m_2 > b.m_2[0]) & (m_2 < b.m_2[1])
+            c["chi_2"] *= b.a_max_2 / b.a_max
+            parts.append({k: c[k][keep] for k in self.sampled})
+            found += int(keep.sum())
+        return {k: np.concatenate([p[k] for p in parts])[:n] for k in self.sampled}
 
 
 class PrecessingPrior(Prior):
@@ -582,6 +632,7 @@ _pytree(Prior, ["bounds", "gmst", "box", *_NORMS], ["detectors", "sampled", "per
 _pytree(NSBHPrior, ["bounds", "gmst", "box", *_NORMS, "log_norm_lambda"], ["detectors", "sampled", "periodic"])
 _pytree(PrecessingPrior, ["bounds", "gmst", "box", *_NORMS], ["detectors", "sampled", "periodic"])
 _pytree(TidalPrior, ["bounds", "lambda_max", "ra", "dec", "box", "log_norm"], ["sampled", "periodic"])
+_pytree(FixedSkyNSBHPrior, ["bounds", "lambda_max", "ra", "dec", "box", "log_norm"], ["sampled", "periodic"])
 
 
 @jax.jit

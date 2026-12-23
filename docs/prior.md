@@ -83,6 +83,9 @@ dataset but written in `gwsl.prior.PUBLISHED`, as published with that analysis
 which only the components along the orbital angular momentum enter; deformabilities up to 5000; a distance
 proportional to $d_L^2$ between 1 and 75 Mpc; and the sky at NGC 4993.
 
+For a neutron star and a black hole at a known position, `gwsl.prior.FixedSkyNSBHPrior` does the same with the ranges of
+an `NSBHBounds`. The black hole has no tidal deformability: $\Lambda_1 = 0$ is not sampled, and only $\Lambda_2$ is.
+
 ## Checks
 
 We compare with the same prior built in bilby, with the `AlignedSpin` prior for the spins. For 200 000 draws from

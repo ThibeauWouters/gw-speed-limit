@@ -15,11 +15,11 @@ MAX_DIMENSIONS = 14
 def chart_array(coordinates, box):
     """The chart of the compiled density (``chart.h``): the box of the cube and the prior, as a flat array, for the
     sampling coordinates of a waveform (a ``gwsl.coordinates.SamplingCoordinates``)."""
-    from ..prior import NSBHPrior, PrecessingPrior, TidalPrior
+    from ..prior import FixedSkyNSBHPrior, NSBHPrior, PrecessingPrior, TidalPrior
 
     prior = coordinates.prior
     tidal, precessing = isinstance(prior, TidalPrior), isinstance(prior, PrecessingPrior)
-    nsbh = isinstance(prior, NSBHPrior)
+    nsbh = isinstance(prior, (NSBHPrior, FixedSkyNSBHPrior))
     keys = list(coordinates.sampled)
     lo = np.zeros(MAX_DIMENSIONS)
     width = np.ones(MAX_DIMENSIONS)

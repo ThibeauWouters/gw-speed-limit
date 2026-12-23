@@ -5,7 +5,7 @@ import pytest
 from test_calibrated import prior as calibration_prior
 from test_calibrated import with_signal
 from test_kernels import BNS, NSBH, bns_data
-from test_prior import TRIGGER, nsbh_prior, prior
+from test_prior import TRIGGER, fixed_sky_nsbh_prior, nsbh_prior, prior
 from test_relbin import P, arrival_times
 
 from gwsl import kernels
@@ -17,7 +17,7 @@ from gwsl.prior import PUBLISHED, TidalPrior
 pytestmark = pytest.mark.skipif(not kernels.available("cpu"), reason="the CPU kernel is not built")
 
 
-def setup(tidal, waveform="IMRPhenomD_NRTidalv2"):
+def setup(tidal, waveform="IMRPhenomD_NRTidalv2", fixed_sky=False):
     """The compiled likelihood, the sampling coordinates and their box for a simulated signal."""
     gmst = sidereal_time(TRIGGER)
     if tidal:
@@ -26,7 +26,8 @@ def setup(tidal, waveform="IMRPhenomD_NRTidalv2"):
         p = PUBLISHED["GW170817"]
         base = TidalPrior(p["bounds"], p["lambda_max"], about["ra"], about["dec"])
         if about is NSBH:         # the prior of GW200115 about this source, with a sampled sky
-            base = nsbh_prior(M_c=(2.56, 2.60), d_L=(1.0, 500.0))
+            changes = {"M_c": (2.56, 2.60), "d_L": (1.0, 500.0)}
+            base = fixed_sky_nsbh_prior(about["ra"], about["dec"], **changes) if fixed_sky else nsbh_prior(**changes)
         fiducial = {k: about[k] for k in ("M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2") if k in about}
     else:
         fd, about, f_ref, relbin, waveform = with_signal(), P, 20.0, {}, "IMRPhenomD"
@@ -51,10 +52,10 @@ def jax_density(likelihood, coordinates, box):
     return jax.jit(jax.vmap(body)), chart
 
 
-@pytest.mark.parametrize("waveform", list(kernels.WAVEFORMS))
-def test_the_compiled_density_is_that_of_the_sampling_coordinates(waveform):
+@pytest.mark.parametrize(("waveform", "fixed_sky"), [*((w, False) for w in kernels.WAVEFORMS), ("IMRPhenomNSBH", True)])
+def test_the_compiled_density_is_that_of_the_sampling_coordinates(waveform, fixed_sky):
     tidal = waveform != "IMRPhenomD"
-    likelihood, coordinates, box, _ = setup(tidal, waveform)
+    likelihood, coordinates, box, _ = setup(tidal, waveform, fixed_sky)
     reference, _ = jax_density(likelihood, coordinates, box)
     compiled = kernels.density(likelihood, coordinates, box)
     rng = np.random.default_rng(0)
@@ -74,10 +75,10 @@ def test_the_compiled_density_is_that_of_the_sampling_coordinates(waveform):
     assert np.all(np.abs(a - b)[finite] < tolerance)
 
 
-@pytest.mark.parametrize("waveform", ["IMRPhenomD", "IMRPhenomNSBH"])
+@pytest.mark.parametrize(("waveform", "fixed_sky"), [("IMRPhenomD", False), ("IMRPhenomNSBH", False), ("IMRPhenomNSBH", True)])
 @pytest.mark.parametrize("sampler", ["de", "latent"])
-def test_a_compiled_stage_gives_the_evidence_of_the_jax_sampler(sampler, waveform):
-    likelihood, coordinates, box, _ = setup(waveform != "IMRPhenomD", waveform)
+def test_a_compiled_stage_gives_the_evidence_of_the_jax_sampler(sampler, waveform, fixed_sky):
+    likelihood, coordinates, box, _ = setup(waveform != "IMRPhenomD", waveform, fixed_sky)
     settings = {"n_live": 512, "n_delete": 256, "seed": 3, "log": None}
     reference = de_nested_sampling(likelihood, coordinates, box, n_steps=40, dtype=jnp.float32, **settings)
     if sampler == "de":
