@@ -3,6 +3,7 @@ from dataclasses import replace
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from scipy.integrate import quad
 from scipy.stats import ks_2samp
 
@@ -10,12 +11,15 @@ from gwsl.detectors import sidereal_time
 from gwsl.prior import (
     PUBLISHED,
     SAMPLED,
+    BNSPrior,
     FixedSkyNSBHPrior,
     NSBHPrior,
     Prior,
     TidalPrior,
+    bns_bounds,
     component_masses,
     lvk_bounds,
+    lvk_prior,
     nsbh_bounds,
 )
 
@@ -90,8 +94,6 @@ def test_the_tidal_prior_is_normalised_and_its_draws_are_inside_it():
 def test_o4_priors_keep_d_l_squared_over_the_lvk_range():
     """An O4 prior, with the module in the names, a distance uniform in the source frame and the time at a detector:
     the ranges are read, and the forms that the analysis does not take are recorded."""
-    from gwsl.prior import lvk_prior
-
     o4 = {k: "bilby.gw.prior." + v for k, v in PRIORS.items() if k != "geocent_time"}
     o4["luminosity_distance"] = ("bilby.gw.prior.UniformSourceFrame(minimum=100.0, maximum=4000.0, "
                                  "cosmology='Planck15_LAL', name='luminosity_distance', latex_label='$d_L$')")
@@ -105,7 +107,7 @@ def test_o4_priors_keep_d_l_squared_over_the_lvk_range():
 
 
 def test_without_lvk_priors_the_defaults_are_used_and_recorded():
-    from gwsl.prior import DEFAULT_BOUNDS, lvk_prior
+    from gwsl.prior import DEFAULT_BOUNDS
 
     b = lvk_bounds({}, TRIGGER)
     assert (b.M_c, b.q_min, b.d_L) == (DEFAULT_BOUNDS["M_c"], 0.05, (10.0, 10000.0))
@@ -209,3 +211,68 @@ def test_the_nsbh_prior_at_a_fixed_sky_is_that_with_a_sampled_sky():
     same = other.sample(np.random.default_rng(1), 10_000)
     for k in ("M_c", "q", "chi_1", "chi_2", "lambda_2", "d_L", "iota"):
         assert ks_2samp(draws[k], same[k]).pvalue > 1e-4, k
+
+
+# the priors of a binary neutron star with an unknown sky position, as bilby writes them
+BNS_PRIORS = {
+    "chirp_mass": "UniformInComponentsChirpMass(minimum=1.18, maximum=1.22, name='chirp_mass', boundary=None)",
+    "mass_ratio": "UniformInComponentsMassRatio(minimum=0.25, maximum=1, name='mass_ratio', boundary=None)",
+    "chi_1": SPIN.format(0.05), "chi_2": SPIN.format(0.05),
+    "lambda_1": "Uniform(minimum=0, maximum=5000, name='lambda_1', boundary=None)",
+    "lambda_2": "Uniform(minimum=0, maximum=5000, name='lambda_2', boundary=None)",
+    "luminosity_distance": "PowerLaw(alpha=2, minimum=10, maximum=500, name='luminosity_distance', unit='Mpc')",
+    "geocent_time": "Uniform(minimum=1126259462.291, maximum=1126259462.491, name='geocent_time', boundary=None)",
+    "ra": "Uniform(minimum=0, maximum=6.283185307179586, name='ra', boundary='periodic')", "dec": "Cosine(name='dec')",
+}
+
+
+def bns_prior(**changes):
+    return BNSPrior(replace(bns_bounds(BNS_PRIORS, TRIGGER), **changes), ["H1", "L1"], sidereal_time(TRIGGER))
+
+
+def test_the_bns_bounds_are_read_and_other_forms_are_refused():
+    b = bns_bounds(BNS_PRIORS, TRIGGER)
+    assert (b.M_c, b.q_min, b.a_max, b.d_L, b.lambda_max) == ((1.18, 1.22), 0.25, 0.05, (10.0, 500.0), 5000.0)
+    assert np.allclose(b.t_c, (-0.1, 0.1), atol=1e-6)
+    assert not lvk_prior(BNS_PRIORS, b)["mass_constraints_cut"]
+    assert lvk_prior({**BNS_PRIORS, "mass_2": "Constraint(minimum=1.0, maximum=3.0)"}, b)["mass_constraints_cut"]
+    for change in ({"chi_2": SPIN.format(0.4)}, {"lambda_2": "Uniform(minimum=0, maximum=3000)"},
+                   {"lambda_1": "DeltaFunction(peak=0.0)"}, {"ra": "DeltaFunction(peak=3.44616)"}):
+        with pytest.raises(NotImplementedError):
+            bns_bounds({**BNS_PRIORS, **change}, TRIGGER)
+    with pytest.raises(NotImplementedError):
+        bns_bounds({k: v for k, v in BNS_PRIORS.items() if k != "lambda_1"}, TRIGGER)
+
+
+def test_the_bns_prior_is_normalised():
+    p = bns_prior()
+    rng = np.random.default_rng(3)
+    n = 1_000_000
+    u = {k: rng.uniform(*p.box[k], n) for k in p.sampled}
+    log_p = np.asarray(jax.jit(jax.vmap(p.log_prior))({k: jnp.asarray(v) for k, v in u.items()}))
+    volume = np.prod([p.box[k][1] - p.box[k][0] for k in p.sampled])
+    w = np.where(np.isfinite(log_p), np.exp(log_p), 0.0) * volume
+    error = w.std() / np.sqrt(n)
+    assert error < 0.02 and abs(w.mean() - 1) < 5 * error
+
+
+def test_the_bns_prior_is_the_published_one_of_gw170817_with_an_isotropic_sky():
+    """At one sky position, the density less that of the sky, 1 / (4 pi), is that of the prior with a fixed sky."""
+    published = PUBLISHED["GW170817"]["bounds"]
+    p = bns_prior(M_c=published.M_c, q_min=published.q_min, a_max=published.a_max, d_L=published.d_L, t_c=published.t_c)
+    c = {k: jnp.asarray(v) for k, v in p.sample(np.random.default_rng(1), 500).items()}
+    assert set(c) == set(p.sampled)
+    x = jax.vmap(p.to_physical)(c)
+    assert set(x) == {"M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "ra", "dec", "psi", "t_c"}
+    fixed = TidalPrior(**PUBLISHED["GW170817"])
+    a = np.asarray(jax.vmap(p.log_prior)(c)) - np.log(np.sin(np.asarray(c["zenith"])) / (4 * np.pi))
+    b = np.asarray(jax.vmap(fixed.log_prior)({k: x[k] for k in fixed.sampled}))
+    assert np.all(np.isfinite(b)) and np.allclose(a, b, atol=1e-9)
+
+
+def test_the_draws_of_the_bns_prior_are_isotropic_and_uniform_in_the_deformabilities():
+    p = bns_prior()
+    draws = p.sample(np.random.default_rng(0), 20_000)
+    x = {k: np.asarray(v) for k, v in jax.vmap(p.to_physical)({k: jnp.asarray(v) for k, v in draws.items()}).items()}
+    for value, lo, hi in ((x["ra"], 0, 2 * np.pi), (np.sin(x["dec"]), -1, 1), (x["lambda_1"], 0, 5000), (x["lambda_2"], 0, 5000)):
+        assert ks_2samp(value, np.linspace(lo, hi, 200_001)).pvalue > 1e-3

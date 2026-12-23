@@ -86,6 +86,14 @@ proportional to $d_L^2$ between 1 and 75 Mpc; and the sky at NGC 4993.
 For a neutron star and a black hole at a known position, `gwsl.prior.FixedSkyNSBHPrior` does the same with the ranges of
 an `NSBHBounds`. The black hole has no tidal deformability: $\Lambda_1 = 0$ is not sampled, and only $\Lambda_2$ is.
 
+## Binary neutron stars with a free sky position
+
+Without a known host galaxy the sky position is sampled as for a binary black hole, and both tidal deformabilities are
+sampled in addition (`gwsl.prior.BNSPrior`, 12 dimensions). `gwsl.run.prior_of` uses it for a binary neutron star whose
+event comes with priors: the ranges are read from them by `gwsl.prior.bns_bounds`, which needs the same range of spin
+magnitudes for both stars and the same uniform prior from 0 on `lambda_1` and `lambda_2`. An event without priors has the
+published prior at the position of its host galaxy, as above.
+
 ## Checks
 
 We compare with the same prior built in bilby, with the `AlignedSpin` prior for the spins. For 200 000 draws from

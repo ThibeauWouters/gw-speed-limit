@@ -1,10 +1,12 @@
 // The density of the samplers, ln(L pi V), at a point of the unit cube: the map from the cube to the sampling
 // coordinates and to the physical parameters, and the prior with the Jacobian of that map, as gwsl.coordinates
-// (SamplingCoordinates) and gwsl.prior (Prior, NSBHPrior, TidalPrior, FixedSkyNSBHPrior, PrecessingPrior) compute them.
+// (SamplingCoordinates) and gwsl.prior (Prior, NSBHPrior, BNSPrior, TidalPrior, FixedSkyNSBHPrior, PrecessingPrior) compute
+// them.
 //
 // The coordinates of the cube are, in order,
 //   aligned spins, sampled sky:  M_c, ln q, chi_eff, cumchidiff, d_hat, iota, zenith, azimuth, psi, tau
 //   the same for an NSBH:        M_c, ln q, chi_eff, cumchidiff, lambda_2, d_hat, iota, zenith, azimuth, psi, tau
+//   for a BNS:                   M_c, ln q, chi_eff, cumchidiff, lambda_1, lambda_2, d_hat, iota, zenith, azimuth, psi, tau
 //   tidal, fixed sky:            M_c, ln q, chi_eff, cumchidiff, lambda_1, lambda_2, d_hat, iota, psi, tau
 //   the same for an NSBH:        M_c, ln q, chi_eff, cumchidiff, lambda_2, d_hat, iota, psi, tau
 //   precessing, sampled sky:     M_c, ln q, a_1, a_2, cos tilt_1, cos tilt_2, phi_12, phi_jl, cos theta_jn, d_hat,
@@ -22,12 +24,13 @@
 
 namespace gwsl {
 
-constexpr int MAX_DIMENSIONS = 14;            // 10 or 11 for the aligned-spin charts, 14 for a precessing one
+constexpr int MAX_DIMENSIONS = 14;            // 10 to 12 for the aligned-spin charts, 14 for a precessing one
 constexpr double PI_D = 3.14159265358979323846;
 
 struct Chart {
     int tidal;                                   // 1: a fixed sky (gwsl.prior.TidalPrior, or with nsbh FixedSkyNSBHPrior)
     int nsbh;                                    // 1: a neutron-star-black-hole binary (NSBHPrior): no lambda_1
+    int bns;                                     // 1: a binary neutron star with a sampled sky (BNSPrior)
     int precessing;                              // 1: the prior of a precessing waveform (gwsl.prior.PrecessingPrior)
     int n_dimensions;
     float lo[MAX_DIMENSIONS], width[MAX_DIMENSIONS];
@@ -85,7 +88,7 @@ GWSL_HD void spins_on_line(const Chart& c, R q, R chi_eff, R cum, R* chi_1, R* c
 template <class R>
 GWSL_HD void chart_intrinsic(const Chart& c, const float* u, R* p) {
     R x[6];
-    const bool both = c.tidal && !c.nsbh;              // two deformabilities
+    const bool both = (c.tidal && !c.nsbh) || c.bns;   // the deformabilities of both bodies are sampled
     const int n = both ? 6 : (c.nsbh ? 5 : 4);
     for (int i = 0; i < n; i++) x[i] = R(c.lo[i]) + R(c.width[i]) * R(u[i]);
     R lo, hi;
@@ -132,7 +135,8 @@ GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) 
     float M_c = x[0], lnq = x[1], chi_eff = x[2], cum = x[3];
     int k = 4;
     float lambda_1 = 0.0f, lambda_2 = 0.0f;
-    if (c.tidal && !c.nsbh) {
+    const bool both = (c.tidal && !c.nsbh) || c.bns;   // the deformabilities of both bodies are sampled
+    if (both) {
         lambda_1 = x[k++];
         lambda_2 = x[k++];
     } else if (c.nsbh) {
@@ -173,7 +177,7 @@ GWSL_HD ChartPoint chart_point(const Chart& c, const Tables& t, const float* u) 
     bool inside = (lnq < 0.0f) & (d_hat > 0.0f) & (cum > 0.0f) & (cum < 1.0f);
     inside &= (M_c > c.M_c[0]) & (M_c < c.M_c[1]) & (q > c.q_min) & (q < 1.0f) & (fabsf(chi_1) < a) & (fabsf(chi_2) < a_2);
     inside &= (d_L > c.d_L[0]) & (d_L < c.d_L[1]) & (iota > 0.0f) & (iota < PI) & (psi > 0.0f) & (psi < PI);
-    if (c.tidal && !c.nsbh) inside &= (lambda_1 > 0.0f) & (lambda_1 < c.lambda_max) & (lambda_2 > 0.0f) & (lambda_2 < c.lambda_max);
+    if (both) inside &= (lambda_1 > 0.0f) & (lambda_1 < c.lambda_max) & (lambda_2 > 0.0f) & (lambda_2 < c.lambda_max);
     if (!c.tidal) inside &= (zenith > 0.0f) & (zenith < PI) & (azimuth > 0.0f) & (azimuth < 2.0f * PI);
     if (c.nsbh) {
         float m_1 = M_c * powf(1.0f + q, 0.2f) * expf(-0.6f * lnq), m_2 = q * m_1;
@@ -212,6 +216,7 @@ GWSL_HD Chart chart_from(const float* a) {
     int k = 0;
     c.tidal = (int)a[k++];
     c.nsbh = (int)a[k++];
+    c.bns = (int)a[k++];
     c.precessing = (int)a[k++];
     c.n_dimensions = (int)a[k++];
     for (int i = 0; i < MAX_DIMENSIONS; i++) c.lo[i] = a[k++];
@@ -245,16 +250,17 @@ GWSL_HD Chart chart_from(const float* a) {
         c.azimuth = 11;
         c.psi = 12;
     } else {
-        c.inclination = 5 + c.nsbh;               // lambda_2 comes before these
+        const int tides = c.nsbh + 2 * c.bns;     // the deformabilities come before these
+        c.inclination = 5 + tides;
         c.phi_jl = -1;
-        c.zenith = 6 + c.nsbh;
-        c.azimuth = 7 + c.nsbh;
-        c.psi = 8 + c.nsbh;
+        c.zenith = 6 + tides;
+        c.azimuth = 7 + tides;
+        c.psi = 8 + tides;
     }
     return c;
 }
 
-constexpr int CHART_SIZE = 4 + 2 * MAX_DIMENSIONS + 18 + 9 + 3 + 3 + MAX_DETECTORS;   // 68
+constexpr int CHART_SIZE = 5 + 2 * MAX_DIMENSIONS + 18 + 9 + 3 + 3 + MAX_DETECTORS;   // 69
 
 }  // namespace gwsl
 

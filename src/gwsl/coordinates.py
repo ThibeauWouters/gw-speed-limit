@@ -211,7 +211,7 @@ class SamplingCoordinates:
     phase that is linear in frequency at a fraction of the cost of the precessing waveform.
 
     Args:
-        prior: the prior (a ``gwsl.prior.Prior``, ``NSBHPrior``, ``TidalPrior``, ``FixedSkyNSBHPrior`` or
+        prior: the prior (a ``gwsl.prior.Prior``, ``NSBHPrior``, ``BNSPrior``, ``TidalPrior``, ``FixedSkyNSBHPrior`` or
             ``PrecessingPrior``).
         weights: the share of each detector in the network (see ``network_weights``).
         gmst: the Greenwich mean sidereal time at the trigger [rad].

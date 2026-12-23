@@ -36,3 +36,8 @@ def test_the_parameters_scored_are_those_of_the_waveform_of_the_runs(tmp_path):
     for waveform in ("IMRPhenomD_NRTidalv2", "IMRPhenomXPHM-SpinTaylor"):
         fake_set(tmp_path / waveform, 20, 1.0, rng, waveform)
         assert list(score(tmp_path / waveform, plot=False)["p"]) == SCORED[waveform]
+    # a binary neutron star at the sky position of its host galaxy, which its runs record
+    for run in (tmp_path / "IMRPhenomD_NRTidalv2").glob("inj*/result.json"):
+        run.write_text(json.dumps({**json.loads(run.read_text()), "analysis": {"prior": {"ra": 3.4, "dec": -0.4}}}))
+    scored = list(score(tmp_path / "IMRPhenomD_NRTidalv2", plot=False)["p"])
+    assert scored == [k for k in SCORED["IMRPhenomD_NRTidalv2"] if k not in ("ra", "dec")]

@@ -25,11 +25,11 @@ from .injections import SEED, SNR_MIN, Simulator, draw_set, rebuild
 from .run import WAVEFORM, Stream, analyse, folder, get_event, save, waveform_of
 
 PARAMETERS = ["M_c", "q", "chi_1", "chi_2", "d_L", "iota", "ra", "dec", "psi", "t_c"]
-# The parameters scored for each waveform: those of its prior, but for the sky position of a binary neutron star,
-# which is fixed at its host galaxy
+# The parameters scored for each waveform: those of its prior. The sky position of a binary neutron star is left out
+# where it is fixed at its host galaxy (see ``score``)
 SCORED = {"IMRPhenomD": PARAMETERS,
-          "IMRPhenomD_NRTidalv2": ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "psi", "t_c"],
-          "IMRPhenomXAS_NRTidalv3": ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "psi", "t_c"],
+          "IMRPhenomD_NRTidalv2": ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "ra", "dec", "psi", "t_c"],
+          "IMRPhenomXAS_NRTidalv3": ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "ra", "dec", "psi", "t_c"],
           "IMRPhenomNSBH": ["M_c", "q", "chi_1", "chi_2", "lambda_2", "d_L", "iota", "ra", "dec", "psi", "t_c"],
           "IMRPhenomXPHM": ["M_c", "q", "a_1", "a_2", "tilt_1", "tilt_2", "phi_12", "phi_jl", "theta_jn", "d_L", "ra",
                             "dec", "psi", "t_c"]}
@@ -130,8 +130,9 @@ def score(root, plot=True, parameters=None):
 
     if parameters is None:
         first = next(iter(sorted(Path(root).glob("inj*/result.json"))), None)
-        waveform = json.loads(first.read_text()).get("waveform", WAVEFORM) if first else WAVEFORM
-        parameters = SCORED[waveform]
+        info = json.loads(first.read_text()) if first else {}
+        fixed = info.get("analysis", {}).get("prior", {})              # holds ra and dec where they are fixed
+        parameters = [k for k in SCORED[info.get("waveform", WAVEFORM)] if k not in ("ra", "dec") or k not in fixed]
     x = levels(root, parameters)
     p = {k: float(kstest(x[:, j], "uniform").pvalue) for j, k in enumerate(parameters)}
     coverage = {f"{c}": {k: float(np.mean(np.abs(x[:, j] - 0.5) < c / 200)) for j, k in enumerate(parameters)}

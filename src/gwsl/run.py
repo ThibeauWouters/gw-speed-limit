@@ -27,10 +27,12 @@ from .detectors import sidereal_time
 from .likelihood import phase_marginalised_likelihood
 from .prior import (
     PUBLISHED,
+    BNSPrior,
     NSBHPrior,
     PrecessingPrior,
     Prior,
     TidalPrior,
+    bns_bounds,
     component_masses,
     lvk_bounds,
     lvk_prior,
@@ -92,7 +94,8 @@ def setup(event, revision=REVISION, waveform=None):
     """Get an event and build its likelihood and prior.
 
     The prior is that of the LVK analysis of the event, or the published one (``gwsl.prior.PUBLISHED``) where the
-    dataset does not hold it. A binary neutron star is analysed at the sky position of its host galaxy.
+    dataset does not hold it. A binary neutron star with a published prior is analysed at the sky position of its host
+    galaxy, and one with priors of its own with a free sky position.
 
     Args:
         event: the name of an event in the dataset, a local folder with the layout of an event in the dataset, or a
@@ -124,8 +127,8 @@ def prior_of(event, waveform):
         return Prior(lvk_bounds(event.priors, s["trigger_time"]), event.detectors, sidereal_time(s["trigger_time"]))
     if waveform == "IMRPhenomNSBH":
         return NSBHPrior(nsbh_bounds(event.priors, s["trigger_time"]), event.detectors, sidereal_time(s["trigger_time"]))
-    if event.priors:
-        raise NotImplementedError("the LVK priors of binary neutron stars are not read yet")
+    if event.priors:                      # a free sky position; without priors, the published one at the host galaxy
+        return BNSPrior(bns_bounds(event.priors, s["trigger_time"]), event.detectors, sidereal_time(s["trigger_time"]))
     return TidalPrior(**PUBLISHED[event.info.get("gwosc_name", event.name)])
 
 

@@ -14,7 +14,8 @@ deformabilities of the two stars are sampled in addition. Where the dataset does
 the prior is the one published with the LVK analysis (``PUBLISHED``).
 
 For a neutron-star-black-hole binary (``NSBHPrior``) the sky is sampled as for a binary black hole, with the tidal
-deformability of the neutron star in addition; the two bodies have their own ranges of spins and masses.
+deformability of the neutron star in addition; the two bodies have their own ranges of spins and masses. For a binary
+neutron star without a known host galaxy (``BNSPrior``) it is sampled in the same way, with both tidal deformabilities.
 """
 import re
 from dataclasses import dataclass, fields
@@ -84,6 +85,17 @@ class NSBHBounds(Bounds):
     lambda_max: float
     m_1: tuple
     m_2: tuple
+
+
+@dataclass(frozen=True)
+class BNSBounds(Bounds):
+    """The ranges of the prior of a binary neutron star whose sky position is not known.
+
+    Attributes:
+        lambda_max: the largest tidal deformability of each star.
+    """
+
+    lambda_max: float
 
 
 # The ranges of the prior where the dataset holds no LVK prior (the LALInference analyses of GWTC-2.1): the defaults of
@@ -182,6 +194,33 @@ def nsbh_bounds(priors, trigger_time):
                       a_max_2=min(a[1], r["a_max_2"]), lambda_max=lambda_max, **masses)
 
 
+def bns_bounds(priors, trigger_time):
+    """The ranges of the prior of a binary neutron star from the bilby priors of an event, as ``lvk_bounds`` reads those
+    of a binary black hole: the same range of spin magnitudes for both stars (as ``a_i``, or as the aligned spins
+    ``chi_i``), and both tidal deformabilities uniform from 0 to the same maximum. Constraints on the component masses
+    are not applied (see ``lvk_prior``)."""
+    if not priors:
+        raise NotImplementedError("the prior of a binary neutron star with a free sky position needs the priors of the event")
+    for k in ("ra", "dec"):
+        if k in priors and _arguments(priors[k], k)[0] not in {"ra": ("Uniform",), "dec": ("Cosine",)}[k]:
+            raise NotImplementedError(f"only an isotropic sky position is implemented: {k} = {priors[k]}")
+    a = [_spin_maximum(priors, i) for i in (1, 2)]
+    if a[0] != a[1]:
+        raise NotImplementedError("only the same prior on both spins is implemented for a binary neutron star")
+    maxima = []
+    for k in ("lambda_1", "lambda_2"):
+        if k not in priors:
+            raise NotImplementedError(f"the priors have none on {k}; only uniform priors on lambda_1 and lambda_2 are implemented")
+        kind, args = _arguments(priors[k], k)
+        if kind != "Uniform" or args["minimum"] != 0:
+            raise NotImplementedError(f"only a uniform prior on {k} from 0 is implemented: {priors[k]}")
+        maxima.append(args["maximum"])
+    if maxima[0] != maxima[1]:
+        raise NotImplementedError("only the same prior on lambda_1 and lambda_2 is implemented")
+    b = lvk_bounds({**priors, "a_1": "Uniform(minimum=0, maximum=1)", "a_2": "Uniform(minimum=0, maximum=1)"}, trigger_time)
+    return BNSBounds(M_c=b.M_c, q_min=b.q_min, a_max=a[0], d_L=b.d_L, t_c=b.t_c, lambda_max=maxima[0])
+
+
 def lvk_prior(priors, bounds):
     """What the LVK prior of an event was, where the analysis departs from it (see ``lvk_bounds``): whether the
     ranges are the defaults, the form of the distance prior and its cosmology, the prior on the time, and the
@@ -191,6 +230,12 @@ def lvk_prior(priors, bounds):
     out = {"source": "LVK" if priors else "defaults", "mass_constraints_cut": bool(m_2 < 1 or m_1 > 1000)}
     if isinstance(bounds, NSBHBounds):         # the constraints are part of the prior of the analysis
         out["mass_constraints_cut"] = False
+    if isinstance(bounds, BNSBounds):          # no constraints unless the priors give them
+        largest = component_masses(bounds.M_c[1], bounds.q_min)[0], component_masses(bounds.M_c[1], 1.0)[1]
+        smallest = component_masses(bounds.M_c[0], 1.0)[0], component_masses(bounds.M_c[0], bounds.q_min)[1]
+        limits = [_arguments(priors[k], k)[1] if k in priors else {} for k in ("mass_1", "mass_2")]
+        out["mass_constraints_cut"] = any(lo < a.get("minimum", 0.0) or hi > a.get("maximum", np.inf)
+                                          for a, lo, hi in zip(limits, smallest, largest, strict=True))
     if priors:
         distance = priors["luminosity_distance"]
         cosmology = re.search(r"cosmology='?(\w+)", distance)
@@ -438,6 +483,36 @@ class NSBHPrior(Prior):
         return {k: np.array(v[:n]) for k, v in out.items()}
 
 
+class BNSPrior(Prior):
+    """The prior of a binary neutron star with an unknown sky position: that of ``Prior``, with the tidal deformability
+    of each star uniform up to ``lambda_max``. (With the sky position of a known host galaxy it is ``TidalPrior``.)
+
+    Args:
+        bounds: the ranges of the prior (a ``BNSBounds``, from ``bns_bounds``).
+        detectors, gmst: as for ``Prior``.
+    """
+
+    def __init__(self, bounds, detectors, gmst):
+        super().__init__(bounds, detectors, gmst)
+        self.box.update(lambda_1=(0.0, bounds.lambda_max), lambda_2=(0.0, bounds.lambda_max))
+        self.sampled = ["M_c", "q", "chi_1", "chi_2", "lambda_1", "lambda_2", "d_L", "iota", "zenith", "azimuth", "psi",
+                        "t_det"]
+        self.log_norm_lambda = 2 * np.log(bounds.lambda_max)           # of both stars
+
+    def to_physical(self, c):
+        """Map the sampled coordinates to the physical parameters used by the likelihood."""
+        return {**super().to_physical(c), "lambda_1": c["lambda_1"], "lambda_2": c["lambda_2"]}
+
+    def log_prior(self, c):
+        """The log prior density in the sampled coordinates (minus infinity outside the prior)."""
+        return super().log_prior(c) - self.log_norm_lambda             # the box of Prior holds the deformabilities
+
+    def sample(self, rng, n):
+        """Draw n points from the prior, in the sampled coordinates."""
+        base = Prior(self.bounds, self.detectors, self.gmst).sample(rng, n)
+        return {**base, **{k: rng.uniform(*self.box[k], n) for k in ("lambda_1", "lambda_2")}}
+
+
 def _rz(a, v):
     return jnp.array([jnp.cos(a) * v[0] - jnp.sin(a) * v[1], jnp.sin(a) * v[0] + jnp.cos(a) * v[1], v[2]])
 
@@ -624,12 +699,13 @@ def _thawed(x):
     return dict(v) if kind == "dict" else list(v) if kind == "list" else v
 
 
-for _bounds in (Bounds, NSBHBounds):
+for _bounds in (Bounds, NSBHBounds, BNSBounds):
     jax.tree_util.register_pytree_node(_bounds, lambda b: ([getattr(b, f.name) for f in fields(b)], None),
                                        lambda _, leaves, cls=_bounds: cls(*leaves))
 _NORMS = ["log_norm_q", "log_norm_M_c", "log_norm_d_L", "log_norm_t"]
 _pytree(Prior, ["bounds", "gmst", "box", *_NORMS], ["detectors", "sampled", "periodic"])
 _pytree(NSBHPrior, ["bounds", "gmst", "box", *_NORMS, "log_norm_lambda"], ["detectors", "sampled", "periodic"])
+_pytree(BNSPrior, ["bounds", "gmst", "box", *_NORMS, "log_norm_lambda"], ["detectors", "sampled", "periodic"])
 _pytree(PrecessingPrior, ["bounds", "gmst", "box", *_NORMS], ["detectors", "sampled", "periodic"])
 _pytree(TidalPrior, ["bounds", "lambda_max", "ra", "dec", "box", "log_norm"], ["sampled", "periodic"])
 _pytree(FixedSkyNSBHPrior, ["bounds", "lambda_max", "ra", "dec", "box", "log_norm"], ["sampled", "periodic"])

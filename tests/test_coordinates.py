@@ -1,7 +1,7 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
-from test_prior import TRIGGER, nsbh_prior, prior
+from test_prior import TRIGGER, bns_prior, nsbh_prior, prior
 
 from gwsl.coordinates import SamplingCoordinates, linear_free_shift, network_response
 from gwsl.detectors import sidereal_time
@@ -29,7 +29,8 @@ def cases():
     precessing = PrecessingPrior(aligned.bounds, ["H1", "L1"], GMST)
     s_nsbh = shift("IMRPhenomNSBH", {"M_c": 2.6, "q": 0.25, "chi_1": -0.1, "chi_2": 0.0, "lambda_2": 0.0})
     return [SamplingCoordinates(aligned, WEIGHTS, GMST, s), SamplingCoordinates(tidal, WEIGHTS, GMST, s_tidal),
-            SamplingCoordinates(precessing, WEIGHTS, GMST, s), SamplingCoordinates(nsbh_prior(), WEIGHTS, GMST, s_nsbh)]
+            SamplingCoordinates(precessing, WEIGHTS, GMST, s), SamplingCoordinates(nsbh_prior(), WEIGHTS, GMST, s_nsbh),
+            SamplingCoordinates(bns_prior(), WEIGHTS, GMST, s_tidal)]
 
 
 def test_the_sampling_coordinates_map_back_to_those_of_the_prior():
